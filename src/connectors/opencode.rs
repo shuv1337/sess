@@ -46,12 +46,22 @@ pub enum OpenCodePhase {
 pub struct OpenCodeConnector {
     storage_root: Option<PathBuf>,
     data_root: Option<PathBuf>,
+    /// Data directories of OpenCode forks (e.g. shuvcode) that keep their own
+    /// SQLite stores alongside, or copied from, the upstream data directory.
+    fork_data_roots: Vec<PathBuf>,
     db_override: Option<PathBuf>,
 }
 
+const FORK_DATA_DIRS: &[&str] = &[".local/share/shuvcode"];
+
 impl OpenCodeConnector {
     pub fn new() -> Self {
-        let data_root = dirs::home_dir().map(|home| home.join(".local/share/opencode"));
+        let home = dirs::home_dir();
+        let data_root = home.as_ref().map(|home| home.join(".local/share/opencode"));
+        let fork_data_roots = home
+            .as_ref()
+            .map(|home| FORK_DATA_DIRS.iter().map(|dir| home.join(dir)).collect())
+            .unwrap_or_default();
         // Check OPENCODE_STORAGE_ROOT env var first for the legacy JSON tree.
         let storage_root = std::env::var("OPENCODE_STORAGE_ROOT")
             .ok()
@@ -74,6 +84,7 @@ impl OpenCodeConnector {
         Self {
             storage_root,
             data_root,
+            fork_data_roots,
             db_override,
         }
     }
@@ -105,6 +116,12 @@ impl Connector for OpenCodeConnector {
         if let Some(root) = &self.data_root {
             roots.push(root.clone());
         }
+        roots.extend(
+            self.fork_data_roots
+                .iter()
+                .filter(|root| root.is_dir())
+                .cloned(),
+        );
         if let Some(path) = &self.db_override {
             roots.push(path.clone());
         }
@@ -227,21 +244,24 @@ fn scan_opencode_roots(roots: &[PathBuf], since_ts: Option<i64>) -> Result<Conne
         );
     }
 
-    for (virtual_root, family) in families {
-        let family_changed = recover_orphans
-            || since_ts.is_none()
-            || family
-                .legacy_roots
-                .iter()
-                .any(|storage| legacy_storage_modified_since(storage, since_ts))
-            || family
-                .databases
-                .iter()
-                .any(|database| database_modified_since(database, since_ts));
-        if !family_changed {
-            continue;
-        }
+    // Families can hold copies of the same session (an OpenCode fork's data
+    // directory seeded from upstream). Rescan every family when any changed so
+    // merged content and the canonical source path never depend on which
+    // family happened to change.
+    if !recover_orphans && !any_family_changed(&families, since_ts) {
+        tracing::info!(
+            agent = Agent::OpenCode.slug(),
+            roots = roots.len(),
+            databases = database_count,
+            discovered = 0,
+            parsed = 0,
+            parse_errors,
+            "Completed OpenCode session scan"
+        );
+        return Ok(ConnectorScan::new(Vec::new(), true));
+    }
 
+    for (virtual_root, family) in families {
         for storage in &family.legacy_roots {
             match scan_legacy_storage(storage, &virtual_root, None, recover_orphans, None) {
                 Ok((conversations, complete)) => {
@@ -311,23 +331,16 @@ fn scan_unindexed_opencode_sources(
     let mut by_session: HashMap<String, Conversation> = HashMap::new();
     let mut complete = true;
 
-    for (virtual_root, family) in discover_opencode_families(roots) {
-        // The ordinary incremental scan parses every representation in a
-        // changed family. Inventory only unchanged families so this backstop
-        // never duplicates that work.
-        let family_changed = recover_orphans
-            || family
-                .legacy_roots
-                .iter()
-                .any(|storage| legacy_storage_modified_since(storage, since_ts))
-            || family
-                .databases
-                .iter()
-                .any(|database| database_modified_since(database, since_ts));
-        if family_changed {
-            continue;
-        }
+    // The ordinary incremental scan parses every family once any changed, so
+    // this backstop only has work to do when nothing changed.
+    let families = discover_opencode_families(roots);
+    if recover_orphans || any_family_changed(&families, since_ts) {
+        return Ok(ConnectorScan::new(Vec::new(), true));
+    }
 
+    let mut family_inventories = Vec::new();
+    let mut session_roots: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (virtual_root, family) in families {
         let mut legacy_inventories = Vec::new();
         let mut database_inventories = Vec::new();
         let mut discovered_ids = HashSet::new();
@@ -368,14 +381,38 @@ fn scan_unindexed_opencode_sources(
             }
         }
 
-        let mut unknown_ids = HashSet::new();
-        for session_id in discovered_ids {
-            let source = database_source_path(&virtual_root, Agent::OpenCode, &session_id);
-            if !is_indexed(&source)? {
-                unknown_ids.insert(session_id);
-            }
+        for session_id in &discovered_ids {
+            session_roots
+                .entry(session_id.clone())
+                .or_default()
+                .push(virtual_root.clone());
         }
-        if unknown_ids.is_empty() {
+        family_inventories.push((
+            virtual_root,
+            legacy_inventories,
+            database_inventories,
+            discovered_ids,
+        ));
+    }
+
+    // A session copied into several families is indexed under one canonical
+    // source path, chosen the same way `merge_conversation` picks it.
+    let mut unknown_ids = HashSet::new();
+    for (session_id, roots) in &session_roots {
+        let source = roots
+            .iter()
+            .map(|root| database_source_path(root, Agent::OpenCode, session_id))
+            .min()
+            .expect("every inventoried session has a root");
+        if !is_indexed(&source)? {
+            unknown_ids.insert(session_id.clone());
+        }
+    }
+
+    for (virtual_root, legacy_inventories, database_inventories, discovered_ids) in
+        family_inventories
+    {
+        if discovered_ids.is_disjoint(&unknown_ids) {
             continue;
         }
 
@@ -427,6 +464,20 @@ fn scan_unindexed_opencode_sources(
     let mut conversations = by_session.into_values().collect::<Vec<_>>();
     conversations.sort_by(|left, right| left.source_path.cmp(&right.source_path));
     Ok(ConnectorScan::new(conversations, complete))
+}
+
+fn any_family_changed(families: &[(PathBuf, OpenCodeFamily)], since_ts: Option<i64>) -> bool {
+    since_ts.is_none()
+        || families.iter().any(|(_, family)| {
+            family
+                .legacy_roots
+                .iter()
+                .any(|storage| legacy_storage_modified_since(storage, since_ts))
+                || family
+                    .databases
+                    .iter()
+                    .any(|database| database_modified_since(database, since_ts))
+        })
 }
 
 fn recover_legacy_orphans_enabled() -> bool {
@@ -2943,6 +2994,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(dir.path().to_path_buf()),
             data_root: None,
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -2976,6 +3028,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(dir.path().to_path_buf()),
             data_root: None,
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -2998,6 +3051,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(dir.path().to_path_buf()),
             data_root: None,
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -3010,6 +3064,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(PathBuf::from("/nonexistent/storage")),
             data_root: None,
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         assert!(!connector.detect());
@@ -3020,6 +3075,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(PathBuf::from("/test/storage")),
             data_root: None,
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         let roots = connector.default_roots();
@@ -3104,6 +3160,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -3148,6 +3205,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -3206,6 +3264,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -3390,6 +3449,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(storage),
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         assert!(connector.source_exists(&expected).unwrap());
@@ -3434,6 +3494,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         let roots = connector.default_roots();
@@ -3476,6 +3537,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: Some(storage),
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         let roots = connector.default_roots();
@@ -3527,6 +3589,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
 
@@ -3869,6 +3932,7 @@ mod tests {
         let connector = OpenCodeConnector {
             storage_root: None,
             data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
             db_override: None,
         };
         let since = chrono::Utc::now().timestamp_millis() - 60_000;
@@ -3884,5 +3948,106 @@ mod tests {
                 .contains("richer canonical user")
         );
         assert!(conversations[0].full_text().contains("poorer copy"));
+    }
+
+    #[test]
+    fn fork_data_root_copies_keep_one_canonical_source_path() {
+        fn create_database(path: &Path, sessions: &[&str]) {
+            let connection = Connection::open(path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE session (
+                        id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL,
+                        time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, model TEXT
+                     );
+                     CREATE TABLE session_message (
+                        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                        seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL, data TEXT NOT NULL
+                     );",
+                )
+                .unwrap();
+            for session in sessions {
+                connection
+                    .execute(
+                        "INSERT INTO session VALUES (?1, '/work', ?1, 1000, 2000, NULL)",
+                        [session],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        r#"INSERT INTO session_message VALUES
+                            (?1 || '-u1', ?1, 'user', 1, 1000, 1000,
+                             '{"time":{"created":1000},"text":"hello"}')"#,
+                        [session],
+                    )
+                    .unwrap();
+            }
+        }
+        fn age(path: &Path) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+                )
+                .unwrap();
+        }
+
+        let home = TempDir::new().unwrap();
+        let upstream = home.path().join("opencode");
+        let fork = home.path().join("shuvcode");
+        std::fs::create_dir_all(&upstream).unwrap();
+        std::fs::create_dir_all(&fork).unwrap();
+        create_database(&upstream.join("opencode.db"), &["copied"]);
+        age(&upstream.join("opencode.db"));
+        create_database(&fork.join("opencode.db"), &["copied", "fork-only"]);
+
+        let connector = OpenCodeConnector {
+            storage_root: None,
+            data_root: Some(upstream.clone()),
+            fork_data_roots: vec![fork.clone()],
+            db_override: None,
+        };
+        let roots = connector.default_roots();
+        assert_eq!(roots.len(), 2);
+
+        // Only the fork changed, but the copied session keeps the same source
+        // path a full scan assigns it.
+        let since = chrono::Utc::now().timestamp_millis() - 60_000;
+        let incremental = connector.scan(&roots, Some(since)).unwrap();
+        let full = connector.scan(&roots, None).unwrap();
+        let paths = |conversations: &[Conversation]| {
+            conversations
+                .iter()
+                .map(|conversation| {
+                    (
+                        conversation.external_id.clone().unwrap(),
+                        conversation.source_path.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&incremental), paths(&full));
+        let copied_source = database_source_path(&upstream, Agent::OpenCode, "copied");
+        let fork_only_source = database_source_path(&fork, Agent::OpenCode, "fork-only");
+        assert!(
+            paths(&full).contains(&("copied".to_string(), copied_source.clone()))
+                && paths(&full).contains(&("fork-only".to_string(), fork_only_source.clone()))
+        );
+
+        // With nothing changed, the backstop recognises the canonical copy as
+        // indexed and recovers only sessions that are really missing.
+        age(&fork.join("opencode.db"));
+        assert!(connector.scan(&roots, Some(since)).unwrap().is_empty());
+        let recovered = connector
+            .scan_unindexed_sources(&roots, Some(since), &|path| Ok(path == copied_source))
+            .unwrap();
+        assert_eq!(
+            paths(&recovered),
+            vec![("fork-only".to_string(), fork_only_source)]
+        );
     }
 }
