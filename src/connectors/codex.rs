@@ -17,7 +17,7 @@ use crate::model::{
     parse_timestamp, source_fingerprint,
 };
 
-const CODEX_PARSER_REVISION: &str = "7";
+const CODEX_PARSER_REVISION: &str = "8";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CodexUsageSignature([u64; 9]);
@@ -100,8 +100,9 @@ impl CodexConnector {
                 "Starting Codex session scan"
             );
 
-            // Codex CLI stores active and archived rollouts as JSONL (with
-            // legacy JSON files supported for compatibility).
+            // Codex CLI stores active and archived rollouts as JSONL, newer
+            // versions compress finished rollouts as `.jsonl.zst`, and legacy
+            // JSON files are supported for compatibility.
             for entry in WalkDir::new(root).follow_links(true) {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -123,7 +124,9 @@ impl CodexConnector {
                 }
                 let name = entry.file_name().to_string_lossy();
                 if !name.starts_with("rollout-")
-                    || (!name.ends_with(".jsonl") && !name.ends_with(".json"))
+                    || (!name.ends_with(".jsonl")
+                        && !name.ends_with(".jsonl.zst")
+                        && !name.ends_with(".json"))
                 {
                     continue;
                 }
@@ -230,21 +233,41 @@ impl Connector for CodexConnector {
     fn parser_revision(&self) -> Option<&'static str> {
         Some(CODEX_PARSER_REVISION)
     }
+
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        crate::connectors::inventory_files(|record| {
+            self.scan_matching(roots, None, "inventory", record)
+        })
+    }
 }
 
 fn parse_codex_session(path: &Path) -> Result<Option<Conversation>> {
-    let ext = path.extension().and_then(|e| e.to_str());
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+        parse_codex_jsonl(path)
+    } else if name.ends_with(".json") {
+        parse_codex_json(path)
+    } else {
+        Ok(None)
+    }
+}
 
-    match ext {
-        Some("jsonl") => parse_codex_jsonl(path),
-        Some("json") => parse_codex_json(path),
-        _ => Ok(None),
+fn open_rollout(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        let decoder = zstd::Decoder::new(file)
+            .with_context(|| format!("Failed to start zstd decoding {}", path.display()))?;
+        Ok(Box::new(BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
     }
 }
 
 fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
-    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let reader = BufReader::new(file);
+    let reader = open_rollout(path)?;
 
     let source_file = source_file(path)
         .with_context(|| format!("Failed to get source file info for {}", path.display()))?;
@@ -1038,6 +1061,31 @@ mod tests {
             conversation.metadata.record_kind.as_deref(),
             Some("child_agent")
         );
+    }
+
+    #[test]
+    fn zstd_compressed_rollouts_are_discovered_and_parsed() {
+        let temp = TempDir::new().unwrap();
+        let day = temp.path().join(".codex/sessions/2026/11/15");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = r#"{"type":"session_meta","payload":{"cwd":"/work/zst","session_id":"zst"}}
+{"type":"event_msg","timestamp":1705312800.5,"payload":{"type":"user_message","message":"compressed hello"}}
+"#;
+        let compressed = zstd::encode_all(rollout.as_bytes(), 3).unwrap();
+        std::fs::write(day.join("rollout-2026-11-15-zst.jsonl.zst"), compressed).unwrap();
+        std::fs::write(day.join("rollout-ignored.zst"), b"not a rollout").unwrap();
+
+        let connector = CodexConnector {
+            home_dir: Some(temp.path().to_path_buf()),
+        };
+        let scan = connector.scan(&connector.default_roots(), None).unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].workspace, Some(PathBuf::from("/work/zst")));
+        assert_eq!(scan[0].messages[0].content, "compressed hello");
+
+        let inventory = connector.inventory(&connector.default_roots()).unwrap();
+        assert_eq!(inventory.entries.len(), 1);
     }
 
     #[test]
