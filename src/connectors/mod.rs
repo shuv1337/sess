@@ -42,6 +42,69 @@ impl IntoIterator for ConnectorScan {
     }
 }
 
+/// How a discovered source is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A regular file, copied as bytes.
+    File,
+    /// A live SQLite database, which must be copied with a WAL-safe method.
+    Sqlite,
+}
+
+/// Why a discovered source matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceRole {
+    /// Parsed into conversations.
+    Indexable,
+    /// Read to enrich conversations (metadata), not parsed on its own.
+    Auxiliary,
+    /// Not indexed today but worth preserving.
+    ArchiveOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InventoryEntry {
+    pub path: PathBuf,
+    pub kind: SourceKind,
+    pub role: SourceRole,
+}
+
+/// Every source a connector would read under the given roots, discovered with
+/// the same code that indexing uses but without parsing anything.
+#[derive(Debug, Default)]
+pub struct SourceInventory {
+    pub entries: Vec<InventoryEntry>,
+    pub complete: bool,
+}
+
+impl SourceInventory {
+    pub fn push(&mut self, path: PathBuf, kind: SourceKind, role: SourceRole) {
+        self.entries.push(InventoryEntry { path, kind, role });
+    }
+}
+
+/// Run a connector's file discovery with a predicate that records every
+/// candidate and declines to parse it.
+pub(crate) fn inventory_files(
+    discover: impl FnOnce(&dyn Fn(&Path) -> Result<bool>) -> Result<ConnectorScan>,
+) -> Result<SourceInventory> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let scan = discover(&|path| {
+        found.borrow_mut().push(path.to_path_buf());
+        Ok(false)
+    })?;
+    let mut inventory = SourceInventory {
+        entries: Vec::new(),
+        complete: scan.complete,
+    };
+    for path in found.into_inner() {
+        inventory.push(path, SourceKind::File, SourceRole::Indexable);
+    }
+    Ok(inventory)
+}
+
 /// Action to take when a file fails to parse.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ErrorAction {
@@ -95,6 +158,9 @@ pub trait Connector: Send + Sync {
     fn source_exists(&self, path: &Path) -> Result<bool> {
         Ok(path.try_exists()?)
     }
+
+    /// Every source this connector would read under `roots`, without parsing.
+    fn inventory(&self, roots: &[PathBuf]) -> Result<SourceInventory>;
 
     /// Error handling policy for this connector.
     fn on_parse_error(&self, _path: &Path, _error: &anyhow::Error) -> ErrorAction {

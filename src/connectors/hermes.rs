@@ -129,6 +129,28 @@ impl Connector for HermesConnector {
         Some(PARSER_REVISION)
     }
 
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        let mut inventory = crate::connectors::SourceInventory {
+            complete: true,
+            ..Default::default()
+        };
+        for root in roots {
+            let db_path = if root.is_file() {
+                root.clone()
+            } else {
+                root.join("state.db")
+            };
+            if db_path.is_file() {
+                inventory.push(
+                    db_path,
+                    crate::connectors::SourceKind::Sqlite,
+                    crate::connectors::SourceRole::Indexable,
+                );
+            }
+        }
+        Ok(inventory)
+    }
+
     fn source_exists(&self, path: &Path) -> Result<bool> {
         let Some((root, session_id)) = parse_database_source_path(path, Agent::Hermes) else {
             return Ok(path.try_exists()?);

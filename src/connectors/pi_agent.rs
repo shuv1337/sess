@@ -416,6 +416,19 @@ impl Connector for PiAgentConnector {
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
     }
+
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        crate::connectors::inventory_files(|record| {
+            self.scan_matching(
+                roots,
+                Agent::PiAgent,
+                false,
+                &HashSet::new(),
+                "inventory",
+                record,
+            )
+        })
+    }
 }
 
 impl Connector for PiFamilyConnector {
@@ -480,6 +493,22 @@ impl Connector for PiFamilyConnector {
 
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
+    }
+
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        let helper = PiAgentConnector {
+            home_dir: self.home_dir.clone(),
+        };
+        crate::connectors::inventory_files(|record| {
+            helper.scan_matching(
+                roots,
+                self.agent,
+                self.accept_any_jsonl,
+                &HashSet::new(),
+                "inventory",
+                record,
+            )
+        })
     }
 }
 

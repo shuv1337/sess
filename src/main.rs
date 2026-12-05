@@ -10,6 +10,7 @@ mod indexer;
 mod model;
 mod scope;
 mod search;
+mod sources;
 mod storage;
 mod tui;
 mod usage;
@@ -109,7 +110,10 @@ fn run() -> Result<()> {
     // An index preview is the one command with a filesystem read-only
     // contract. All other commands retain the normal create-on-first-use
     // behavior for the sess data directory.
-    if !matches!(&cli.command, Some(Commands::Index { dry_run: true, .. })) {
+    if !matches!(
+        &cli.command,
+        Some(Commands::Index { dry_run: true, .. } | Commands::Sources { .. })
+    ) {
         std::fs::create_dir_all(&data_dir)?;
     }
 
@@ -409,6 +413,22 @@ fn run() -> Result<()> {
                 print!("{}", usage::render_terminal(&report, top));
             }
         }
+        Some(Commands::Sources {
+            json,
+            exclude_agent,
+        }) => {
+            let excluded = exclude_agent
+                .iter()
+                .map(|agent| agent.parse::<model::Agent>())
+                .collect::<Result<Vec<_>>>()?;
+            let report = sources::collect(&connectors::all_connectors(), &excluded);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                sources::print_summary(&report);
+            }
+        }
+
         Some(Commands::Agents { json }) => {
             use connectors::Connector;
 

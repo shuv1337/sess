@@ -187,6 +187,18 @@ pub enum Commands {
         html: Option<PathBuf>,
     },
 
+    /// List every transcript file and database sess would read, without
+    /// parsing or touching the index (used to build archive transfer lists)
+    Sources {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Leave out an agent (repeatable), e.g. `--exclude-agent hermes`
+        #[arg(long = "exclude-agent", value_name = "AGENT")]
+        exclude_agent: Vec<String>,
+    },
+
     /// List detected agents
     Agents {
         /// Output as JSON

@@ -41,6 +41,7 @@ Use the command help for the complete, generated interface:
 
 ```bash
 ./target/release/sess agents --json
+./target/release/sess sources --json --exclude-agent hermes
 ./target/release/sess stats --json
 ./target/release/sess usage
 ```
@@ -48,6 +49,9 @@ Use the command help for the complete, generated interface:
 `search` accepts agent, workspace, date, pagination, and ranking filters. Use
 `--semantic` on a search to combine keyword results with embeddings when they
 are available. `view` accepts either a conversation ID or its source path.
+`sources` lists every transcript file and SQLite store each connector would
+read (with size, mtime and, for SQLite, the `-wal` mtime) without parsing
+anything or touching the index; it is the input for archive transfer lists.
 
 ### Project scope
 
@@ -151,7 +155,7 @@ intentionally mutually exclusive.
 | Source | Default location | Override |
 |---|---|---|
 | Claude Code | `~/.claude/projects` | — |
-| Codex CLI | `~/.codex/sessions`, `~/.codex/archived_sessions` | `CODEX_HOME` |
+| Codex CLI | `~/.codex/sessions`, `~/.codex/archived_sessions` (`rollout-*.jsonl`, zstd-compressed `rollout-*.jsonl.zst`, legacy `.json`) | `CODEX_HOME` |
 | Cursor (IDE agent, `cursor-agent`, Cursor SDK) | `~/.cursor/projects/*/agent-transcripts` (incl. `compaction/` segments); chat metadata from `~/.cursor/chats` | — |
 | Factory Droid | `~/.factory/sessions` | — |
 | Hermes Agent | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `HERMES_HOME` |

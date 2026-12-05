@@ -147,6 +147,39 @@ impl Connector for OpenCodeConnector {
         Some(PARSER_REVISION)
     }
 
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        use crate::connectors::{SourceKind, SourceRole};
+        let mut inventory = crate::connectors::SourceInventory {
+            complete: true,
+            ..Default::default()
+        };
+        for (_, family) in discover_opencode_families(roots) {
+            for database in family.databases {
+                inventory.push(database, SourceKind::Sqlite, SourceRole::Indexable);
+            }
+            for storage in family.legacy_roots {
+                for kind in ["session", "message", "part"] {
+                    let dir = storage.join(kind);
+                    if !dir.is_dir() {
+                        continue;
+                    }
+                    for entry in WalkDir::new(&dir).follow_links(true) {
+                        match entry {
+                            Ok(entry) if entry.file_type().is_file() => inventory.push(
+                                entry.into_path(),
+                                SourceKind::File,
+                                SourceRole::Indexable,
+                            ),
+                            Ok(_) => {}
+                            Err(_) => inventory.complete = false,
+                        }
+                    }
+                }
+            }
+        }
+        Ok(inventory)
+    }
+
     fn source_exists(&self, path: &Path) -> Result<bool> {
         let Some((root, session_id)) = parse_database_source_path(path, Agent::OpenCode) else {
             // OpenCode sessions now use one virtual identity regardless of

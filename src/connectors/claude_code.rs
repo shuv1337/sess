@@ -156,6 +156,10 @@ impl Connector for ClaudeCodeConnector {
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
     }
+
+    fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
+        crate::connectors::inventory_files(|record| self.scan_matching(roots, "inventory", record))
+    }
 }
 
 fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {

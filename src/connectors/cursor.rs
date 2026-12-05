@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use walkdir::WalkDir;
 
-use crate::connectors::{Connector, ConnectorScan, file_modified_since, source_file};
+use crate::connectors::{
+    Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, file_modified_since,
+    inventory_files, source_file,
+};
 use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, source_fingerprint};
 
 const PARSER_REVISION: &str = "1";
@@ -137,6 +140,42 @@ impl Connector for CursorConnector {
 
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
+    }
+
+    fn inventory(&self, roots: &[PathBuf]) -> Result<SourceInventory> {
+        let mut inventory =
+            inventory_files(|record| self.scan_matching(roots, "inventory", record))?;
+        let transcripts: Vec<PathBuf> = inventory
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        for transcript in transcripts {
+            for segment in compaction_segments(&transcript) {
+                inventory.push(segment, SourceKind::File, SourceRole::Indexable);
+            }
+        }
+        for root in roots {
+            let Ok(workspaces) = std::fs::read_dir(chats_dir_for(root)) else {
+                continue;
+            };
+            for workspace in workspaces.flatten() {
+                let Ok(chats) = std::fs::read_dir(workspace.path()) else {
+                    continue;
+                };
+                for chat in chats.flatten() {
+                    let meta = chat.path().join("meta.json");
+                    if meta.is_file() {
+                        inventory.push(meta, SourceKind::File, SourceRole::Auxiliary);
+                    }
+                    let store = chat.path().join("store.db");
+                    if store.is_file() {
+                        inventory.push(store, SourceKind::Sqlite, SourceRole::ArchiveOnly);
+                    }
+                }
+            }
+        }
+        Ok(inventory)
     }
 }
 
