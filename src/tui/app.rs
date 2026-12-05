@@ -363,7 +363,8 @@ impl App {
         self.agent_filter = match self.agent_filter {
             None => Some(Agent::ClaudeCode),
             Some(Agent::ClaudeCode) => Some(Agent::Codex),
-            Some(Agent::Codex) => Some(Agent::Factory),
+            Some(Agent::Codex) => Some(Agent::Cursor),
+            Some(Agent::Cursor) => Some(Agent::Factory),
             Some(Agent::Factory) => Some(Agent::Hermes),
             Some(Agent::Hermes) => Some(Agent::OhMyPi),
             Some(Agent::OhMyPi) => Some(Agent::OpenCode),

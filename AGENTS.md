@@ -5,7 +5,7 @@
 - Rust 2024 CLI/TUI (`sess`) for indexing and searching coding-agent transcripts.
 - Connectors in `src/connectors/` normalize source records into `Conversation`/`Message`.
 - SQLite is the source of truth; Tantivy is a derived search index. `src/indexer.rs` must keep both consistent.
-- Supported sources: Claude Code, Codex CLI, Factory Droid, Hermes, Oh My Pi,
+- Supported sources: Claude Code, Codex CLI, Cursor, Factory Droid, Hermes, Oh My Pi,
   OpenCode, Pi Agent-compatible layouts, Prime Agent, and shuvlr.
 
 ## Connector conventions

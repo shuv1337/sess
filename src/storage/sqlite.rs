@@ -79,6 +79,7 @@ fn agent_from_slug(slug: &str, column: usize) -> rusqlite::Result<Agent> {
     match slug {
         "claude_code" => Ok(Agent::ClaudeCode),
         "codex" => Ok(Agent::Codex),
+        "cursor" => Ok(Agent::Cursor),
         "factory" => Ok(Agent::Factory),
         "hermes" => Ok(Agent::Hermes),
         "oh_my_pi" => Ok(Agent::OhMyPi),

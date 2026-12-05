@@ -3,7 +3,7 @@
 > Search coding-agent transcripts from one local index.
 
 `sess` is a local-first Rust CLI and terminal UI for people who work across
-Claude Code, Codex CLI, Factory Droid, Hermes Agent, Oh My Pi, OpenCode, Pi Agent,
+Claude Code, Codex CLI, Cursor, Factory Droid, Hermes Agent, Oh My Pi, OpenCode, Pi Agent,
 Prime Agent, and shuvlr sessions. It normalizes local
 transcripts into SQLite, derives a Tantivy keyword index, and can add optional
 FastEmbed-powered semantic ranking.
@@ -152,10 +152,11 @@ intentionally mutually exclusive.
 |---|---|---|
 | Claude Code | `~/.claude/projects` | — |
 | Codex CLI | `~/.codex/sessions`, `~/.codex/archived_sessions` | `CODEX_HOME` |
+| Cursor (IDE agent, `cursor-agent`, Cursor SDK) | `~/.cursor/projects/*/agent-transcripts` (incl. `compaction/` segments); chat metadata from `~/.cursor/chats` | — |
 | Factory Droid | `~/.factory/sessions` | — |
 | Hermes Agent | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `HERMES_HOME` |
 | Oh My Pi | `~/.omp/agent` | — |
-| OpenCode / shuvcode | `~/.local/share/opencode/storage`, `~/.local/share/opencode/*.db` | `OPENCODE_STORAGE_ROOT`, `OPENCODE_DB` |
+| OpenCode / shuvcode | `~/.local/share/opencode/storage`, `~/.local/share/opencode/*.db`, `~/.local/share/shuvcode/*.db` | `OPENCODE_STORAGE_ROOT`, `OPENCODE_DB` |
 | Pi Agent and compatible layouts | `~/.pi/agent`, `~/.shuvpi/agent`, `~/.shuvhelm/pi-agent`, `~/.shuvhelm/mate`, `~/.local/share/shiv`, `~/.openclaw` | `SESS_PI_AGENT_DIRS`, `PI_CODING_AGENT_DIR`, `SHIV_AGENT_DIR`, `OPENCLAW_HOME` |
 | Prime Agent | `~/.prime/agent` | — |
 | shuvlr | `~/.shuvlr` | — |

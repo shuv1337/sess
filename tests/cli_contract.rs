@@ -41,7 +41,7 @@ fn make_conversation(
         Agent::PiAgent | Agent::Factory | Agent::OhMyPi | Agent::PrimeAgent | Agent::Shuvlr => {
             (Some("anthropic"), "claude-sonnet", 100, 50, Some(0.01))
         }
-        Agent::Codex => (Some("openai"), "gpt-5", 200, 100, None),
+        Agent::Codex | Agent::Cursor => (Some("openai"), "gpt-5", 200, 100, None),
         Agent::ClaudeCode => (None, "claude-opus", 80, 40, None),
         Agent::Hermes => (Some("openrouter"), "hermes-model", 50, 25, Some(0.02)),
         Agent::OpenCode => (Some("openai"), "gpt-5-mini", 40, 20, Some(0.001)),

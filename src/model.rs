@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum Agent {
     ClaudeCode,
     Codex,
+    Cursor,
     Factory,
     Hermes,
     OhMyPi,
@@ -23,6 +24,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => "claude_code",
             Agent::Codex => "codex",
+            Agent::Cursor => "cursor",
             Agent::Factory => "factory",
             Agent::Hermes => "hermes",
             Agent::OhMyPi => "oh_my_pi",
@@ -37,6 +39,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => "Claude Code",
             Agent::Codex => "Codex",
+            Agent::Cursor => "Cursor",
             Agent::Factory => "Factory Droid",
             Agent::Hermes => "Hermes Agent",
             Agent::OhMyPi => "Oh My Pi",
@@ -51,6 +54,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => "●",
             Agent::Codex => "◆",
+            Agent::Cursor => "⬢",
             Agent::Factory => "⬟",
             Agent::Hermes => "♦",
             Agent::OhMyPi => "◭",
@@ -65,6 +69,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => (147, 112, 219), // Purple
             Agent::Codex => (50, 205, 50),        // Green
+            Agent::Cursor => (226, 232, 240),     // Slate white
             Agent::Factory => (245, 158, 11),     // Amber
             Agent::Hermes => (0, 206, 209),       // Dark turquoise
             Agent::OhMyPi => (251, 113, 133),     // Rose
@@ -89,6 +94,7 @@ impl std::str::FromStr for Agent {
         match s.to_lowercase().as_str() {
             "claude_code" | "claude" | "claudecode" => Ok(Agent::ClaudeCode),
             "codex" => Ok(Agent::Codex),
+            "cursor" | "cursor_agent" | "cursor-agent" => Ok(Agent::Cursor),
             "factory" | "factory_droid" | "droid" => Ok(Agent::Factory),
             "hermes" | "hermes_agent" | "hermesagent" => Ok(Agent::Hermes),
             "oh_my_pi" | "ohmypi" | "omp" => Ok(Agent::OhMyPi),
@@ -758,6 +764,7 @@ mod tests {
         let icons: Vec<&str> = [
             Agent::ClaudeCode,
             Agent::Codex,
+            Agent::Cursor,
             Agent::Factory,
             Agent::Hermes,
             Agent::OhMyPi,
@@ -769,7 +776,7 @@ mod tests {
         .iter()
         .map(|a| a.icon())
         .collect();
-        assert_eq!(icons.len(), 9);
+        assert_eq!(icons.len(), 10);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
@@ -780,6 +787,7 @@ mod tests {
         let colors: Vec<(u8, u8, u8)> = [
             Agent::ClaudeCode,
             Agent::Codex,
+            Agent::Cursor,
             Agent::Factory,
             Agent::Hermes,
             Agent::OhMyPi,

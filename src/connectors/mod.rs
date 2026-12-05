@@ -276,6 +276,7 @@ pub fn all_connectors() -> Vec<Box<dyn Connector>> {
     vec![
         Box::new(crate::connectors::claude_code::ClaudeCodeConnector::new()),
         Box::new(crate::connectors::codex::CodexConnector::new()),
+        Box::new(crate::connectors::cursor::CursorConnector::new()),
         Box::new(crate::connectors::pi_agent::PiFamilyConnector::factory()),
         Box::new(crate::connectors::hermes::HermesConnector::new()),
         Box::new(crate::connectors::pi_agent::PiFamilyConnector::oh_my_pi()),
@@ -288,6 +289,7 @@ pub fn all_connectors() -> Vec<Box<dyn Connector>> {
 
 pub mod claude_code;
 pub mod codex;
+pub mod cursor;
 pub mod hermes;
 pub mod opencode;
 pub mod pi_agent;
@@ -439,11 +441,12 @@ mod tests {
     #[test]
     fn test_all_connectors_returns_supported_agents() {
         let connectors = all_connectors();
-        assert_eq!(connectors.len(), 9);
+        assert_eq!(connectors.len(), 10);
 
         let agents: Vec<Agent> = connectors.iter().map(|c| c.agent()).collect();
         assert!(agents.contains(&Agent::ClaudeCode));
         assert!(agents.contains(&Agent::Codex));
+        assert!(agents.contains(&Agent::Cursor));
         assert!(agents.contains(&Agent::Factory));
         assert!(agents.contains(&Agent::Hermes));
         assert!(agents.contains(&Agent::OhMyPi));
