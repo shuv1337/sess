@@ -218,6 +218,14 @@ fn isolated_index_command(data_dir: &Path, home_dir: &Path) -> Command {
 }
 
 fn run_index_with_codex_scan(scan_contents: &str, args: &[&str]) -> (String, usize) {
+    run_index_with_codex_scan_cleanup(scan_contents, args, None)
+}
+
+fn run_index_with_codex_scan_cleanup(
+    scan_contents: &str,
+    args: &[&str],
+    stale_cleanup: Option<&str>,
+) -> (String, usize) {
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = tmp.path().join("data");
     let home_dir = tmp.path().join("home");
@@ -241,6 +249,11 @@ fn run_index_with_codex_scan(scan_contents: &str, args: &[&str]) -> (String, usi
             1_000,
         ))
         .expect("seed retained row");
+    if let Some(value) = stale_cleanup {
+        storage
+            .set_meta("stale_cleanup", value)
+            .expect("stale cleanup setting");
+    }
     drop(storage);
 
     let mut command = isolated_index_command(&data_dir, &home_dir);
@@ -595,11 +608,20 @@ fn dry_run_does_not_preview_deletion_for_an_incomplete_connector_scan() {
 }
 
 #[test]
-fn completed_connector_scan_still_deletes_confirmed_missing_rows() {
+fn completed_connector_scan_deletes_confirmed_missing_rows_when_cleanup_is_on() {
+    let valid_empty_rollout = r#"{"type":"session_meta","payload":{"id":"empty","cwd":"/project"}}
+"#;
+    let (_, retained) =
+        run_index_with_codex_scan_cleanup(valid_empty_rollout, &["--full"], Some("on"));
+    assert_eq!(retained, 0);
+}
+
+#[test]
+fn completed_connector_scan_keeps_missing_rows_by_default() {
     let valid_empty_rollout = r#"{"type":"session_meta","payload":{"id":"empty","cwd":"/project"}}
 "#;
     let (_, retained) = run_index_with_codex_scan(valid_empty_rollout, &["--full"]);
-    assert_eq!(retained, 0);
+    assert_eq!(retained, 1);
 }
 
 #[test]

@@ -172,3 +172,47 @@ fn undetected_agent_rows_are_preserved_even_if_files_missing() {
     let stats = storage.stats().unwrap();
     assert_eq!(stats.total_conversations, 4);
 }
+
+#[test]
+fn moved_session_rows_are_removed_but_pruned_and_subagent_rows_are_kept() {
+    let tmp = TempDir::new().unwrap();
+    let files = TempDir::new().unwrap();
+    let mut storage = Storage::new(&tmp.path().join("sess.db")).unwrap();
+    let with_id = |agent, path: &std::path::Path, id: &str| {
+        let mut conv = make_conv(agent, path, id, 1_000);
+        conv.external_id = Some(id.to_string());
+        conv
+    };
+
+    // Codex compressed a rollout in place: old .jsonl is gone, .jsonl.zst exists.
+    let old_rollout = files.path().join("rollout-a.jsonl");
+    let new_rollout = files.path().join("rollout-a.jsonl.zst");
+    fs::write(&new_rollout, "z").unwrap();
+    // A harness pruned a session: gone, no replacement.
+    let pruned = files.path().join("pruned.jsonl");
+    // A Claude parent transcript is gone but its subagent file (same session ID,
+    // different file name) survives: the parent must be kept.
+    let parent = files.path().join("parent.jsonl");
+    let child = files.path().join("subagents/agent-1.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    fs::write(&child, "c").unwrap();
+
+    for conv in [
+        with_id(Agent::Codex, &old_rollout, "rollout-a"),
+        with_id(Agent::Codex, &new_rollout, "rollout-a"),
+        with_id(Agent::Codex, &pruned, "pruned"),
+        with_id(Agent::ClaudeCode, &parent, "session-1"),
+        with_id(Agent::ClaudeCode, &child, "session-1"),
+    ] {
+        storage.upsert_conversation(&conv).unwrap();
+    }
+
+    let detected = HashSet::from([Agent::Codex, Agent::ClaudeCode]);
+    let summary = storage
+        .delete_moved_sources_with(&detected, |_, path| Ok(path.try_exists()?))
+        .unwrap();
+    assert_eq!(summary.deleted_paths, vec![old_rollout]);
+    assert!(storage.has_source_path(&pruned).unwrap());
+    assert!(storage.has_source_path(&parent).unwrap());
+    assert!(storage.has_source_path(&new_rollout).unwrap());
+}

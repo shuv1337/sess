@@ -143,6 +143,15 @@ not elapsed. `--no-refresh` disables only the age-based refresh;
 `--no-auto-index` disables automatic indexing entirely.
 `--max-age` accepts values such as `5m`, `1h`, and `2h30m`.
 
+Indexed conversations are kept when their source file or database row
+disappears, because harnesses prune their own transcripts (Claude Code after
+30 days, for example) and the index is often the last copy. The one exception
+is a session that moved: when the same session ID and file name are indexed
+under a path that still exists (Codex archiving or compressing a rollout), the
+old row is removed. `sess config --stale-cleanup on` restores the previous
+behaviour of deleting every row whose source is gone; `sess config` shows the
+current setting for the data directory.
+
 Use `index --full` to rescan all supported transcript roots, or combine it with
 `--dry-run` to inspect the full prospective update without creating files,
 running migrations, or mutating SQLite, Tantivy, or embeddings. Use `index

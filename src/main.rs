@@ -265,7 +265,14 @@ fn run() -> Result<()> {
                 }
                 println!("Would insert: {}", report.would_insert);
                 println!("Would update: {}", report.would_update);
-                println!("Would delete: {}", report.would_delete.len());
+                if report.stale_cleanup_enabled {
+                    println!("Would delete: {}", report.would_delete.len());
+                } else {
+                    println!(
+                        "Would delete: {} (moved sessions only; stale cleanup is off)",
+                        report.would_delete.len()
+                    );
+                }
                 for m in &report.would_delete {
                     println!(
                         "  - [{}] id={} {}",
@@ -426,6 +433,33 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 sources::print_summary(&report);
+            }
+        }
+
+        Some(Commands::Config {
+            stale_cleanup,
+            json,
+        }) => {
+            let storage = storage::Storage::new(&data_dir.join("sess.db"))?;
+            if let Some(value) = stale_cleanup {
+                let value = match value {
+                    cli::Toggle::On => "on",
+                    cli::Toggle::Off => "off",
+                };
+                storage.set_meta(indexer::STALE_CLEANUP_KEY, value)?;
+            }
+            let enabled = indexer::stale_cleanup_enabled(&storage)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "data_dir": data_dir,
+                        "stale_cleanup": if enabled { "on" } else { "off" },
+                    })
+                );
+            } else {
+                println!("data_dir: {}", data_dir.display());
+                println!("stale_cleanup: {}", if enabled { "on" } else { "off" });
             }
         }
 

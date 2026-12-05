@@ -582,11 +582,18 @@ impl Indexer {
         }
 
         // Stale deletion preview (read-only).
+        report.stale_cleanup_enabled = match storage {
+            Some(storage) => stale_cleanup_enabled(storage)?,
+            None => false,
+        };
         if let Some(storage) = storage {
-            let (would_delete, uncertain) = storage
-                .classify_missing_sources(&completed_agents, |agent, path| {
-                    Self::connector_source_exists(&connectors, agent, path)
-                })?;
+            let exists =
+                |agent, path: &Path| Self::connector_source_exists(&connectors, agent, path);
+            let (would_delete, uncertain) = if report.stale_cleanup_enabled {
+                storage.classify_missing_sources(&completed_agents, exists)?
+            } else {
+                storage.classify_moved_sources(&completed_agents, exists)?
+            };
             report.would_delete = would_delete;
             report.uncertain_paths = uncertain;
         }
@@ -727,11 +734,14 @@ impl Indexer {
         connectors: &[Box<dyn Connector>],
         completed_agents: &HashSet<Agent>,
     ) -> Result<StaleDeletionSummary> {
-        let summary = self
-            .storage
-            .delete_missing_sources_with(completed_agents, |agent, path| {
-                Self::connector_source_exists(connectors, agent, path)
-            })?;
+        let exists = |agent, path: &Path| Self::connector_source_exists(connectors, agent, path);
+        let summary = if stale_cleanup_enabled(&self.storage)? {
+            self.storage
+                .delete_missing_sources_with(completed_agents, exists)?
+        } else {
+            self.storage
+                .delete_moved_sources_with(completed_agents, exists)?
+        };
         if !summary.deleted_ids.is_empty() {
             self.tantivy.delete_conversations(&summary.deleted_ids)?;
         }
@@ -764,6 +774,17 @@ pub struct IndexDryRunReport {
     pub would_update: usize,
     pub would_delete: Vec<MissingSource>,
     pub uncertain_paths: Vec<(i64, PathBuf, String)>,
+    pub stale_cleanup_enabled: bool,
+}
+
+/// Data-dir setting: delete indexed conversations whose source file or row
+/// has disappeared. Off by default, because harnesses delete their own old
+/// transcripts (e.g. Claude Code after 30 days) and the index is often the
+/// last copy. Enable with `sess config --stale-cleanup on`.
+pub const STALE_CLEANUP_KEY: &str = "stale_cleanup";
+
+pub fn stale_cleanup_enabled(storage: &Storage) -> Result<bool> {
+    Ok(storage.get_meta(STALE_CLEANUP_KEY)?.as_deref() == Some("on"))
 }
 
 #[cfg(test)]
@@ -977,6 +998,49 @@ mod tests {
         let indexer = Indexer::new(&data_dir, false).unwrap();
         assert!(data_dir.join("sess.db").exists());
         assert!(data_dir.join("tantivy").exists());
+    }
+
+    #[test]
+    fn missing_sources_are_kept_unless_stale_cleanup_is_on() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
+        indexer.tantivy.start_writer().unwrap();
+        let missing = temp_dir.path().join("pruned-by-harness.jsonl");
+        let conv = crate::model::Conversation {
+            agent: Agent::ClaudeCode,
+            external_id: Some("gone".to_string()),
+            title: Some("Gone".to_string()),
+            workspace: None,
+            source_path: missing.clone(),
+            source_files: Vec::new(),
+            source_fingerprint: "fp".to_string(),
+            started_at: Some(1000),
+            ended_at: Some(2000),
+            messages: vec![crate::model::Message {
+                idx: 0,
+                role: crate::model::Role::User,
+                content: "keep me".to_string(),
+                timestamp: Some(1000),
+                model: None,
+            }],
+            usage: vec![],
+            metadata: Default::default(),
+        };
+        indexer
+            .index_conversation(&conv, &mut IndexStats::default())
+            .unwrap();
+        indexer.tantivy.commit().unwrap();
+
+        let connectors = crate::connectors::all_connectors();
+        let completed = HashSet::from([Agent::ClaudeCode]);
+        assert!(!stale_cleanup_enabled(&indexer.storage).unwrap());
+        let summary = indexer.delete_missing(&connectors, &completed).unwrap();
+        assert!(summary.deleted_ids.is_empty());
+        assert!(indexer.storage.has_source_path(&missing).unwrap());
+
+        indexer.storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        let summary = indexer.delete_missing(&connectors, &completed).unwrap();
+        assert_eq!(summary.deleted_ids.len(), 1);
     }
 
     #[test]

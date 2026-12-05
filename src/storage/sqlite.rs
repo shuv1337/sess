@@ -974,6 +974,96 @@ impl Storage {
         Ok(summary)
     }
 
+    /// Rows whose source is missing because the session moved: another row
+    /// of the same agent has the same session ID and file name (ignoring a
+    /// `.zst` suffix) and its source still exists. Used when stale cleanup is
+    /// off, so Codex archiving/compression and similar moves do not leave
+    /// duplicate rows while sessions pruned by their harness stay indexed.
+    pub fn classify_moved_sources<F>(
+        &self,
+        detected_agents: &HashSet<Agent>,
+        source_exists: F,
+    ) -> Result<MissingSourceClassification>
+    where
+        F: Fn(Agent, &Path) -> Result<bool>,
+    {
+        let (missing, uncertain) = self.classify_missing_sources(detected_agents, source_exists)?;
+        if missing.is_empty() {
+            return Ok((missing, uncertain));
+        }
+
+        fn move_key(
+            agent: &str,
+            external_id: &str,
+            path: &Path,
+        ) -> Option<(String, String, String)> {
+            let name = path.file_name()?.to_string_lossy();
+            let name = name.strip_suffix(".zst").unwrap_or(&name).to_string();
+            Some((agent.to_string(), external_id.to_string(), name))
+        }
+
+        let missing_ids: HashSet<i64> = missing.iter().map(|row| row.id).collect();
+        let uncertain_ids: HashSet<i64> = uncertain.iter().map(|row| row.0).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent, external_id, source_path FROM conversations
+             WHERE external_id IS NOT NULL AND external_id != ''",
+        )?;
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut live_keys = HashSet::new();
+        let mut keys_by_id = std::collections::HashMap::new();
+        for (id, agent, external_id, path) in &rows {
+            let Some(key) = move_key(agent, external_id, Path::new(path)) else {
+                continue;
+            };
+            if !missing_ids.contains(id) && !uncertain_ids.contains(id) {
+                live_keys.insert(key.clone());
+            }
+            keys_by_id.insert(*id, key);
+        }
+        let moved = missing
+            .into_iter()
+            .filter(|row| {
+                keys_by_id
+                    .get(&row.id)
+                    .is_some_and(|key| live_keys.contains(key))
+            })
+            .collect();
+        Ok((moved, uncertain))
+    }
+
+    /// Delete the rows `classify_moved_sources` reports.
+    pub fn delete_moved_sources_with<F>(
+        &mut self,
+        detected_agents: &HashSet<Agent>,
+        source_exists: F,
+    ) -> Result<StaleDeletionSummary>
+    where
+        F: Fn(Agent, &Path) -> Result<bool>,
+    {
+        let (moved, uncertain) = self.classify_moved_sources(detected_agents, source_exists)?;
+        let mut summary = StaleDeletionSummary {
+            uncertain_paths: uncertain,
+            ..Default::default()
+        };
+        if moved.is_empty() {
+            return Ok(summary);
+        }
+        let tx = self.conn.transaction()?;
+        for row in &moved {
+            tx.execute("DELETE FROM conversations WHERE id = ?", [row.id])?;
+            summary.deleted_ids.push(row.id);
+            summary.deleted_paths.push(row.source_path.clone());
+        }
+        tx.commit()?;
+        Ok(summary)
+    }
+
     /// Conversation ids whose workspace is inside the given project scope
     /// (or unrecorded). Used to constrain result sets built outside SQL,
     /// e.g. semantic search hits.

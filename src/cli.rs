@@ -199,6 +199,18 @@ pub enum Commands {
         exclude_agent: Vec<String>,
     },
 
+    /// Show or change settings stored in the data directory
+    Config {
+        /// Delete indexed conversations whose source has disappeared
+        /// (default: off, so the index keeps sessions harnesses have pruned)
+        #[arg(long, value_enum, value_name = "on|off")]
+        stale_cleanup: Option<Toggle>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List detected agents
     Agents {
         /// Output as JSON
@@ -431,6 +443,13 @@ impl StatsOutput {
             }),
         }
     }
+}
+
+/// An on/off setting value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Toggle {
+    On,
+    Off,
 }
 
 #[cfg(test)]
