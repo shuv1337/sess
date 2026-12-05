@@ -61,6 +61,17 @@ Nothing in sync, indexing, redaction or search calls an LLM.
   rows whose source vanished (it already spares incomplete/undetected agents).
   Indexer scan state (completeness, parser revision, roots) is keyed by agent.
 - Claude, Codex and Pi connectors already follow symlinks when walking.
+- Codex compresses finished rollouts in place (`X.jsonl` → `X.jsonl.zst`).
+  sess read only `.jsonl` until `6723293`, so it had indexed 1 of 3,635
+  rollouts on shuvdev. The logical key for a Codex rollout strips `.zst`, so
+  the compressed and uncompressed copies in `raw/` index as one conversation.
+- The NFS export squashes every write to UID 977 (`systemd-oom` on shuvdev).
+  Archive files are therefore owned by that UID, not `shuv`.
+- The local index's stale cleanup deleted 1,456 conversations between
+  2026-12-02 and 12-04 (931 in the first catch-up run after the outage), mostly
+  sessions whose source files the harnesses had already removed (Claude Code's
+  oldest surviving transcript is from 2026-07-28). Those rows exist only in
+  older backups of the local index, if anywhere.
 - `/usr/bin/rrsync` rejects any command other than rsync, so it cannot carry
   `sqlite3_rsync`, which needs its own remote executable.
 - `rsync --append`/`--append-verify` skip a destination that is already as
@@ -430,10 +441,22 @@ LaunchAgent files.
 
 ## 10. Build order (from review)
 
-1. Cursor connector (done: 821 conversations / 40,911 messages from shuvdev in ~3s).
-2. `sess sources --json`, discovery only, with fixtures; indexable vs
-   auxiliary vs archive-only inputs; Hermes excluded.
-3. WAL-safe backup and restore test of the existing local index.
+1. Cursor connector. **Done** (`f22e8e5`): 821 conversations / 40,911
+   messages from shuvdev in ~3s.
+2. `sess sources --json`. **Done** (`59f34e5`). Run on all three hosts
+   (2026-12-04):
+
+   | host | claude | codex | cursor | opencode/shuvcode | pi family | total |
+   | --- | --- | --- | --- | --- | --- | --- |
+   | shuvdev | 524 (1.3G) | 3,635 after fix | 849 + 11 aux (111M) | 12 DBs + 320,966 legacy files (11.2G) | 3,431 (1.8G) | ~16G |
+   | shuvbot | 337 (334M) | 540 (1.1G) | 390 + 10 aux (68M) | 4 DBs (2.0G) | 285 (136M) | ~3.6G |
+   | shuvmbp | 46 (59M) | 2 | 0 | 1 DB (117M) | 0 | ~0.2G |
+
+   Also fixed on the way: Codex `.jsonl.zst` (`6723293`).
+3. WAL-safe backup and restore test of the existing local index. **Done**:
+   `sess-archive/legacy/shuvdev-sess-index-20261204/sess.db` (3.6G,
+   `integrity_check` ok, sha256 recorded); restored copy rebuilt Tantivy in 66s
+   and searched 15,196 conversations including 1,515 Hermes.
 4. One raw file and one SQLite replica through receiver, receipt, retry, restore.
 5. Host-aware identity, redaction, receipt-driven indexing; Antigravity summary
    connector; `sess-recall`.
