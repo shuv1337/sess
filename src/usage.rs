@@ -566,8 +566,7 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
             total.saturating_add(event.payload.tokens.total)
         });
     let selected: Vec<_> = deduplicated
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|event| event_matches_time(event, filters))
         .collect();
 
@@ -900,30 +899,10 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
     let (trend, trend_is_sparse) =
         finish_timeline(timeline, bucket, timeline_since, timeline_until);
 
-    // Cache attribution keeps predecessors that only the provider, model,
-    // variant, task, or time filters removed, so a selected turn is still
-    // compared with the invocation that actually preceded it.
-    let separate_context = !filters.providers.is_empty()
-        || !filters.models.is_empty()
-        || !filters.variants.is_empty()
-        || !filters.tasks.is_empty();
-    let (context_events, selection) = if separate_context {
-        (
-            deduplicated_events(
-                dataset
-                    .events
-                    .iter()
-                    .filter(|event| event_matches_context(event, filters)),
-            ),
-            cache::Selection::Keyed,
-        )
-    } else {
-        (deduplicated, cache::Selection::Time(filters))
-    };
     let cache_health = cache::build_cache_health(cache::CacheInputs {
-        context: &context_events,
+        events: &dataset.events,
+        filters,
         selected: &selected,
-        selection,
         bucket,
         trend: &trend,
         totals: &totals.tokens,
@@ -2291,6 +2270,7 @@ fn visible_rows(rows: &[UsageBreakdown], top: usize) -> Vec<&UsageBreakdown> {
 
 fn harness_icon(key: &str) -> &'static str {
     match key {
+        "antigravity" => "✦",
         "claude_code" => "●",
         "codex" => "◆",
         "factory" => "⬟",
@@ -2572,6 +2552,7 @@ pub fn render_html(report: &UsageReport, top: usize) -> String {
     .trend .cache-line.hit{{stroke:var(--good)}}.trend .cache-line.miss{{stroke:var(--warn)}}
     .trend .cache-line.break{{stroke:var(--bad);stroke-dasharray:5 4}}
     .trend .cache-point{{fill:var(--surface);stroke:var(--good);stroke-width:2}}
+    .trend .cache-point.miss{{stroke:var(--warn)}}.trend .cache-point.break{{stroke:var(--bad)}}
     footer{{display:flex;justify-content:space-between;gap:20px;margin-top:30px;padding:18px 2px;color:var(--text-dim);font-size:.75rem}}
     @media(max-width:900px){{.hero{{grid-template-columns:1fr 1fr}}.metric.primary{{grid-column:1/-1}}.coverage{{grid-template-columns:1fr 1fr}}.two-up{{grid-template-columns:1fr}}.quality-grid{{grid-template-columns:1fr}}}}
     @media(max-width:560px){{main{{width:min(100% - 22px,1180px);padding-top:30px}}.hero{{grid-template-columns:1fr}}.metric.primary{{grid-column:auto}}.coverage{{grid-template-columns:1fr 1fr}}section{{padding:19px}}.model-row{{grid-template-columns:32px minmax(0,1fr) auto}}.model-share{{display:none}}footer{{display:block}}}}

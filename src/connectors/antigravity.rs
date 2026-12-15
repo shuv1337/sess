@@ -131,50 +131,70 @@ impl Connector for AntigravityConnector {
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
         let mut sources = ScanSources::default();
         let mut complete = true;
-        let mut seen = HashSet::new();
         let mut databases = Vec::new();
-        let mut modified = since_ts.is_none();
+        // Roots that share one canonical database still have their own
+        // `brain/` directories, so each stays a transcript candidate.
+        let mut aliases = HashMap::<PathBuf, Vec<PathBuf>>::new();
+        // Roots whose summaries are unknown this run; their transcripts may
+        // belong to any conversation.
+        let mut uncertain_roots = Vec::new();
+        let mut db_modified = since_ts.is_none();
         for root in roots {
             let database = match sources.resolve(root.join(SUMMARY_DB)) {
-                Ok(Some(database)) if seen.insert(database.clone()) => database,
-                Ok(_) => continue,
+                Ok(Some(database)) => database,
+                Ok(None) => continue,
                 Err(error) => {
                     complete = false;
+                    uncertain_roots.push(root.clone());
                     warn_scan_error(root, &error);
                     continue;
                 }
             };
+            let alias_roots = aliases.entry(database.clone()).or_default();
+            alias_roots.push(root.clone());
+            if alias_roots.len() > 1 {
+                continue;
+            }
             let wal = sidecar(&database, "-wal");
             match wal.try_exists() {
                 Ok(has_wal) => {
-                    modified |= file_modified_since(&database, since_ts)
+                    db_modified |= file_modified_since(&database, since_ts)
                         || (has_wal && file_modified_since(&wal, since_ts));
                 }
                 Err(error) => {
                     complete = false;
-                    modified = true;
+                    db_modified = true;
                     warn_scan_error(root, &error);
                 }
             }
             databases.push((root, database));
         }
         // Usage lives in per-conversation transcripts that change without
-        // touching the summary database.
-        if !modified {
-            for (root, _) in &databases {
-                match transcripts_modified_since(root, since_ts) {
-                    Ok(changed) => modified |= changed,
+        // touching the summary database. When only transcripts changed, only
+        // those conversations are rebuilt.
+        let mut changed_ids = None;
+        if !db_modified {
+            let mut changed = HashSet::new();
+            for root in roots.iter().filter(|root| {
+                aliases
+                    .values()
+                    .any(|alias_roots| alias_roots.contains(root))
+            }) {
+                match changed_transcript_ids(root, since_ts) {
+                    Ok(ids) => changed.extend(ids),
                     Err(error) => {
                         complete = false;
-                        modified = true;
+                        db_modified = true;
                         warn_scan_error(root, &format!("{error:#}"));
+                        break;
                     }
                 }
-                if modified {
-                    break;
-                }
+            }
+            if !db_modified {
+                changed_ids = Some(changed);
             }
         }
+        let parse = db_modified || changed_ids.as_ref().is_some_and(|ids| !ids.is_empty());
 
         // Treat the roots as one source for incremental parsing: when any DB
         // changes, its copies still have to compete with unchanged peers.
@@ -184,7 +204,11 @@ impl Connector for AntigravityConnector {
         // from a peer copy when the winning root has no transcript.
         let mut holders = HashMap::<String, Vec<PathBuf>>::new();
         for (root, database) in databases {
-            match read_summary_database(root, &database, modified) {
+            let alias_roots = aliases
+                .get(&database)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            match read_summary_database(root, &database, parse) {
                 Ok((ids, parsed)) => {
                     tracing::debug!(
                         agent = Agent::Antigravity.slug(),
@@ -195,7 +219,10 @@ impl Connector for AntigravityConnector {
                     );
                     sources.ids.insert(database, Ok(ids));
                     for (id, has_chunks, conversation) in parsed {
-                        holders.entry(id.clone()).or_default().push(root.clone());
+                        holders
+                            .entry(id.clone())
+                            .or_default()
+                            .extend(alias_roots.iter().cloned());
                         // Chunk-bearing copies beat summary-only copies, which
                         // beat copies with no text; ties keep the first root.
                         let rank = (has_chunks, !conversation.messages.is_empty());
@@ -219,10 +246,14 @@ impl Connector for AntigravityConnector {
                 }
                 Err(error) => {
                     complete = false;
+                    uncertain_roots.extend(alias_roots.iter().cloned());
                     warn_scan_error(root, &error);
                     sources.ids.insert(database, Err(format!("{error:#}")));
                 }
             }
+        }
+        if let Some(changed) = &changed_ids {
+            winners.retain(|id, _| changed.contains(id));
         }
 
         let attached: Vec<_> = winners
@@ -244,7 +275,17 @@ impl Connector for AntigravityConnector {
                         .sort_by(|left, right| left.path.cmp(&right.path));
                     conversation.usage = usage;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // A root whose summaries failed may hold this
+                    // conversation's only transcript; an empty replacement
+                    // could erase usage borrowed from it on an earlier scan.
+                    if uncertain_roots
+                        .iter()
+                        .any(|root| may_have_transcript(root, &id))
+                    {
+                        continue;
+                    }
+                }
                 Err(error) => {
                     // Never replace previously indexed usage with an empty
                     // read; keep the stored row and retry on the next scan.
@@ -350,7 +391,7 @@ impl Connector for AntigravityConnector {
             }
             match transcript_files(root) {
                 Ok(transcripts) => {
-                    for transcript in transcripts {
+                    for (_, transcript) in transcripts {
                         inventory.push(transcript, SourceKind::File, SourceRole::Indexable);
                     }
                 }
@@ -365,9 +406,20 @@ impl Connector for AntigravityConnector {
 }
 
 fn is_file(path: &Path) -> Result<bool> {
+    Ok(metadata(path)?.is_some_and(|metadata| metadata.is_file()))
+}
+
+fn is_dir(path: &Path) -> Result<bool> {
+    Ok(metadata(path)?.is_some_and(|metadata| metadata.is_dir()))
+}
+
+/// Metadata, `None` when the path (or a parent) does not exist.
+fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match path.metadata() {
-        Ok(metadata) => Ok(metadata.is_file()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
         Err(error) => Err(error).with_context(|| format!("Could not inspect {}", path.display())),
     }
 }
@@ -804,6 +856,10 @@ fn read_transcript_usage(
         );
     }
 
+    if steps.is_empty() {
+        // An empty or user-only log must not shadow a peer's populated one.
+        return Ok(None);
+    }
     let usage = steps
         .into_iter()
         .map(|(step_index, step)| planner_usage(conversation_id, step_index, step))
@@ -847,9 +903,9 @@ fn planner_usage(conversation_id: &str, step_index: u64, step: TranscriptStep) -
     record
 }
 
-/// Every transcript under `<root>/brain`, sorted. A missing brain directory
-/// is normal; unreadable directories are errors.
-fn transcript_files(root: &Path) -> Result<Vec<PathBuf>> {
+/// Every `(conversation ID, transcript)` under `<root>/brain`, sorted. A
+/// missing brain directory is normal; unreadable directories are errors.
+fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let brain = root.join(BRAIN_DIR);
     let entries = match std::fs::read_dir(&brain) {
         Ok(entries) => entries,
@@ -862,22 +918,32 @@ fn transcript_files(root: &Path) -> Result<Vec<PathBuf>> {
     for entry in entries {
         let entry = entry.with_context(|| format!("Could not list {}", brain.display()))?;
         let directory = entry.path();
-        if !directory.is_dir() {
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_dir(&directory)? {
             continue;
         }
         let path = directory.join(TRANSCRIPT_LOG);
         if is_file(&path)? {
-            transcripts.push(path);
+            transcripts.push((id, path));
         }
     }
     transcripts.sort();
     Ok(transcripts)
 }
 
-fn transcripts_modified_since(root: &Path, since_ts: Option<i64>) -> Result<bool> {
+fn changed_transcript_ids(root: &Path, since_ts: Option<i64>) -> Result<HashSet<String>> {
     Ok(transcript_files(root)?
-        .iter()
-        .any(|path| file_modified_since(path, since_ts)))
+        .into_iter()
+        .filter(|(_, path)| file_modified_since(path, since_ts))
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// Whether `root` has, or may have, a transcript for this conversation.
+fn may_have_transcript(root: &Path, conversation_id: &str) -> bool {
+    transcript_path(root, conversation_id).is_some_and(|path| is_file(&path).unwrap_or(true))
 }
 
 /// First workspace URI that isn't s2code's attachments directory.
@@ -1438,6 +1504,130 @@ mod tests {
         assert_eq!(
             transcript_path(root, "c1").unwrap(),
             PathBuf::from("/root/brain/c1/.system_generated/logs/transcript.jsonl")
+        );
+    }
+
+    #[test]
+    fn empty_winning_transcript_does_not_shadow_a_peer() {
+        let home = TempDir::new().unwrap();
+        let first = home.path().join("first");
+        let second = home.path().join("second");
+        insert_summary(&summary_db(&first, false), "shared");
+        insert_summary(&summary_db(&second, false), "shared");
+        write_transcript(
+            &first,
+            "shared",
+            &[r#"{"step_index":0,"type":"USER_INPUT","content":"hi"}"#],
+        );
+        write_transcript(&second, "shared", &[&planner(1, "m", 10, 0, 1)]);
+
+        let scan = connector_for(home.path())
+            .scan(&[first.clone(), second.clone()], None)
+            .unwrap();
+        assert_eq!(scan.len(), 1);
+        assert_eq!(
+            scan[0].source_path,
+            database_source_path(&first, Agent::Antigravity, "shared")
+        );
+        assert_eq!(scan[0].usage.len(), 1);
+        assert!(
+            scan[0]
+                .source_files
+                .iter()
+                .any(|file| file.path == transcript_path(&second, "shared").unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_roots_keep_their_own_brain_directories() {
+        let home = TempDir::new().unwrap();
+        let first = home.path().join("first");
+        let alias = home.path().join("alias");
+        insert_summary(&summary_db(&first, false), "shared");
+        std::fs::create_dir_all(&alias).unwrap();
+        std::os::unix::fs::symlink(first.join(SUMMARY_DB), alias.join(SUMMARY_DB)).unwrap();
+        write_transcript(&alias, "shared", &[&planner(1, "m", 10, 0, 1)]);
+
+        let scan = connector_for(home.path())
+            .scan(&[first, alias], None)
+            .unwrap();
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].usage.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_peer_summaries_do_not_clear_borrowed_usage() {
+        let home = TempDir::new().unwrap();
+        let healthy = home.path().join("healthy");
+        let broken = home.path().join("broken");
+        let db = summary_db(&healthy, false);
+        insert_summary(&db, "shared");
+        insert_summary(&db, "other");
+        std::fs::create_dir_all(&broken).unwrap();
+        // ELOOP is a metadata failure even when tests run as root.
+        std::os::unix::fs::symlink(SUMMARY_DB, broken.join(SUMMARY_DB)).unwrap();
+        write_transcript(&broken, "shared", &[&planner(1, "m", 10, 0, 1)]);
+
+        let scan = connector_for(home.path())
+            .scan(&[healthy, broken], None)
+            .unwrap();
+        assert!(!scan.complete);
+        let ids: Vec<_> = scan
+            .iter()
+            .map(|conversation| conversation.external_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["other"]);
+    }
+
+    #[test]
+    fn incremental_transcript_changes_rebuild_only_those_conversations() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let db = summary_db(&root, false);
+        insert_summary(&db, "c1");
+        insert_summary(&db, "c2");
+        let old_time =
+            FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        let mut transcripts = Vec::new();
+        for id in ["c1", "c2"] {
+            let path = write_transcript(&root, id, &[&planner(1, "m", 10, 0, 1)]);
+            File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_times(old_time)
+                .unwrap();
+            transcripts.push(path);
+        }
+        File::open(root.join(SUMMARY_DB))
+            .unwrap()
+            .set_times(old_time)
+            .unwrap();
+
+        let connector = connector_for(home.path());
+        let roots = [root];
+        let since = Some(20_000);
+        assert!(connector.scan(&roots, since).unwrap().is_empty());
+
+        std::fs::write(
+            &transcripts[1],
+            planner(1, "m", 10, 0, 1) + "\n" + &planner(3, "m", 5, 9, 1),
+        )
+        .unwrap();
+        let scan = connector.scan(&roots, since).unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].external_id.as_deref(), Some("c2"));
+        assert_eq!(scan[0].usage.len(), 2);
+        assert!(
+            connector
+                .source_exists(&database_source_path(&roots[0], Agent::Antigravity, "c1"))
+                .unwrap()
         );
     }
 }

@@ -306,6 +306,34 @@ pub struct CacheHealthReport {
     pub top_sessions: Vec<CacheOffender>,
     pub top_workspaces: Vec<CacheOffender>,
     pub top_models: Vec<CacheOffender>,
+    /// Ranked offender counts before any `--top` truncation.
+    pub total_offending_sessions: u64,
+    pub total_offending_workspaces: u64,
+    pub total_offending_models: u64,
+}
+
+impl CacheHealthReport {
+    /// Keep the top `top` offenders of each ranking plus a cut-off Unknown
+    /// group, matching the terminal and HTML views. Totals are unchanged.
+    pub fn truncate_offenders(&mut self, top: usize) {
+        for rows in [
+            &mut self.top_sessions,
+            &mut self.top_workspaces,
+            &mut self.top_models,
+        ] {
+            let unknown = rows
+                .iter()
+                .skip(top)
+                .position(|row| row.key == UNKNOWN_KEY)
+                .map(|index| index + top);
+            if let Some(index) = unknown {
+                rows.swap(top, index);
+                rows.truncate(top + 1);
+            } else {
+                rows.truncate(top);
+            }
+        }
+    }
 }
 
 impl Default for CacheHealthReport {
@@ -323,6 +351,9 @@ impl Default for CacheHealthReport {
             top_sessions: Vec::new(),
             top_workspaces: Vec::new(),
             top_models: Vec::new(),
+            total_offending_sessions: 0,
+            total_offending_workspaces: 0,
+            total_offending_models: 0,
         }
     }
 }
@@ -364,12 +395,10 @@ struct Turn {
     transition: Option<Transition>,
 }
 
-fn transition(previous: &DeduplicatedEvent<'_>, current: &DeduplicatedEvent<'_>) -> Transition {
-    let before = previous.payload;
-    let after = current.payload;
-    let gap = previous
-        .logical_start
-        .zip(current.logical_start)
+fn transition(before: &UsageEventRow, after: &UsageEventRow) -> Transition {
+    let gap = before
+        .timestamp
+        .zip(after.timestamp)
         .map(|(start, end)| end.saturating_sub(start));
     let write_spike = after.tokens.cache_write >= WRITE_SPIKE_TOKENS;
     let read_drop = before.tokens.cache_read >= MIN_PREVIOUS_READ_TOKENS
@@ -485,36 +514,55 @@ fn workspace_key(event: &UsageEventRow) -> Option<&str> {
         .filter(|workspace| !workspace.trim().is_empty())
 }
 
-/// Identity shared by an event in the context and selected sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum EventKey<'a> {
-    Source(Agent, &'a str),
-    Row(*const UsageEventRow),
+/// One eligible row of a physical transcript record's turn sequence.
+#[derive(Debug, Clone, Copy)]
+struct SequenceTurn<'a> {
+    row: &'a UsageEventRow,
+    /// `Some(logical start)` when this row is the report's deduplicated
+    /// winner and passes every filter; otherwise it is context only.
+    selected: Option<Option<i64>>,
 }
 
-fn event_key<'a>(event: &DeduplicatedEvent<'a>) -> EventKey<'a> {
-    match trimmed(event.payload.source_event_id.as_deref()) {
-        Some(identity) => EventKey::Source(event.payload.agent, identity),
-        None => EventKey::Row(std::ptr::from_ref(event.payload)),
+/// Collapse copies of one invocation inside a single record, keeping the
+/// contributing copy, else the richest.
+fn deduplicate_within_record(sequence: &mut Vec<SequenceTurn<'_>>) {
+    if sequence
+        .iter()
+        .all(|turn| trimmed(turn.row.source_event_id.as_deref()).is_none())
+    {
+        return;
     }
-}
-
-/// How the selected events relate to the context events.
-pub(super) enum Selection<'f> {
-    /// Context and selection come from one deduplication; selection only
-    /// adds the time filter.
-    Time(&'f super::UsageFilters),
-    /// Selection used a narrower deduplication; match events by identity.
-    Keyed,
+    let mut keep: HashMap<&str, usize> = HashMap::new();
+    for (index, turn) in sequence.iter().enumerate() {
+        let Some(identity) = trimmed(turn.row.source_event_id.as_deref()) else {
+            continue;
+        };
+        let kept = keep.entry(identity).or_insert(index);
+        let current = &sequence[*kept];
+        if (turn.selected.is_some(), super::event_preference(turn.row))
+            > (
+                current.selected.is_some(),
+                super::event_preference(current.row),
+            )
+        {
+            *kept = index;
+        }
+    }
+    let mut index = 0;
+    sequence.retain(|turn| {
+        let position = index;
+        index += 1;
+        trimmed(turn.row.source_event_id.as_deref())
+            .is_none_or(|identity| keep.get(identity) == Some(&position))
+    });
 }
 
 pub(super) struct CacheInputs<'a, 'b> {
-    /// Deduplicated events passing only context filters (harness, workspace
-    /// scope, synthetic), before time and provider/model/variant/task filters.
-    pub context: &'b [DeduplicatedEvent<'a>],
-    /// Events contributing to the report.
+    /// Every indexed usage row; turn sequences are rebuilt from them.
+    pub events: &'a [UsageEventRow],
+    pub filters: &'b super::UsageFilters,
+    /// Deduplicated events contributing to the report.
     pub selected: &'b [DeduplicatedEvent<'a>],
-    pub selection: Selection<'b>,
     pub bucket: UsageBucket,
     pub trend: &'b [UsageTrendPoint],
     pub totals: &'b TokenCounts,
@@ -522,38 +570,32 @@ pub(super) struct CacheInputs<'a, 'b> {
 }
 
 pub(super) fn build_cache_health<'a>(inputs: CacheInputs<'a, '_>) -> CacheHealthReport {
-    // Physical sequences only: child agents can share a parent's logical
-    // session while keeping an independent prompt cache. Database record
-    // IDs are unique across harnesses.
-    let mut sequences: HashMap<i64, Vec<(DeduplicatedEvent<'a>, bool)>> = HashMap::new();
-    let mut push = |event: DeduplicatedEvent<'a>, is_selected: bool| {
-        if is_eligible_turn(event.payload) {
-            sequences
-                .entry(event.payload.conversation_id)
-                .or_default()
-                .push((event, is_selected));
-        }
-    };
-    match inputs.selection {
-        Selection::Time(filters) => {
-            for event in inputs.context {
-                push(*event, super::event_matches_time(event, filters));
-            }
-        }
-        Selection::Keyed => {
-            let selected: HashMap<EventKey<'a>, &DeduplicatedEvent<'a>> = inputs
-                .selected
-                .iter()
-                .filter(|event| is_eligible_turn(event.payload))
-                .map(|event| (event_key(event), event))
-                .collect();
-            for event in inputs.context {
-                match selected.get(&event_key(event)) {
-                    Some(chosen) => push(**chosen, true),
-                    None => push(*event, false),
-                }
-            }
-        }
+    let selected_rows: HashMap<*const UsageEventRow, Option<i64>> = inputs
+        .selected
+        .iter()
+        .filter(|event| is_eligible_turn(event.payload))
+        .map(|event| (std::ptr::from_ref(event.payload), event.logical_start))
+        .collect();
+
+    // Sequences are physical records, rebuilt before cross-record
+    // deduplication: a copy of an invocation that another record won still
+    // precedes the next turn of its own record. Child agents can share a
+    // parent's logical session while keeping an independent prompt cache.
+    // Provider, model, variant, task, and time filters do not apply here, so
+    // a selected turn keeps the invocation that actually preceded it.
+    let mut sequences: HashMap<(Agent, i64), Vec<SequenceTurn<'a>>> = HashMap::new();
+    for row in inputs
+        .events
+        .iter()
+        .filter(|row| is_eligible_turn(row) && super::event_matches_context(row, inputs.filters))
+    {
+        sequences
+            .entry((row.agent, row.conversation_id))
+            .or_default()
+            .push(SequenceTurn {
+                row,
+                selected: selected_rows.get(&std::ptr::from_ref(row)).copied(),
+            });
     }
 
     let mut excluded_non_turn_events = 0_u64;
@@ -589,48 +631,46 @@ pub(super) fn build_cache_health<'a>(inputs: CacheInputs<'a, '_>) -> CacheHealth
     let mut trend: BTreeMap<i64, TrendAccumulator> = BTreeMap::new();
     let mut eligible_turns = 0_u64;
     for sequence in sequences.values_mut() {
-        if sequence
-            .iter()
-            .all(|(event, _)| event.logical_start.is_some())
-        {
-            sequence.sort_by_key(|(event, _)| (event.logical_start, event.payload.idx));
+        deduplicate_within_record(sequence);
+        if sequence.iter().all(|turn| turn.row.timestamp.is_some()) {
+            sequence.sort_by_key(|turn| (turn.row.timestamp, turn.row.idx));
         } else {
-            sequence.sort_by_key(|(event, _)| event.payload.idx);
+            sequence.sort_by_key(|turn| turn.row.idx);
         }
-        let mut previous: Option<&DeduplicatedEvent<'a>> = None;
-        for (event, is_selected) in sequence.iter() {
-            if *is_selected {
-                let payload = event.payload;
+        let mut previous: Option<&UsageEventRow> = None;
+        for current in sequence.iter() {
+            let row = current.row;
+            if let Some(logical_start) = current.selected {
                 let turn = Turn {
-                    miss_tokens: miss_tokens(&payload.tokens),
-                    transition: previous.map(|previous| transition(previous, event)),
+                    miss_tokens: miss_tokens(&row.tokens),
+                    transition: previous.map(|previous| transition(previous, row)),
                 };
                 eligible_turns += 1;
                 attribution.add(&turn);
                 let gap = turn.transition.and_then(|transition| transition.gap);
                 if let Some(gap) = gap {
-                    gaps.add(gap, &payload.tokens, &turn);
+                    gaps.add(gap, &row.tokens, &turn);
                 }
-                if let Some(start) = event
-                    .logical_start
-                    .and_then(|timestamp| bucket_start(timestamp, inputs.bucket))
+                // Same bucket as this invocation's tokens in `UsageReport.trend`.
+                if let Some(start) =
+                    logical_start.and_then(|timestamp| bucket_start(timestamp, inputs.bucket))
                 {
                     let point = trend.entry(start).or_default();
                     point.attribution.add(&turn);
                     if let Some(gap) = gap {
-                        point.gaps.add(gap, &payload.tokens, &turn);
+                        point.gaps.add(gap, &row.tokens, &turn);
                     }
                 }
-                if let Some(record) = records.get_mut(&payload.conversation_id) {
+                if let Some(record) = records.get_mut(&row.conversation_id) {
                     record.attribution.add(&turn);
                 }
                 models
-                    .entry(trimmed(payload.model.as_deref()))
+                    .entry(trimmed(row.model.as_deref()))
                     .or_default()
                     .attribution
                     .add(&turn);
             }
-            previous = Some(event);
+            previous = Some(row);
         }
     }
 
@@ -685,8 +725,10 @@ pub(super) fn build_cache_health<'a>(inputs: CacheInputs<'a, '_>) -> CacheHealth
                     .and_then(|id| inputs.labels.get(&id))
                     .and_then(|label| {
                         clean_label(label.title.as_deref())
+                            .filter(|title| title != "Untitled")
                             .or_else(|| clean_label(label.external_id.as_deref()))
                     })
+                    .or_else(|| clean_label(Some(&logical)))
                     .unwrap_or_else(|| logical.to_string());
                 CacheOffender {
                     key: format!("{}:{}", agent.slug(), logical),
@@ -754,6 +796,9 @@ pub(super) fn build_cache_health<'a>(inputs: CacheInputs<'a, '_>) -> CacheHealth
         thresholds: CacheThresholds::default(),
         by_idle_gap: gaps.finish(),
         trend,
+        total_offending_sessions: top_sessions.len() as u64,
+        total_offending_workspaces: top_workspaces.len() as u64,
+        total_offending_models: top_models.len() as u64,
         top_sessions,
         top_workspaces,
         top_models,
@@ -1213,6 +1258,21 @@ fn render_cache_trend_svg(points: &[CacheTrendPoint]) -> String {
             )
             .unwrap();
         }
+        // A lone bucket draws no line; mark the miss and break values so
+        // every series stays visible.
+        if observed.len() == 1 && class != "hit" {
+            for point in &observed {
+                if let Some(percent) = value(point) {
+                    write!(
+                        svg,
+                        r#"<circle class="cache-point {class}" cx="{x:.1}" cy="{y:.1}" r="3.5"/>"#,
+                        x = x_for(point.bucket_start),
+                        y = y_for(percent),
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
     for (index, point) in observed.iter().enumerate() {
         let x = x_for(point.bucket_start);
@@ -1370,13 +1430,13 @@ mod tests {
         assert_eq!(overall.cache_write_pct, Some(50.0));
         assert_eq!(overall.cache_miss_pct, Some(55.0));
 
-        // Weighted, not the mean of per-event rates (90% and 0%).
-        let metrics = CacheMetrics::from_tokens(&TokenCounts {
-            input: 10,
-            cache_read: 90,
-            ..TokenCounts::default()
-        });
-        assert_eq!(metrics.cache_hit_pct, Some(90.0));
+        // Weighted by prompt tokens: 90% of 100 and 10% of 1,000 is
+        // 190 / 1,100, not the 50% mean of the per-event rates.
+        let small = with_tokens(turn(1, 0, Some(base_time())), 10, 90, 0);
+        let large = with_tokens(turn(2, 0, Some(base_time())), 900, 100, 0);
+        let weighted = health(vec![small, large]).overall;
+        assert_eq!(weighted.prompt_tokens, 1_100);
+        assert_eq!(weighted.cache_hit_pct, Some(100.0 * 190.0 / 1_100.0));
     }
 
     #[test]
@@ -1843,5 +1903,106 @@ mod tests {
         assert_eq!(health.overall.cache_hit_pct, None);
         assert_eq!(health.attribution.break_pct, None);
         assert_eq!(CacheHealthReport::default().by_idle_gap.len(), 4);
+    }
+
+    #[test]
+    fn copies_won_by_another_record_still_precede_their_own_next_turn() {
+        // Record 1: X (large cached read) then Y (read collapsed).
+        let mut x = with_tokens(turn(1, 0, Some(base_time())), 100, 100_000, 0);
+        x.source_event_id = Some("message:x".to_string());
+        let y = with_tokens(turn(1, 1, Some(base_time() + 2 * MINUTE)), 100, 0, 0);
+        // Record 2 carries a richer copy of X, so it wins global dedup.
+        let mut richer_x = x.clone();
+        richer_x.conversation_id = 2;
+        richer_x.logical_session_id = Some("session-2".to_string());
+        richer_x.tokens.output += 50;
+        richer_x.tokens.total += 50;
+
+        for since in [None, Some(base_time() + MINUTE)] {
+            let health = report(
+                vec![x.clone(), y.clone(), richer_x.clone()],
+                &UsageFilters {
+                    since,
+                    ..UsageFilters::default()
+                },
+            )
+            .cache_health;
+            assert_eq!(health.attribution.mid_session_turns, 1, "since {since:?}");
+            assert_eq!(health.attribution.read_drops, 1, "since {since:?}");
+            let expected_turns = if since.is_some() { 1 } else { 2 };
+            assert_eq!(health.eligible_turns, expected_turns, "since {since:?}");
+            assert_eq!(
+                health.attribution.initial_turns,
+                expected_turns - 1,
+                "the winning copy is record 2's cold start; record 1's copy is context only"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_offenders_keep_unknown_and_report_totals() {
+        let mut events = Vec::new();
+        for (conversation, model) in [(1, Some("a")), (2, Some("b")), (3, None), (4, Some("c"))] {
+            for idx in 0..2 {
+                let mut row = with_tokens(
+                    turn(conversation, idx, Some(base_time() + idx * MINUTE)),
+                    100 * (5 - conversation) as u64,
+                    0,
+                    0,
+                );
+                row.model = model.map(str::to_string);
+                events.push(row);
+            }
+        }
+        let mut health = health(events);
+        assert_eq!(health.total_offending_sessions, 4);
+        assert_eq!(health.total_offending_models, 4);
+        assert_eq!(health.total_offending_workspaces, 1);
+        health.truncate_offenders(1);
+        assert_eq!(health.top_sessions.len(), 1);
+        let models: Vec<&str> = health
+            .top_models
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(models, vec!["a", UNKNOWN_KEY]);
+        assert_eq!(health.total_offending_models, 4);
+        health.truncate_offenders(0);
+        let models: Vec<&str> = health
+            .top_models
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(models, vec![UNKNOWN_KEY]);
+        assert!(health.top_sessions.is_empty());
+    }
+
+    #[test]
+    fn untitled_sessions_fall_back_to_native_ids() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            1,
+            ConversationLabel {
+                title: Some("Untitled".to_string()),
+                external_id: Some("native-1".to_string()),
+            },
+        );
+        let report = build_report(
+            &UsageDataset {
+                events: sequence(&[(0, 0), (0, 0)]),
+                conversation_labels: labels,
+                ..UsageDataset::default()
+            },
+            &UsageFilters::default(),
+        );
+        assert_eq!(report.cache_health.top_sessions[0].label, "native-1");
+    }
+
+    #[test]
+    fn single_bucket_chart_marks_every_series() {
+        let report = report(sequence(&[(100_000, 0), (0, 0)]), &UsageFilters::default());
+        let html = render_html(&report, 10);
+        assert!(html.contains(r#"class="cache-point miss""#));
+        assert!(html.contains(r#"class="cache-point break""#));
     }
 }

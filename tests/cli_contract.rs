@@ -906,6 +906,17 @@ fn cli_usage_reports_prompt_cache_health_in_every_format() {
     );
     assert_eq!(cache["top_models"][0]["key"], "claude-opus");
     assert!(json["by_harness"][0]["cache"]["cache_hit_pct"].is_f64());
+    assert_eq!(cache["total_offending_sessions"], 1);
+
+    let bounded = run_usage_json(&data_dir, &["--top", "0"]);
+    assert!(
+        bounded["cache_health"]["top_sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(bounded["cache_health"]["total_offending_sessions"], 1);
+    assert_eq!(bounded["by_model"].as_array().unwrap().len(), 1);
 
     let mut cmd = Command::cargo_bin("sess").expect("sess binary");
     let assert = cmd

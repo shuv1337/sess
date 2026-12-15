@@ -128,16 +128,18 @@ includes an aggregate only when its complete interval is contained, and a trend
 bucket receives it only when the interval fits that one bucket. Unallocated and
 excluded tokens are disclosed rather than assigned invented timing.
 
-Prompt cache health is reported in every format (`cache_health` in JSON, a
-`cache` block on each breakdown row). Hit, write, and miss rates are weighted
-by tokens over `input + cache read + cache write`; output and reasoning are
-excluded and cache writes count as misses. Each transcript record's
-single-call turns are walked in order: the first is a cold start, and a later
-turn is a cache break when it writes at least 50,000 cache tokens or reads at
-most 20% of a previous read of at least 50,000. Breaks, model/provider switches,
-and the idle gap since the previous turn (`<5m`, `5m–1h`, `>1h`, unknown) are
-reported overall, per trend bucket, and for the sessions, workspaces, and models
-with the most mid-session miss tokens. Provider, model, variant, task, and time
+Prompt cache health is reported in every format (`cache_health` in JSON, and a
+`cache` block on each single-dimension breakdown row such as `by_harness` and
+`by_model`; provider × model pairs do not carry one). Hit, write, and miss
+rates are weighted by tokens over `input + cache read + cache write`; output
+and reasoning are excluded and cache writes count as misses. Each transcript
+record's single-call turns are walked in order: the first is a cold start, and
+a later turn is a cache break when it writes at least 50,000 cache tokens or
+reads at most 20% of a previous read of at least 50,000. Breaks and
+model/provider switches are reported overall, per trend bucket, and for the
+sessions, workspaces, and models with the most mid-session miss tokens; the
+idle gap since the previous turn (`<5m`, `5m–1h`, `>1h`, unknown) splits the
+overall and per-bucket figures. Provider, model, variant, task, and time
 filters keep the preceding turn as context, so a selected turn is still
 compared with the invocation that actually came before it.
 
@@ -152,7 +154,10 @@ gateway, contract, batch, priority/flex, and ambiguous cache-write TTL cases
 remain unpriced. Its versioned base-list output is a comparison aid, not a bill.
 Provider/model coverage is reported both by represented API calls and by
 tokens. `--top` limits attributed terminal and HTML rows while keeping Unknown
-buckets visible; JSON always contains every group. Extremely wide explicit
+buckets visible; JSON contains every breakdown group and trend bucket. The one
+exception is the cache-offender rankings (`cache_health.top_*`), which `--json`
+also bounds by `--top` (Unknown kept) and whose full sizes are reported as
+`cache_health.total_offending_*`. Extremely wide explicit
 timelines omit zero-only gaps instead of truncating late usage and are marked as
 sparse.
 
