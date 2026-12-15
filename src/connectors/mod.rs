@@ -105,6 +105,12 @@ impl SourceRoot {
     }
 }
 
+impl AsRef<Path> for SourceRoot {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 pub(crate) fn root_paths(roots: impl IntoIterator<Item = SourceRoot>) -> Vec<PathBuf> {
     roots.into_iter().map(|root| root.path).collect()
 }

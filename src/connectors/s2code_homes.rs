@@ -209,13 +209,10 @@ pub(crate) fn path_identity(path: &Path) -> PathBuf {
 
 /// Append `extra` roots to `roots`, skipping any that resolve to a root already
 /// present (s2code links some instance directories back to the defaults).
-pub(crate) fn merge_roots(
-    roots: &mut Vec<SourceRoot>,
-    extra: impl IntoIterator<Item = SourceRoot>,
-) {
-    let mut seen: HashSet<PathBuf> = roots.iter().map(|root| path_identity(&root.path)).collect();
+pub fn merge_roots<R: AsRef<Path>>(roots: &mut Vec<R>, extra: impl IntoIterator<Item = R>) {
+    let mut seen: HashSet<PathBuf> = roots.iter().map(|root| path_identity(root.as_ref())).collect();
     for root in extra {
-        if seen.insert(path_identity(&root.path)) {
+        if seen.insert(path_identity(root.as_ref())) {
             roots.push(root);
         }
     }
@@ -305,19 +302,9 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let other = home.path().join("other");
 
-        let mut roots = vec![SourceRoot::new(real.clone(), RootOrigin::Default)];
-        merge_roots(
-            &mut roots,
-            [link, other.clone(), other.clone()]
-                .map(|path| SourceRoot::new(path, RootOrigin::S2codeManifest)),
-        );
-        assert_eq!(
-            roots,
-            [
-                SourceRoot::new(real, RootOrigin::Default),
-                SourceRoot::new(other, RootOrigin::S2codeManifest),
-            ]
-        );
+        let mut roots = vec![real.clone()];
+        merge_roots(&mut roots, [link, other.clone(), other.clone()]);
+        assert_eq!(roots, [real, other]);
     }
 
     #[test]
