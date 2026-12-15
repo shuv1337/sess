@@ -1,8 +1,6 @@
 # s2code offload and all-session search (companion to nas-archive.md)
 
-Status: draft v1 (2026-12-14 PST), pending Astra review. Planning only.
-If this file is incomplete, the author was interrupted (reboot); resume from
-the last filled section. Resume checklist at the bottom.
+Status: draft v2 (2026-12-14 PST), Astra review applied (section 5). Planning only.
 
 Spec it extends: `docs/plans/nas-archive.md` (v6). State of play:
 `docs/plans/handoff.md`.
@@ -53,22 +51,27 @@ Measured on shuvdev 2026-12-14 18:20–18:45 PST, read-only. sess index =
   `~/.local/share/shuvcode/opencode.db`; sess `opencode` connector indexes it
   (1,261 conversations started in the last 7 days vs s2code's 1,028 threads /
   4,437 runs). No action beyond the s2code-level link (2a).
-- **codex: covered; the "gap" is empty rollouts.** s2code's instance home
-  `providers/codex/codex_<id>/shadow` symlinks `sessions/` and
-  `archived_sessions/` back to `~/.codex`, so rollouts land in `~/.codex`
-  (sess default root). Disk: 3,951 rollouts (704 in `sessions`, 3,247 in
-  `archived_sessions`; 3,634 `.zst`). Index: 2,815 distinct. The 1,136 missing
-  are content-free (sampled 40: only `session_meta` + `task_started` /
-  `task_complete` / `token_count`, no messages), 1,128 under 20 KB, 7.9 MB
-  total, 658 from 2026-07-26 alone; the connector correctly returns `None`
-  (`src/connectors/codex.rs` ~544). Action: spot-check the 8 files ≥20 KB; no
-  connector change expected. (The plan's "3,635" was `.zst` count, not total.)
+- **codex: roots covered, but 1,136 rollouts silently dropped (parser gap).**
+  s2code's instance home `providers/codex/codex_<id>/shadow` symlinks
+  `sessions/` and `archived_sessions/` back to `~/.codex`, so rollouts land in
+  `~/.codex` (sess default root). Disk: 3,951 rollouts (704 in `sessions`,
+  3,247 in `archived_sessions`; 3,634 `.zst`). Index: 2,815 distinct. The
+  1,136 missing are small (1,128 under 20 KB, 7.9 MB total, 658 from
+  2026-07-26) and have no `response_item` messages, but per review (confirmed)
+  **1,052 carry a nonblank `event_msg/task_complete.last_agent_message`**
+  (1,310 distinct texts, up to 42 KB; e.g. structured work packets) and some
+  have `item_completed` `UserMessage` records. `src/connectors/codex.rs`
+  (~428–451, 544) ignores these forms and returns `None`. Fix: per-turn
+  fallback to `task_complete.last_agent_message` / `item_completed` when no
+  canonical message exists for that turn (test against double counting),
+  bump `parser_revision`. (The plan's "3,635" was the `.zst` count.)
 - **claudeAgent (default home): covered, but losing history.** Writes to
   `~/.claude/projects` (303 JSONL on disk now; Claude Code prunes at ~30 days).
   Index holds 502 rows because stale cleanup is now off. s2code has 1,025
-  claudeAgent threads since 09-23, so most of their provider transcripts are
-  already gone from disk: **s2code's DB is the only surviving copy** for those
-  (another reason the s2code connector matters).
+  claudeAgent threads since 09-23 and Claude prunes at ~30 days, so for older
+  ones s2code's DB is likely the only surviving copy. (The 106 unmatched
+  provider IDs in 1.4 are not yet proven lost: reconcile against `~/.claude2`
+  first.)
 - **claudeAgent_claude_hc: NOT covered.** `homePath ~/.claude2` →
   `~/.claude2/projects` has 276 JSONL; sess claude connector only reads
   `~/.claude/projects` (`src/connectors/claude_code.rs:35`) and has 0 rows from
@@ -80,7 +83,12 @@ Measured on shuvdev 2026-12-14 18:20–18:45 PST, read-only. sess index =
   dirs: `ac0a3dfd…` (15 GB: 1,475 conversation DBs + `conversation_summaries.db`,
   543 modified since 12-07) and `a788ba1a…` (1.2 MB). Plus the non-s2code
   `~/.gemini/antigravity{,-cli,-ide}` roots (plan 3.10). 1,412 s2code threads,
-  zero searchable.
+  zero searchable. **The ACP profiles' `conversation_summaries.db` has only
+  the `conversation_summaries` table** (1,535 rows, 1,417 with previews); the
+  `conversations_fts*` chunk tables plan 3.10 relies on exist only in the CLI
+  dir. So for s2code Antigravity work, a summary connector yields titles and
+  previews only; full text has to come from the s2code export (2a) until
+  step-payload decoding exists.
 - **cursor: covered; not stale, usage just stopped.** s2code's Cursor SDK
   runs (`runtime: "local"`) write the normal
   `~/.cursor/projects/<mangled cwd>/agent-transcripts/` JSONL: 196 project dirs
@@ -118,14 +126,16 @@ is gone (Claude prune) or unindexed (Antigravity, grok).
 
 ### 1.5 Summary of gaps
 
-1. Antigravity under s2code: 1,412 threads / 1,475 DBs / 15 GB, unsearchable.
-2. `~/.claude2` (claude_hc instance): 276 transcripts, unindexed.
-3. Claude transcripts pruned after ~30 days: ~106 s2code Claude provider
-   threads survive only in statev2; more every day.
-4. No s2code-level view: thread titles, projects, subagent trees and delegated
+1. Antigravity under s2code: 1,412 threads / 1,475 DBs / 15 GB, unsearchable;
+   provider-side only titles/previews are cheaply readable.
+2. Codex parser gap: 1,136 rollouts with `task_complete` text unindexed.
+3. `~/.claude2` (claude_hc instance): 276 transcripts, unindexed.
+4. Claude transcripts pruned after ~30 days: older s2code Claude threads
+   likely survive only in statev2; more every day.
+5. No s2code-level view: thread titles, projects, subagent trees and delegated
    tasks are not searchable anywhere but s2code's own FTS.
-5. grok (15 threads): no connector; s2code-level only.
-6. Codex and Cursor: no real gap (see above).
+6. grok (15 threads): no connector; s2code-level only.
+7. Cursor: no real gap.
 
 ### 1.6 statev2 bytes by settle age (payload `length()`, MB, 2026-12-14)
 
@@ -142,10 +152,11 @@ Threads: unsettled 54; settled <7 d 1,742; 7–30 d 3,862; >30 d 1,974.
 | messages (payload + search_text) | 9 | 44 | 102 | 25 | 180 |
 
 Payload bytes (~6.2 GB) are well under the 14.7 GB file: page overhead and
-~3.5 GB of indexes scale with row count, so the file shrinks by more than the
-payload removed only if index entries go too (they don't when bodies are
-stubbed in place; see 2d). Roughly 4.7 GB of payload was written in the last
-30 days: the DB grows ~4–5 GB/month at current load.
+~3.5 GB of indexes scale with row count and stay when bodies are stubbed in
+place. Buckets are by *settle* age, not write time, so they are not a growth
+rate; growth has to be measured over time. Node payloads are graph/status
+metadata, not body copies (review finding 2), so they are not eviction
+candidates.
 
 ## 2. Design
 
@@ -174,10 +185,16 @@ Export record (JSON lines, zstd, schema `s2code-thread-export.v1`):
 4. turn items in `(run, ordinal)` order, full payload (this file is the
    archival copy of the bodies that 2d evicts).
 
-Writer: s2code, on the `settled` transition and on any later mutation of a
-settled thread (debounced), plus a one-off backfill of all 7,632 threads.
-Write to temp + rename; stable byte output for unchanged content (so rsync
-`--checksum` does not churn `versions/`).
+Writer: s2code, for any thread that changed and has been idle ~10 minutes
+(settled or not, so active work is searchable too), on the `settled`
+transition, and as a one-off backfill of all 7,632 threads. Each export is
+built from one consistent read transaction and carries the thread's
+projection revision (`exportRevision`) in its header. Write to temp + rename;
+stable byte output for unchanged content (so rsync `--checksum` does not
+churn `versions/`). **An export is never regenerated from stubbed rows**: once
+a thread has stubs, a re-export first rehydrates (2d) or is skipped.
+Exports stay on local disk compressed (~zstd) at least as long as any stub
+references them (2d); they are excluded from plan 3.8 pruning.
 
 Connector mapping:
 - Identity `(host, "s2code", threadId)`; `external_id = threadId`;
@@ -199,22 +216,26 @@ Provider transcripts stay indexed by their own connectors (they cover work
 done outside s2code and before s2code imported it). The s2code conversation
 records its `providerThreads[].nativeId`; a new `conversation_links` table
 `(conversation_id, link_kind = "s2code_provider", agent, external_id)` joins
-the two (1.4: 100% for opencode/codex today). Search collapses a provider
-conversation hit into its s2code thread when both match (shows the s2code
-thread with "also in opencode `ses_…`"). Double storage is accepted at first
+the two (1.4: 100% for opencode/codex today). Native IDs are normalised per
+driver and host before linking (pi: the session header ID, not the stored
+path; cursor: strip `agent-`; `src/connectors/pi_agent.rs` ~762, `cursor.rs`
+~266); ambiguous or unmatched links stay separate. Search groups linked hits
+*before* the final result limit (`src/search/query.rs` ~203) and keeps the
+actual matching snippet and view ID of whichever member matched (shown as
+the s2code thread, "matched in opencode `ses_…`"). Double storage is accepted at first
 (provider text is bounded the same way); if the measured index growth is too
 high, the fallback is a per-connector flag to index only messages + tool
 headers for threads whose linked provider conversation exists (question 4.3).
 
 ### 2b. Antigravity connector and provider-home discovery
 
-**Priority: first new connector work.** It is the largest gap (1,412 s2code
-threads, 15 GB, zero searchable) and plan 3.10 already specifies the safe
-first pass (index `conversation_summaries.db` `user_body`/`agent_body`
-chunks; allowlisted step decoding later). The s2code profile has its own
-`conversation_summaries.db` next to `conversations/`, so the same code covers
-both. Phase 0 check before coding: chunk coverage of the s2code profile
-(how many of the 1,475 IDs have summary chunks vs title-only).
+**Priority: small, early, but not the main fix for s2code Antigravity.**
+The ACP profiles have no summary chunks (1.3), so the connector indexes
+`conversation_summaries` title/preview for every root and the CLI's
+`conversations_fts` chunks where they exist (plan 3.10). Full text for the
+1,412 s2code Antigravity threads comes from the s2code export (2a), which is
+why the export connector is the higher-value item. Allowlisted step-payload
+decoding stays deferred.
 
 **Root discovery: s2code publishes, sess reads, globs are the fallback.**
 - s2code writes `<S2CODE_HOME>/userdata/agent-homes.json` (new, small,
@@ -261,8 +282,20 @@ Tool shape (thread toolkit, next to `t3_thread_search` in
   for reading a hit (bounded pages; agents never get raw files).
 - `t3_thread_search` stays as is (live, unarchived s2code threads); its
   description points at `t3_session_search` for history.
-- Process call: argv array (no shell), `--json`, 10 s timeout, 1 MB output cap,
+- Process call: fixed executable path, allowlisted argv built from typed
+  fields (no shell, no pass-through flags), `--json`; across SSH the query
+  goes as structured stdin, not argv. Hard limits enforced while streaming:
+  query ≤ 1 KB, limit ≤ 20, page ≤ 50 messages, 1 MB output, 10 s timeout;
   stderr dropped from the tool result.
+- Scope: default to the caller's project/workspace (as `t3_thread_search`
+  does, `mcp/toolkits/thread/handlers.ts` ~234), `scope: "all"` explicit for
+  fleet-wide. `t3_session_view` enforces the same scope, and conversation IDs
+  are bound to the corpus that returned them (`corpus` + ID), so a local ID
+  can't be replayed against central.
+- **Raw access is separate.** Agents and `sess-recall` get redacted
+  search/view only. Fetching unredacted export bytes for rehydrate (2d) is a
+  server-only path (`sess-archive-fetch`, own SSH forced command / file
+  permissions), never exposed as a tool or in the skill.
 - Redaction: results come from a redacted index only (plan 3.6). The 3.12
   gate applies: the tool refuses `backend = local` until that index has run
   the redaction migration.
@@ -273,73 +306,72 @@ Tool shape (thread toolkit, next to `t3_thread_search` in
 ### 2d. Eviction from statev2
 
 **Scope.** Settled threads (`settledAt` older than N days, default 30;
-`settledOverride` respected) that are not open in a client and have no
-pending outbox effect. Never unsettled threads.
+`settledOverride` respected) with no running/pending run, no pending outbox
+effect and not open in a client. Never unsettled threads.
 
-**What is evicted** (bodies stubbed in place, rows kept):
-- `projection_turn_items.payload_json` → stub: type, status, ids, ordinal, the
-  same preview f2da69d computes for the wire (`compactTurnItemBodyForWire`),
-  plus `evicted: { exportSha256, at }`. Kept full: `user_message`,
-  `assistant_message`, `handoff`, `todo_list`, `error` (small, used by UI
-  and s2code's own FTS).
-- `projection_nodes.payload_json` for `reasoning` / `tool_call` / message
-  nodes → same stub treatment (to verify in prototype: nodes appear to
-  duplicate turn-item bodies).
-- Checkpoint file lists (already capped on the wire).
-- Kept untouched: threads, runs, provider_threads, messages + FTS, subagents,
-  checkpoints metadata: everything the sidebar, lineage and links need.
+**What is evicted in v1** (bodies stubbed in place, rows kept):
+`projection_turn_items.payload_json` for `command_execution`, `dynamic_tool`
+and `reasoning` only (~80% of turn-item bytes, 1.6). Stub = ids, type,
+status, ordinal, a short preview (new helper; `compactTurnItemBodyForWire`
+only previews reasoning/subagent bodies, `WireProjection.ts` ~190), plus
+`evicted: { exportSha256, exportRevision, at }`. Each type gets a
+field-for-field restore test (evict → rehydrate → deep-equal) before it is
+enabled. Not evicted: nodes (metadata, not bodies), checkpoints, messages +
+FTS, threads, runs, provider_threads, subagents and the remaining item types.
 
-**Gate (archive-and-index proof, per thread, all must hold):**
-1. The thread's export file exists and its sha256 equals the hash of an
-   export written *after* the thread settled.
-2. The hub receipt ledger has that `(host, path, sha256)` on the NAS
-   (plan 3.4 receipt).
-3. The central index row for `(host, s2code, threadId)` was built from that
-   same digest (plan 3.5 "each indexed row stores the digest(s)").
-Gate data is asked of the hub through `sess-recall verify --host h --source <path> --sha256 <x>`
-(new, read-only). Any failure = skip. A local ledger table
-`orchestration_v2_body_archive (thread_id, export_sha256, verified_at, evicted_at)`
-records decisions. First 7 days dry-run (report only).
+**Gate (per thread):**
+1. A local compressed export exists for the thread at its current
+   `exportRevision`, and its sha256 matches a fresh hash.
+2. The hub confirms that exact `(host, path, sha256)` was received onto the
+   NAS (plan 3.4 receipt) and still hashes the same (`versions/` included, so
+   an older digest stays restorable after the path is replaced).
+3. Then, **in the same write transaction that installs the stubs**, s2code
+   re-checks the projection revision equals `exportRevision`, the thread is
+   still settled and has no active/pending run. Any mismatch aborts; the next
+   export cycle retries.
+Indexing in the central index is not part of the gate: it governs search
+continuity, not restorability. A local ledger table
+`orchestration_v2_body_archive (thread_id, export_sha256, export_revision,
+verified_at, evicted_at)` records decisions. First 7 days dry-run (report only).
 
-**Rehydrate.** `getTurnItem` (`Orchestrator.ts` / `ThreadManagement` /
-`ProjectionStore`), the on-demand body fetch f2da69d already uses, learns one
-rule: if the stored item is an `evicted` stub, read the body from the export
-file (local, if still present) else fetch the archived export from the hub
-(`sess-recall fetch`), check sha256, return it. If a settled thread is
-resumed (new run), s2code first rehydrates all of its stubs back into the DB
-and clears `evicted_at`, so live code paths never see stubs mid-run.
-Clients already handle compact previews, so the UI needs no new state.
+**Rehydrate.** `getTurnItem` (`Orchestrator.ts` / ThreadManagement /
+`ProjectionStore`), the on-demand body path f2da69d uses, learns one rule: an
+`evicted` stub is filled from the **local** export (kept while any stub
+references it), verified by sha256. The hub copy (server-only fetch, 2c) is
+only the fallback when the local export is lost. Resuming a settled thread
+(new run, steer, fork, merge-back) first restores all stubs atomically and
+clears `evicted_at` *before the run is accepted*. If bytes are missing or
+corrupt: previews stay, the run is refused with a retryable error, nothing
+else changes. Tests: resume with the NAS disconnected (local export path),
+resume with local export deleted and NAS up, older digest restored after path
+replacement.
 
 **Reclaiming space.** The DB is `auto_vacuum = NONE` after tonight's
-`VACUUM INTO` (`PRAGMA auto_vacuum` = 0), so freed pages only go to the
-freelist. Run s2code's existing compact path once
-(`DatabaseMaintenance` → `VACUUM` with `auto_vacuum = INCREMENTAL`, needs
-the server stopped and ~2× free space), then `PRAGMA incremental_vacuum(N)`
-in small batches after each eviction batch.
+`VACUUM INTO`, so freed pages only go to the freelist. Run s2code's existing
+compact path once (`DatabaseMaintenance` → `VACUUM` into
+`auto_vacuum = INCREMENTAL`, server stopped, ~2× free space), then
+`PRAGMA incremental_vacuum(N)` in small batches after each eviction batch.
 
-**Expected size.** From 1.6: evicting settled-for->30-days bodies today removes
-~1.0 GB of turn-item payload + ~0.2 GB of node payload. At N = 7 it would be
-~4.0 GB + ~0.9 GB. Steady state with N = 30: the DB holds ~30 days of bodies
-(~4–5 GB payload) plus all metadata and messages, instead of growing
-~4–5 GB/month forever. Expect the file to settle around 8–9 GB from 14.7 GB
-and stay there (index entries for stubbed rows remain; dropping whole rows is
-out of scope). Measure on a copy before committing to numbers.
-
-**Also evictable later:** the legacy v1 `orchestration_events` (1.1 GB,
-242 k rows): `ProjectionMaintenance.pruneImportedLegacyHistory` exists; once
-the v1-imported threads are in exports and indexed, the same gate applies.
+**Expected size: measure, don't promise.** Upper bound today with N = 30:
+the >30-day bucket holds ~0.9 GB of command/tool/reasoning payload before
+stubs; at N = 7, ~3.0 GB more. Index entries, retained rows and local exports
+remain. Before enabling, measure on a copy: stub size per type, freelist after
+eviction, file size after compaction, and local export footprint, and report
+a net number. The legacy v1 `orchestration_events` table is out of scope
+(it has live writers and its pruning already runs:
+`OrchestrationEventStore.ts` ~346, `ProjectionMaintenance.ts` ~587).
 
 **s2code modules that change**
 - `orchestration-v2/ProjectionMaintenance.ts`: new `evictSettledBodies`
   next to `pruneEventStore` / `purgeThreads`.
 - `persistence/DatabaseMaintenance.ts`: incremental vacuum step;
   `persistence/Migrations/`: ledger table.
-- New `orchestration-v2/ThreadExport.ts`: export writer + backfill;
-  hooked where threads settle (settle transition in the projector) and in
-  `storageCleanup.ts` scheduling.
+- New `orchestration-v2/ThreadExport.ts`: export writer + backfill, revision
+  stamping; scheduled via `storageCleanup.ts`.
 - `orchestration-v2/WireProjection.ts`, `Orchestrator.ts` /
   ThreadManagement `getTurnItem`, `ProjectionStore`: stub detection +
-  rehydrate; `ProviderTurnStartService.ts`: rehydrate before resume.
+  rehydrate; `ProviderTurnStartService.ts` and thread transfer (fork /
+  merge-back): restore before accepting work.
 - `project/AgentSessionScanner.ts` / `policy/managedProviders.ts`: write
   `agent-homes.json`.
 - `mcp/toolkits/thread/tools.ts` + `handlers.ts`: `t3_session_search`,
@@ -349,73 +381,92 @@ the v1-imported threads are in exports and indexed, the same gate applies.
 
 ### 2e. sess changes added by this doc
 
-`s2code` connector; Antigravity summary connector (was plan step 5, now
-earlier); s2code manifest + glob root discovery (+ `sess sources` origin);
-`conversation_links` table and query-time collapse; `sess-recall verify` and
-`sess-recall fetch`; `t3_session_*` result JSON from `sess search/view --json`.
+Codex `task_complete` / `item_completed` fallback (parser revision bump);
+`s2code` export connector; Antigravity summary connector (titles/previews +
+CLI chunks); s2code manifest + glob root discovery (+ `sess sources` origin);
+`conversation_links` with per-driver ID normalisation and grouping before the
+result limit; scope/corpus-bound IDs and hard limits in `sess-recall`;
+`sess-recall verify` (receipt/hash check). Hub-side, outside `sess-recall`:
+server-only `sess-archive-fetch`.
 
 ## 3. Sequencing (merged with nas-archive.md section 10)
 
-0. **Borg recovery of the 1,456 deleted sessions: do this first, now.**
-   It's the only time-limited item: the repo prunes to 6 monthly archives,
-   so each new month's first nightly run drops the oldest monthly archive
-   (next: Jan 1 ~00:45 PST). Which month that is was not checked tonight (no
-   borg runs allowed); confirm with `borg list` when resuming. Work is read-only on borg and writes only
-   to local staging (`~/.cache/agent-ws/recovered/`), so it doesn't conflict
-   with anything below. Folding the recovered files into the NAS archive can
-   wait for step 4. Don't run while `borg-backup.service` is active.
-1. **sess coverage quick wins (local index, no infra):** s2code manifest/glob
-   root discovery (immediately `~/.claude2`), Antigravity summary connector
-   (both `~/.gemini` and s2code profiles), spot-check the 8 large unindexed
-   Codex rollouts.
-2. **Redactor** (plan 3.6) + `redact --migrate` on the local index; it
-   gates exposing search to agents.
+Two independent tracks.
+
+**Track R (recovery), start now, runs alongside everything else.**
+Borg inventory first: `borg list` archives, then list agent transcript paths
+in each monthly/weekly/daily archive and diff against today's disk and both
+legacy indexes. Extract missing files into local staging
+(`~/.cache/agent-ws/recovered/`), read-only on borg, never into `$HOME`, never
+while `borg-backup.service` is active. Every nightly prune can drop a
+daily/weekly/monthly archive, so the oldest copies are lost a little at a
+time, not on one date. The 1,456 figure is a count of deleted index rows,
+not paths, so the recoverable number is whatever the diff finds. Folding the
+staged files into the NAS archive waits for B5.
+
+**Track B (build).**
+1. **sess coverage quick wins (local index, no infra):** Codex fallback
+   parsing (+1,136 rollouts); s2code manifest/glob root discovery
+   (`~/.claude2` and the Antigravity profiles); Antigravity summary connector.
+2. **Redactor** (plan 3.6) + `redact --migrate` on the local index; it gates
+   exposing search to agents.
 3. **s2code export writer + backfill; sess `s2code` connector +
-   `conversation_links`.** Local index now covers all s2code threads.
+   `conversation_links`.** Local index now covers all s2code threads,
+   including Antigravity bodies and active work.
 4. **`t3_session_search` / `t3_session_view`** in s2code with
    `backend = local` on shuvdev. Agents get all-history search here, before
    any NAS work.
-5. **NAS pipeline** (plan section 10 steps 4–6: receiver + push, hourly
-   SQLite history, host identity, receipt indexing, central index),
-   exports and Antigravity DBs included as normal sources; fold in the step 0
-   recovered files and the legacy imports; switch `recall.toml` to `central`.
-6. **Eviction** in s2code: dry-run 7 days, then on with N = 30; one
-   compact to `auto_vacuum = INCREMENTAL`, then incremental vacuums.
+5. **NAS pipeline** (nas-archive section 10 steps 4–6), exports and
+   Antigravity DBs included as normal sources; fold in Track R output and the
+   legacy imports; switch `recall.toml` to `central`.
+6. **Eviction** in s2code: size measurement on a copy, restore tests per
+   type, 7-day dry run, then on with N = 30; one compact to
+   `auto_vacuum = INCREMENTAL`, then incremental vacuums.
 7. **Plan 3.8 retention** for file transcripts, unchanged and last.
 
-Steps 1–4 are local and give the user's "search all history" goal; steps 5–6
-give "lighter local DB". Eviction can't come before 5, because its gate is
-the central receipt + index proof.
+B1–B4 give the "search all history" goal locally; B5–B6 give the lighter
+local DB. Eviction depends on B5 because its gate is verified NAS delivery
+(receipt + hash), not on the central index.
 
 ## 4. Open questions (each with a recommendation)
 
-1. **Resume the borg recovery now?** Recommend yes, as step 0 (read-only
-   borg + local staging; the next monthly archive rolls off Jan 1).
+1. **Resume the borg recovery now?** Recommend yes, as Track R (read-only
+   borg + local staging, independent of all build work).
 2. **s2code source: export files or a statev2 replica?** Recommend export
    files (2a, option A).
 3. **Index full (bounded) turn-item text for s2code threads even when the
    provider transcript is indexed, or only messages + tool headers?**
-   Recommend bounded full text + query-time collapse; measure index growth
-   on the backfill and switch to headers-only if sess.db grows > ~3 GB.
-4. **Eviction age and order.** Recommend N = 30 days after settle, all
-   settled threads (subagents are ~70% of bytes; no reason to treat them
-   differently once the gate passes).
+   Recommend bounded full text + grouped results; measure index growth on the
+   backfill and switch to headers-only if sess.db grows > ~3 GB.
+4. **Eviction age and scope.** Recommend N = 30 days after settle; v1 evicts
+   only command/tool/reasoning bodies; all settled threads (subagents
+   included) once the gate passes.
 5. **Search tool transport.** Recommend s2code MCP tool → `sess-recall`
    process; HTTP hub only if cold p95 > 2 s.
-6. **Agent search before the central index exists?** Recommend yes on
+6. **Default search scope.** Recommend the caller's project by default,
+   `scope: "all"` on request (matches `t3_thread_search`).
+7. **Agent search before the central index exists?** Recommend yes on
    shuvdev with `backend = local`, after the redaction migration.
-7. **Antigravity: push all 15 GB of conversation DBs to the hub?**
+8. **Antigravity: push all 15 GB of conversation DBs to the hub?**
    Recommend yes (once, then changed DBs only); they are the only full
-   record and s2code may delete profiles.
-8. **grok and Cursor CLI ACP sessions:** recommend no provider connectors;
+   provider record and s2code may delete profiles.
+9. **grok and Cursor CLI ACP sessions:** recommend no provider connectors;
    the s2code connector covers grok's 15 threads; Cursor CLI stays a known gap.
-9. **Delete threads' provider-side transcripts after eviction?** Recommend
-   no: out of scope; plan 3.8 governs local transcript retention.
+10. **Delete provider-side transcripts after eviction?** Recommend no; plan
+    3.8 governs local transcript retention.
 
-## Resume checklist
+## 5. Review log (Astra, 2026-12-14)
 
-- [x] 1 coverage audit
-- [x] 2a–2e design, 3 sequencing, 4 open questions
-- [x] cross-link from nas-archive.md
-- [ ] Astra review (add section 5 review log)
-- [ ] commit + push final
+Reviewer: `openai/gpt-6.2-astra#high`, read-only, against draft `06ab2af`.
+
+| # | Finding | Resolution |
+| --- | --- | --- |
+| 1 | Eviction proof could authorize stale bytes (edit after export) | Export revision; recheck revision + settled + no active run in the stub-install transaction; never export from stubs (2a, 2d) |
+| 2 | Nodes are metadata, not duplicate bodies | Nodes and checkpoints dropped from eviction; per-type restore tests (1.6, 2d) |
+| 3 | Offline resume undefined | Local export kept while stubs reference it; restore before accepting a run; retryable refusal; NAS-down tests (2d) |
+| 4 | Codex "content-free" was wrong: 1,052 rollouts have `task_complete` text | Confirmed; fallback parsing added to B1 (1.3, 2e) |
+| 5 | ACP summary DBs have no chunk tables | Confirmed; Antigravity bodies come from s2code exports; 106 Claude IDs not proven lost (1.3, 2b) |
+| 6 | Raw fetch and agent search shared one CLI; scope undefined | Server-only fetch; project scope default; corpus-bound IDs; hard limits, structured SSH input (2c) |
+| 7 | Size forecast overclaimed; legacy events not prunable | Plateau claim dropped; measure-first; legacy events out of scope (1.6, 2d) |
+| 8 | Literal-ID collapse misses pi/cursor and hides snippets | Per-driver normalisation; group before limit; keep matching snippet (2a) |
+| 9 | Recovery urgency ≠ deadline; active threads missing; eviction gate wrongly tied to the index | Track R independent; idle-debounced exports of unsettled threads; gate = verified delivery (2a, 3) |
