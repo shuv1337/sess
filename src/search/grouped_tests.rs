@@ -126,6 +126,69 @@ fn groups_before_offset_and_limit() {
 }
 
 #[test]
+fn changing_fetch_windows_does_not_repeat_pages() {
+    let mut fixture = Fixture::new();
+    let day = 86_400_000;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut providers = Vec::new();
+    for n in 1..=50 {
+        let (mut owner, mut provider) = pair(n);
+        let age_days = if n <= 30 {
+            // These older docs lead in raw BM25, but lose to recency.
+            if n < 30 {
+                owner.title = Some("needle thread".into());
+                provider.title = Some("needle transcript".into());
+            }
+            450 - n
+        } else {
+            (50 - n) * 2
+        };
+        let started_at = now - age_days * day;
+        owner.started_at = Some(started_at - day);
+        provider.started_at = Some(started_at);
+        fixture.add(&owner);
+        providers.push(fixture.add(&provider));
+    }
+    fixture.index.commit().unwrap();
+
+    // This neighbor ranks below either initial lexical window; its boost
+    // should still affect the first page and stay fixed when paging.
+    let semantic = [(providers[29], 0.99)];
+    for agent_filter in [None, Some(Agent::OpenCode)] {
+        for neighbors in [&[][..], &semantic[..]] {
+            let ids = |offset, limit| {
+                let query = SearchQuery {
+                    text: "needle".into(),
+                    offset,
+                    limit,
+                    agent_filter,
+                    ..Default::default()
+                };
+                fixture
+                    .search(&query, neighbors)
+                    .hits
+                    .into_iter()
+                    .map(|hit| hit.conversation_id)
+                    .collect::<Vec<_>>()
+            };
+            let first = ids(0, 20);
+            assert_eq!(
+                first[0],
+                if neighbors.is_empty() {
+                    providers[49]
+                } else {
+                    semantic[0].0
+                }
+            );
+            let combined = [first, ids(20, 20)].concat();
+            assert_eq!(combined.len(), 40);
+            assert_eq!(combined.iter().collect::<HashSet<_>>().len(), 40);
+            assert_eq!(combined, ids(0, 40));
+        }
+    }
+}
+
+#[test]
 fn short_grouped_window_expands_to_find_more_hits() {
     let mut fixture = Fixture::new();
     let (mut owner, _) = pair(1);
@@ -235,10 +298,59 @@ fn ambiguous_claimants_and_providers_stay_separate() {
     };
     let result = fixture.search(&query, &[]);
     assert_eq!(result.hits.len(), 4);
-    assert!(result.hits.iter().all(|h| h.linked_thread.is_none()));
     let global = fixture.search(&SearchQuery::default(), &[]);
     assert_eq!(global.hits.len(), 6);
-    assert!(global.hits.iter().all(|h| h.linked_thread.is_none()));
+    for hit in global.hits {
+        if hit.agent == Agent::S2Code {
+            let thread = hit.linked_thread.unwrap();
+            assert_eq!(thread.conversation_id, hit.conversation_id);
+            assert!(thread.provider_links.is_empty());
+        } else {
+            assert!(hit.linked_thread.is_none());
+        }
+    }
+}
+
+#[test]
+fn owner_reports_only_verified_outgoing_links() {
+    let mut fixture = Fixture::new();
+    let (mut owner, unique) = pair(1);
+    let (rival, contested) = pair(2);
+    let (_, duplicate) = pair(3);
+    let mut copy = duplicate.clone();
+    copy.source_path.set_extension("backup");
+    owner.links.extend(rival.links.clone());
+    owner
+        .links
+        .push(normalize_native_id("opencode", duplicate.external_id.as_deref()).unwrap());
+    owner.messages[0].content = "ownermatch".into();
+    let owner_id = fixture.add(&owner);
+    fixture.add(&rival);
+    let unique_id = fixture.add(&unique);
+    fixture.add(&contested);
+    fixture.add(&duplicate);
+    fixture.add(&copy);
+    fixture.index.commit().unwrap();
+
+    for (text, winner, matched) in [("ownermatch", owner_id, false), ("ses_1", unique_id, true)] {
+        let query = SearchQuery {
+            text: text.into(),
+            ..Default::default()
+        };
+        let result = fixture.search(&query, &[]);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].conversation_id, winner);
+        assert_eq!(result.hits[0].matched_provider().is_some(), matched);
+        let json =
+            serde_json::to_value(crate::cli::SearchOutput::from_results(result, text)).unwrap();
+        let hit = &json["hits"][0];
+        assert_eq!(hit["s2code_conversation_id"], owner_id);
+        assert_eq!(hit["s2code_thread_id"], "thread-1");
+        assert_eq!(
+            hit["provider_links"],
+            serde_json::json!([{"agent": "opencode", "external_id": "ses_1"}])
+        );
+    }
 }
 
 #[test]

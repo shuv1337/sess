@@ -410,6 +410,28 @@ fn provider_matches_use_the_thread_title_and_keep_the_provider_view_id() {
         }
     }
 
+    let direct = fixture
+        .command()
+        .args([
+            "--no-auto-index",
+            "search",
+            "only",
+            "--agent",
+            "s2code",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(direct.status.success());
+    let direct: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(direct["total_hits"], 1);
+    let direct_hit = &direct["hits"][0];
+    assert_eq!(direct_hit["id"], lookup_id("thread-r5"));
+    assert_eq!(direct_hit["s2code_conversation_id"], direct_hit["id"]);
+    assert_eq!(direct_hit["s2code_thread_id"], "thread-r5");
+    assert_eq!(direct_hit["provider_links"], hit["provider_links"]);
+    assert!(direct_hit.get("matched_agent").is_none());
+
     let output = fixture
         .command()
         .args(["--no-auto-index", "search", "providerneedle"])

@@ -288,7 +288,7 @@ pub struct LinkedSearchOwner {
     pub title: Option<String>,
     pub workspace: Option<String>,
     pub started_at: Option<i64>,
-    pub provider_external_id: String,
+    pub provider_external_id: Option<String>,
     pub provider_links: Vec<ConversationLink>,
 }
 
@@ -709,7 +709,7 @@ impl Storage {
     }
 
     /// Every owner claiming each requested link, including ambiguous claims.
-    #[allow(dead_code, reason = "Consumed by grouped search")]
+    #[cfg(test)]
     pub fn conversation_link_claimants(
         &self,
         links: &[ConversationLink],
@@ -742,7 +742,7 @@ impl Storage {
     }
 
     /// Every conversation matching each provider key, including duplicate sources.
-    #[allow(dead_code, reason = "Consumed by grouped search")]
+    #[cfg(test)]
     pub fn provider_conversation_ids(
         &self,
         providers: &[(Agent, &str)],
@@ -774,10 +774,9 @@ impl Storage {
         Ok(matches)
     }
 
-    /// Resolve hit IDs to unique s2code owners and load their outgoing links.
-    /// Combine the claimant, provider-ID and outgoing-link lookups in one
-    /// statement so each window sees a single snapshot, including duplicates
-    /// outside the hit window or query scope.
+    /// Load direct s2code hits and resolve provider hits to unique owners, with
+    /// only verified outgoing links. Check both sides of every link against the
+    /// entire database in the same snapshot.
     pub fn linked_search_owners(&self, hit_ids: &[i64]) -> Result<HashMap<i64, LinkedSearchOwner>> {
         let mut owners = HashMap::new();
         if hit_ids.is_empty() || !self.has_conversation_links {
@@ -787,37 +786,55 @@ impl Storage {
         // Start from the small hit window. SQLite otherwise may start from
         // link_kind and scan every provider link before checking the hit IDs.
         let mut stmt = self.conn.prepare_cached(
-            "WITH matched AS MATERIALIZED (
-                SELECT provider.id, provider.external_id, owner.id AS owner_id,
-                       owner.external_id AS thread_id, owner.title, owner.workspace, owner.started_at
+            "WITH hits AS MATERIALIZED (
+                SELECT c.id, c.agent, c.external_id
                 FROM json_each(?1) AS hit
-                CROSS JOIN conversations AS provider ON provider.id = hit.value
+                CROSS JOIN conversations AS c ON c.id = hit.value
+             ),
+             candidates AS MATERIALIZED (
+                SELECT hit.id, hit.agent, hit.external_id AS provider_external_id,
+                       owner.id AS owner_id
+                FROM hits AS hit
                 CROSS JOIN conversation_links AS claim
                   ON claim.link_kind = ?2
-                 AND claim.agent = provider.agent
-                 AND claim.external_id = provider.external_id
+                 AND claim.agent = hit.agent
+                 AND claim.external_id = hit.external_id
                 CROSS JOIN conversations AS owner ON owner.id = claim.conversation_id
-                WHERE provider.agent != 's2code' AND owner.agent = 's2code'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM conversations AS duplicate
-                      WHERE duplicate.agent = provider.agent
-                        AND duplicate.external_id = provider.external_id
-                        AND duplicate.id != provider.id
-                  )
+                WHERE hit.agent != 's2code' AND owner.agent = 's2code'
+                UNION ALL
+                SELECT id, agent, NULL, id FROM hits WHERE agent = 's2code'
+             ),
+             candidate_owners AS (
+                SELECT DISTINCT owner_id FROM candidates
+             ),
+             verified_links AS MATERIALIZED (
+                SELECT link.conversation_id, link.link_kind, link.agent, link.external_id
+                FROM candidate_owners AS owner
+                CROSS JOIN conversation_links AS link ON link.conversation_id = owner.owner_id
+                                                    AND link.link_kind = ?2
+                WHERE link.agent != 's2code'
+                  AND (SELECT COUNT(*) FROM conversations AS provider
+                       WHERE provider.agent = link.agent
+                         AND provider.external_id = link.external_id) = 1
                   AND NOT EXISTS (
                       SELECT 1 FROM conversation_links AS rival
                       JOIN conversations AS claimant ON claimant.id = rival.conversation_id
-                      WHERE rival.link_kind = claim.link_kind AND rival.agent = claim.agent
-                        AND rival.external_id = claim.external_id AND claimant.agent = 's2code'
-                        AND claimant.id != owner.id
+                      WHERE rival.link_kind = link.link_kind AND rival.agent = link.agent
+                        AND rival.external_id = link.external_id AND claimant.agent = 's2code'
+                        AND claimant.id != owner.owner_id
                   )
              )
-             SELECT matched.id, link.link_kind, link.agent, link.external_id,
-                    matched.owner_id, matched.thread_id, matched.title, matched.workspace,
-                    matched.started_at, matched.external_id
-             FROM matched
-             CROSS JOIN conversation_links AS link ON link.conversation_id = matched.owner_id
-                                                  AND link.link_kind = ?2
+             SELECT hit.id, link.link_kind, link.agent, link.external_id,
+                    owner.id, owner.external_id, owner.title, owner.workspace, owner.started_at,
+                    hit.provider_external_id
+             FROM candidates AS hit
+             CROSS JOIN conversations AS owner ON owner.id = hit.owner_id
+             LEFT JOIN verified_links AS link ON link.conversation_id = owner.id
+             WHERE hit.agent = 's2code' OR EXISTS (
+                 SELECT 1 FROM verified_links AS matched
+                 WHERE matched.conversation_id = owner.id AND matched.agent = hit.agent
+                   AND matched.external_id = hit.provider_external_id
+             )
              ORDER BY link.agent, link.external_id",
         )?;
         let ids = serde_json::to_string(hit_ids)?;
@@ -836,7 +853,9 @@ impl Storage {
                     provider_links: Vec::new(),
                 }),
             };
-            owner.provider_links.push(read_conversation_link(row)?);
+            if row.get::<_, Option<String>>(1)?.is_some() {
+                owner.provider_links.push(read_conversation_link(row)?);
+            }
         }
         Ok(owners)
     }
