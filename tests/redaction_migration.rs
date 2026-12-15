@@ -225,7 +225,7 @@ fn migrate_redacts_source_less_sqlite_tantivy_search_and_view() {
 
     let stats = run_json(&fixture, &["stats", "--json"]);
     assert_eq!(stats["redaction"]["current"], true);
-    assert_eq!(stats["redaction"]["version"], 4);
+    assert_eq!(stats["redaction"]["version"], 5);
     assert!(stats["redaction"]["completed_at"].is_string());
 
     let second = command(&fixture)
