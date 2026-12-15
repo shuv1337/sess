@@ -23,6 +23,25 @@ impl ConnectorScan {
             complete,
         }
     }
+
+    fn visit(self, visitor: &mut dyn FnMut(Conversation) -> Result<()>) -> Result<ScanSummary> {
+        let summary = ScanSummary {
+            conversations: self.conversations.len(),
+            complete: self.complete,
+        };
+        for conversation in self {
+            visitor(conversation)?;
+        }
+        Ok(summary)
+    }
+}
+
+/// Outcome of a scan without its conversation bodies. Connectors report
+/// discovery and parse-error details through their existing scan telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub conversations: usize,
+    pub complete: bool,
 }
 
 impl std::ops::Deref for ConnectorScan {
@@ -129,6 +148,18 @@ pub trait Connector: Send + Sync {
     /// `since_ts` is a best-effort incremental hint.
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan>;
 
+    /// Visit normalized conversations in scan order. Implementations that
+    /// stream must stop and return the visitor's error immediately; it is not
+    /// a source parse error. `Ok` may report an incomplete scan with useful rows.
+    fn scan_streaming(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        self.scan(roots, since_ts)?.visit(visitor)
+    }
+
     /// Recover source paths that are not yet indexed even when their mtimes
     /// predate the incremental cursor. File-backed connectors can override
     /// this to cheaply inventory their roots and parse only unknown sources.
@@ -144,6 +175,19 @@ pub trait Connector: Send + Sync {
         _is_indexed: &dyn Fn(&Path) -> Result<bool>,
     ) -> Result<ConnectorScan> {
         Ok(ConnectorScan::new(Vec::new(), true))
+    }
+
+    /// Streaming counterpart to [`Self::scan_unindexed_sources`], with the
+    /// same visitor contract as [`Self::scan_streaming`].
+    fn scan_unindexed_sources_streaming(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        is_indexed: &dyn Fn(&Path) -> Result<bool>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        self.scan_unindexed_sources(roots, since_ts, is_indexed)?
+            .visit(visitor)
     }
 
     /// Revision of the connector's normalized output format. Bumping this
@@ -368,6 +412,50 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn streaming_adapter_keeps_rows_and_incomplete_status_after_parse_error() {
+        let dir = TempDir::new().unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let connector = codex::CodexConnector::new();
+        for name in ["first", "second"] {
+            std::fs::write(
+                dir.path().join(format!("rollout-{name}.jsonl")),
+                format!(
+                    r#"{{"type":"event_msg","timestamp":1705312800,"payload":{{"type":"user_message","message":"{name}"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("rollout-broken.jsonl.zst"), "invalid zstd").unwrap();
+
+        let mut visited = Vec::new();
+        let summary = connector
+            .scan_streaming(&roots, None, &mut |conversation| {
+                visited.push(conversation.messages[0].content.clone());
+                Ok(())
+            })
+            .unwrap();
+        visited.sort();
+        assert_eq!(visited, ["first", "second"]);
+        assert_eq!(
+            summary,
+            ScanSummary {
+                conversations: 2,
+                complete: false,
+            }
+        );
+
+        let mut calls = 0;
+        let error = connector
+            .scan_streaming(&roots, None, &mut |_| {
+                calls += 1;
+                anyhow::bail!("visitor stopped")
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.to_string(), "visitor stopped");
+    }
 
     #[test]
     fn test_flatten_json_content_string() {

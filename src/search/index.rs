@@ -216,6 +216,13 @@ impl TantivyIndex {
         Ok(())
     }
 
+    pub(crate) fn rollback(&mut self) -> Result<()> {
+        if let Some(ref mut writer) = self.writer {
+            writer.rollback()?;
+        }
+        Ok(())
+    }
+
     pub fn reader(&self) -> &IndexReader {
         &self.reader
     }

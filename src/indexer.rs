@@ -1,14 +1,14 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::connectors::{Connector, all_connectors};
+use crate::connectors::{Connector, ScanSummary, all_connectors};
 use crate::model::{Agent, Conversation};
 use crate::redaction::{
-    ConversationRedaction, REDACTOR_VERSION, RedactionCounts, RedactionMigrationReport,
-    RedactionMigrationState, Redactor,
+    REDACTOR_VERSION, RedactionCounts, RedactionMigrationReport, RedactionMigrationState, Redactor,
 };
 use crate::search::{SemanticIndex, TantivyIndex};
 use crate::storage::sqlite::{MissingSource, StaleDeletionSummary};
@@ -110,124 +110,28 @@ impl Indexer {
 
     /// Run a full index from scratch
     pub fn full_index(&mut self) -> Result<IndexStats> {
-        let start = std::time::Instant::now();
-        let mut stats = IndexStats::default();
-
-        // Ensure writer is started for indexing
-        self.tantivy.start_writer()?;
-
-        let connectors = all_connectors();
-        let detected_agents: HashSet<Agent> = connectors
-            .iter()
-            .filter(|c| c.detect())
-            .map(|c| c.agent())
-            .collect();
-        let mut observed_root_fingerprints = HashMap::new();
-        let mut completed_agents = HashSet::new();
-
-        for connector in &connectors {
-            if !detected_agents.contains(&connector.agent()) {
-                observed_root_fingerprints
-                    .insert(connector.agent(), Self::discovered_root_fingerprint(&[]));
-                tracing::debug!("Agent {} not detected, skipping", connector.agent());
-                continue;
-            }
-
-            tracing::info!("Scanning {} sessions...", connector.agent());
-
-            let roots = connector.default_roots();
-            observed_root_fingerprints
-                .insert(connector.agent(), Self::discovered_root_fingerprint(&roots));
-            let scan = connector.scan(&roots, None)?;
-            if scan.complete {
-                completed_agents.insert(connector.agent());
-            } else {
-                tracing::warn!(
-                    agent = connector.agent().slug(),
-                    "Connector scan was incomplete; migration cursor will be retried"
-                );
-            }
-
-            stats.files_scanned += scan.len();
-
-            for conv in scan {
-                let (conv, redaction) = self.prepare_conversation(conv);
-                stats.redactions.merge(&redaction.counts);
-                self.index_conversation(&conv, &mut stats)?;
-            }
-        }
-
-        // Only a complete connector inventory can prove that a retained row's
-        // source disappeared. Partial scans keep their existing rows intact.
-        let summary = self.delete_missing(&connectors, &completed_agents)?;
-        Self::log_stale_summary("full", &summary);
-
-        // Commit changes
-        self.tantivy.commit()?;
-        for connector in &connectors {
-            if completed_agents.contains(&connector.agent()) {
-                self.record_connector_parser_revision(connector.as_ref())?;
-                self.record_connector_redactor_fingerprint(connector.as_ref())?;
-                self.record_connector_root_fingerprint(
-                    connector.as_ref(),
-                    observed_root_fingerprints
-                        .get(&connector.agent())
-                        .expect("every connector root set is observed before commit"),
-                )?;
-            } else if detected_agents.contains(&connector.agent()) {
-                self.mark_connector_scan_incomplete(connector.as_ref())?;
-            } else {
-                self.record_connector_root_fingerprint(
-                    connector.as_ref(),
-                    observed_root_fingerprints
-                        .get(&connector.agent())
-                        .expect("every connector root set is observed before commit"),
-                )?;
-            }
-        }
-
-        // Store embeddings if semantic search is enabled
-        if self.semantic.is_some() {
-            self.index_embeddings()?;
-        }
-
-        // Update last scan timestamp
-        if completed_agents.len() == detected_agents.len() {
-            self.storage.set_meta(
-                "last_scan_ts",
-                &chrono::Utc::now().timestamp_millis().to_string(),
-            )?;
-        }
-
-        stats.time_ms = start.elapsed().as_millis() as u64;
-
-        tracing::info!(
-            "Full index complete: {} conversations, {} messages in {}ms",
-            stats.conversations_indexed,
-            stats.messages_indexed,
-            stats.time_ms
-        );
-
-        Ok(stats)
+        self.index_with_connectors(&all_connectors(), true)
     }
 
     /// Run an incremental index
     pub fn incremental_index(&mut self) -> Result<IndexStats> {
+        self.index_with_connectors(&all_connectors(), false)
+    }
+
+    fn index_with_connectors(
+        &mut self,
+        connectors: &[Box<dyn Connector>],
+        full: bool,
+    ) -> Result<IndexStats> {
         let start = std::time::Instant::now();
         let mut stats = IndexStats::default();
-
-        // Ensure writer is started for indexing
         self.tantivy.start_writer()?;
 
-        // Get last scan timestamp
-        let since_ts = self
-            .storage
-            .get_meta("last_scan_ts")?
-            .and_then(|s| s.parse().ok());
+        let since_ts = Self::scan_since_ts_from(Some(&self.storage), full)?;
+        if !full {
+            tracing::info!("Incremental index since: {:?}", since_ts);
+        }
 
-        tracing::info!("Incremental index since: {:?}", since_ts);
-
-        let connectors = all_connectors();
         let detected_agents: HashSet<Agent> = connectors
             .iter()
             .filter(|c| c.detect())
@@ -235,58 +139,82 @@ impl Indexer {
             .collect();
         let mut observed_root_fingerprints = HashMap::new();
         let mut completed_agents = HashSet::new();
+        let mut changed_ids = Vec::new();
 
-        for connector in &connectors {
-            if !detected_agents.contains(&connector.agent()) {
-                observed_root_fingerprints
-                    .insert(connector.agent(), Self::discovered_root_fingerprint(&[]));
-                continue;
-            }
-
-            let roots = connector.default_roots();
-            let scan_plan = self.connector_scan_plan(connector.as_ref(), &roots, since_ts)?;
-            observed_root_fingerprints
-                .insert(connector.agent(), scan_plan.root_fingerprint.clone());
-            let scan = connector.scan(&roots, scan_plan.since_ts)?;
-            let mut scan_complete = scan.complete;
-            let mut conversations = scan.conversations;
-
-            // A rollout moved from the active tree into an archive can retain
-            // an mtime older than `last_scan_ts`. Give connectors a cheap
-            // inventory backstop so unknown paths are not skipped forever.
-            if scan_plan.since_ts.is_some() {
-                let recovered =
-                    connector.scan_unindexed_sources(&roots, scan_plan.since_ts, &|path| {
-                        self.storage.has_source_path(path)
-                    })?;
-                scan_complete &= recovered.complete;
-                conversations.extend(recovered.conversations);
-            }
-
-            if scan_complete {
-                completed_agents.insert(connector.agent());
-            } else {
-                tracing::warn!(
-                    agent = connector.agent().slug(),
-                    "Connector scan was incomplete; migration cursor will be retried"
-                );
-            }
-
-            stats.files_scanned += conversations.len();
-
-            for conv in conversations {
-                let (conv, redaction) = self.prepare_conversation(conv);
-                stats.redactions.merge(&redaction.counts);
-                // Check if we need to reindex
-                if !self
-                    .storage
-                    .needs_reindex(&conv.source_path, &conv.source_fingerprint)?
-                {
-                    continue; // Skip unchanged conversations
+        let ingest = (|| -> Result<()> {
+            for connector in connectors {
+                let agent = connector.agent();
+                if !detected_agents.contains(&agent) {
+                    observed_root_fingerprints
+                        .insert(agent, Self::discovered_root_fingerprint(&[]));
+                    if full {
+                        tracing::debug!("Agent {} not detected, skipping", agent);
+                    }
+                    continue;
                 }
 
-                self.index_conversation(&conv, &mut stats)?;
+                let roots = connector.default_roots();
+                let plan = if full {
+                    tracing::info!("Scanning {} sessions...", agent);
+                    ConnectorScanPlan {
+                        since_ts: None,
+                        root_fingerprint: Self::discovered_root_fingerprint(&roots),
+                    }
+                } else {
+                    self.connector_scan_plan(connector.as_ref(), &roots, since_ts)?
+                };
+                observed_root_fingerprints.insert(agent, plan.root_fingerprint);
+
+                // The recovery scan used to run before ingesting this
+                // connector's rows. Keep its known-source lookup at that point.
+                let last_id = if plan.since_ts.is_some() {
+                    self.storage.last_conversation_id()?
+                } else {
+                    0
+                };
+                // These callbacks share a connection; each borrows it only
+                // for the duration of a lookup or a conversation write.
+                let storage = RefCell::new(&mut self.storage);
+                let summary = Self::scan_connector(
+                    connector.as_ref(),
+                    &roots,
+                    plan.since_ts,
+                    &|path| storage.borrow().has_source_path_at(path, last_id),
+                    &mut |mut conv| {
+                        let redaction = self.redactor.redact_conversation(&mut conv);
+                        stats.redactions.merge(&redaction.counts);
+                        let mut storage = storage.borrow_mut();
+                        if !full
+                            && !storage
+                                .needs_reindex(&conv.source_path, &conv.source_fingerprint)?
+                        {
+                            return Ok(());
+                        }
+                        let outcome = storage.upsert_conversation(&conv)?;
+                        if outcome.changed {
+                            changed_ids.push(outcome.conversation_id);
+                        }
+                        Self::index_conversation(&mut self.tantivy, &conv, outcome, &mut stats)
+                    },
+                )?;
+                stats.files_scanned += summary.conversations;
+                if summary.complete {
+                    completed_agents.insert(agent);
+                } else {
+                    tracing::warn!(
+                        agent = agent.slug(),
+                        "Connector scan was incomplete; migration cursor will be retried"
+                    );
+                }
             }
+            Ok(())
+        })();
+        if let Err(error) = ingest {
+            // SQLite already committed the successful upserts. Replay them
+            // from SQLite in case the error happened while queuing a document.
+            self.sync_interrupted_ingest(changed_ids)
+                .with_context(|| format!("Could not synchronize index after: {error:#}"))?;
+            return Err(error);
         }
 
         // Existence-based stale deletion (DB + Tantivy together).
@@ -298,12 +226,12 @@ impl Indexer {
         // incremental run. See PLAN-stale-index.md Bug A.
         // An incomplete connector scan is not authoritative evidence that a
         // source disappeared, so only completed agents participate.
-        let summary = self.delete_missing(&connectors, &completed_agents)?;
-        Self::log_stale_summary("incremental", &summary);
+        let summary = self.delete_missing(connectors, &completed_agents)?;
+        Self::log_stale_summary(if full { "full" } else { "incremental" }, &summary);
 
         // Commit changes
         self.tantivy.commit()?;
-        for connector in &connectors {
+        for connector in connectors {
             if completed_agents.contains(&connector.agent()) {
                 self.record_connector_parser_revision(connector.as_ref())?;
                 self.record_connector_redactor_fingerprint(connector.as_ref())?;
@@ -326,7 +254,7 @@ impl Indexer {
         }
 
         // Update embeddings for changed conversations
-        if self.semantic.is_some() && stats.conversations_updated > 0 {
+        if self.semantic.is_some() && (full || stats.conversations_updated > 0) {
             self.index_embeddings()?;
         }
 
@@ -340,15 +268,59 @@ impl Indexer {
 
         stats.time_ms = start.elapsed().as_millis() as u64;
 
-        tracing::info!(
-            "Incremental index complete: {} new, {} updated, {} messages in {}ms",
-            stats.conversations_inserted,
-            stats.conversations_updated,
-            stats.messages_indexed,
-            stats.time_ms
-        );
+        if full {
+            tracing::info!(
+                "Full index complete: {} conversations, {} messages in {}ms",
+                stats.conversations_indexed,
+                stats.messages_indexed,
+                stats.time_ms
+            );
+        } else {
+            tracing::info!(
+                "Incremental index complete: {} new, {} updated, {} messages in {}ms",
+                stats.conversations_inserted,
+                stats.conversations_updated,
+                stats.messages_indexed,
+                stats.time_ms
+            );
+        }
 
         Ok(stats)
+    }
+
+    fn sync_interrupted_ingest(&mut self, mut changed_ids: Vec<i64>) -> Result<()> {
+        if changed_ids.is_empty() {
+            return Ok(());
+        }
+        self.tantivy.rollback()?;
+        changed_ids.sort_unstable();
+        changed_ids.dedup();
+        for id in changed_ids {
+            let conv = self
+                .storage
+                .get_conversation(id)?
+                .with_context(|| format!("Indexed conversation {id} missing from SQLite"))?;
+            self.tantivy.add_conversation(&conv, id)?;
+        }
+        self.tantivy.commit()
+    }
+
+    fn scan_connector(
+        connector: &dyn Connector,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        is_indexed: &dyn Fn(&Path) -> Result<bool>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut summary = connector.scan_streaming(roots, since_ts, visitor)?;
+        // A moved or newly discovered file can have an older mtime than the cursor.
+        if since_ts.is_some() {
+            let recovered =
+                connector.scan_unindexed_sources_streaming(roots, since_ts, is_indexed, visitor)?;
+            summary.complete &= recovered.complete;
+            summary.conversations += recovered.conversations;
+        }
+        Ok(summary)
     }
 
     /// Rebuild Tantivy index from SQLite (no rescan)
@@ -393,12 +365,14 @@ impl Indexer {
     }
 
     /// Index a single conversation
-    fn index_conversation(&mut self, conv: &Conversation, stats: &mut IndexStats) -> Result<()> {
-        let outcome = self.storage.upsert_conversation(conv)?;
-
+    fn index_conversation(
+        tantivy: &mut TantivyIndex,
+        conv: &Conversation,
+        outcome: UpsertOutcome,
+        stats: &mut IndexStats,
+    ) -> Result<()> {
         if outcome.changed {
-            self.tantivy
-                .add_conversation(conv, outcome.conversation_id)?;
+            tantivy.add_conversation(conv, outcome.conversation_id)?;
 
             stats.messages_indexed += conv.messages.len();
 
@@ -412,14 +386,6 @@ impl Indexer {
         stats.conversations_indexed += 1;
 
         Ok(())
-    }
-
-    fn prepare_conversation(
-        &self,
-        mut conversation: Conversation,
-    ) -> (Conversation, ConversationRedaction) {
-        let redaction = self.redactor.redact_conversation(&mut conversation);
-        (conversation, redaction)
     }
 
     /// Index embeddings for all conversations
@@ -676,19 +642,20 @@ impl Indexer {
     pub fn index_dry_run_from(data_dir: &Path, full: bool) -> Result<IndexDryRunReport> {
         let db_path = data_dir.join("sess.db");
         let storage = Storage::open_read_only(&db_path)?;
-        Self::index_dry_run_with_storage(storage.as_ref(), full)
+        let redactor = Redactor::load_default()?;
+        Self::index_dry_run_with_connectors(storage.as_ref(), &all_connectors(), &redactor, full)
     }
 
-    fn index_dry_run_with_storage(
+    fn index_dry_run_with_connectors(
         storage: Option<&Storage>,
+        connectors: &[Box<dyn Connector>],
+        redactor: &Redactor,
         full: bool,
     ) -> Result<IndexDryRunReport> {
         let mut report = IndexDryRunReport::default();
-        let redactor = Redactor::load_default()?;
 
-        let since_ts = Self::dry_run_since_ts_from(storage, full)?;
+        let since_ts = Self::scan_since_ts_from(storage, full)?;
 
-        let connectors = all_connectors();
         let detected_agents: HashSet<Agent> = connectors
             .iter()
             .filter(|c| c.detect())
@@ -696,7 +663,7 @@ impl Indexer {
             .collect();
         let mut completed_agents = HashSet::new();
 
-        for connector in &connectors {
+        for connector in connectors {
             if !detected_agents.contains(&connector.agent()) {
                 continue;
             }
@@ -713,46 +680,37 @@ impl Indexer {
                 )?
                 .since_ts
             };
-            let scan = connector.scan(&roots, scan_since_ts)?;
-            let mut scan_complete = scan.complete;
-            let mut conversations = scan.conversations;
-
-            if !full && scan_since_ts.is_some() {
-                let recovered =
-                    connector.scan_unindexed_sources(&roots, scan_since_ts, &|path| {
-                        storage.map_or(Ok(false), |storage| storage.has_source_path(path))
+            let summary = Self::scan_connector(
+                connector.as_ref(),
+                &roots,
+                scan_since_ts,
+                &|path| storage.map_or(Ok(false), |storage| storage.has_source_path(path)),
+                &mut |mut conv| {
+                    let redaction = redactor.redact_conversation(&mut conv);
+                    report.redactions.merge(&redaction.counts);
+                    let needs_reindex = storage.map_or(Ok(true), |storage| {
+                        storage.needs_reindex(&conv.source_path, &conv.source_fingerprint)
                     })?;
-                scan_complete &= recovered.complete;
-                conversations.extend(recovered.conversations);
-            }
-            if scan_complete {
+                    if needs_reindex {
+                        let already_present = storage.map_or(Ok(false), |storage| {
+                            storage.has_source_path(&conv.source_path)
+                        })?;
+                        if already_present {
+                            report.would_update += 1;
+                        } else {
+                            report.would_insert += 1;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if summary.complete {
                 completed_agents.insert(connector.agent());
             }
-
-            let agent = connector.agent();
-            *report.would_scan_by_agent.entry(agent).or_insert(0) += conversations.len();
-            for conv in conversations {
-                let mut conv = conv;
-                let redaction = redactor.redact_conversation(&mut conv);
-                report.redactions.merge(&redaction.counts);
-                let exists_in_db = storage.map_or(Ok(true), |storage| {
-                    storage.needs_reindex(&conv.source_path, &conv.source_fingerprint)
-                })?;
-                // needs_reindex returns true for both "new" and "changed" rows.
-                // Distinguish via a fingerprint lookup.
-                let already_present = storage.map_or(Ok(false), |storage| {
-                    storage.has_source_path(&conv.source_path)
-                })?;
-                if !exists_in_db {
-                    // already up-to-date
-                    continue;
-                }
-                if already_present {
-                    report.would_update += 1;
-                } else {
-                    report.would_insert += 1;
-                }
-            }
+            *report
+                .would_scan_by_agent
+                .entry(connector.agent())
+                .or_insert(0) += summary.conversations;
         }
 
         // Stale deletion preview (read-only).
@@ -762,7 +720,7 @@ impl Indexer {
         };
         if let Some(storage) = storage {
             let exists =
-                |agent, path: &Path| Self::connector_source_exists(&connectors, agent, path);
+                |agent, path: &Path| Self::connector_source_exists(connectors, agent, path);
             let (would_delete, uncertain) = if report.stale_cleanup_enabled {
                 storage.classify_missing_sources(&completed_agents, exists)?
             } else {
@@ -775,7 +733,7 @@ impl Indexer {
         Ok(report)
     }
 
-    fn dry_run_since_ts_from(storage: Option<&Storage>, full: bool) -> Result<Option<i64>> {
+    fn scan_since_ts_from(storage: Option<&Storage>, full: bool) -> Result<Option<i64>> {
         if full {
             return Ok(None);
         }
@@ -1051,7 +1009,202 @@ pub fn redaction_dry_run_from(data_dir: &Path) -> Result<RedactionMigrationRepor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::{ConnectorScan, SourceInventory};
+    use crate::model::{Message, Role};
     use tempfile::TempDir;
+
+    struct StreamingConnector {
+        root: PathBuf,
+        rows: &'static [(&'static str, &'static str)],
+        recover: bool,
+    }
+
+    impl StreamingConnector {
+        fn conversation(&self, name: &str, body: &str) -> Conversation {
+            assert_ne!(
+                name, "must-not-visit",
+                "scan continued after the visitor failed"
+            );
+            Conversation {
+                agent: self.agent(),
+                external_id: Some(name.into()),
+                title: None,
+                workspace: None,
+                source_path: self.root.join(name),
+                source_files: vec![],
+                source_fingerprint: body.into(),
+                started_at: None,
+                ended_at: None,
+                messages: vec![Message {
+                    idx: 0,
+                    role: Role::User,
+                    content: body.into(),
+                    timestamp: None,
+                    model: None,
+                }],
+                usage: vec![],
+                metadata: Default::default(),
+            }
+        }
+    }
+
+    impl Connector for StreamingConnector {
+        fn agent(&self) -> Agent {
+            Agent::Codex
+        }
+
+        fn detect(&self) -> bool {
+            true
+        }
+
+        fn default_roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+
+        fn scan(&self, _: &[PathBuf], _: Option<i64>) -> Result<ConnectorScan> {
+            panic!("the streaming connector must not be materialized")
+        }
+
+        fn scan_streaming(
+            &self,
+            _: &[PathBuf],
+            since_ts: Option<i64>,
+            visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+        ) -> Result<ScanSummary> {
+            assert_eq!(since_ts.is_some(), self.recover);
+            for (name, body) in self.rows {
+                visitor(self.conversation(name, body))?;
+            }
+            Ok(ScanSummary {
+                conversations: self.rows.len(),
+                complete: true,
+            })
+        }
+
+        fn scan_unindexed_sources_streaming(
+            &self,
+            _: &[PathBuf],
+            since_ts: Option<i64>,
+            is_indexed: &dyn Fn(&Path) -> Result<bool>,
+            visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+        ) -> Result<ScanSummary> {
+            assert!(since_ts.is_some());
+            assert!(is_indexed(&self.root.join("original"))?);
+            assert!(!is_indexed(&self.root.join("new"))?);
+            visitor(self.conversation("recovered", "older import"))?;
+            Ok(ScanSummary {
+                conversations: 1,
+                complete: false,
+            })
+        }
+
+        fn inventory(&self, _: &[PathBuf]) -> Result<SourceInventory> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn full_incremental_and_dry_run_use_streaming_and_recovery() {
+        let dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        let mut connectors: [Box<dyn Connector>; 1] = [Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[("original", "before"), ("second", "unchanged")],
+            recover: false,
+        })];
+        let preview =
+            Indexer::index_dry_run_with_connectors(None, &connectors, &indexer.redactor, true)
+                .unwrap();
+        assert_eq!(preview.would_insert, 2);
+        assert!(indexer.needs_initial_index().unwrap());
+
+        let stats = indexer.index_with_connectors(&connectors, true).unwrap();
+        assert_eq!(stats.files_scanned, 2);
+        assert_eq!(stats.conversations_inserted, 2);
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 2);
+
+        indexer.storage.set_meta("last_scan_ts", "123").unwrap();
+        indexer.storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        connectors[0] = Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[
+                ("original", "after"),
+                ("second", "unchanged"),
+                ("new", "DB_PASSWORD=fixture-secret-123456"),
+            ],
+            recover: true,
+        });
+        let preview = Indexer::index_dry_run_with_connectors(
+            Some(&indexer.storage),
+            &connectors,
+            &indexer.redactor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(preview.would_scan_by_agent[&Agent::Codex], 4);
+        assert_eq!((preview.would_insert, preview.would_update), (2, 1));
+        assert!(preview.would_delete.is_empty());
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 2);
+
+        let stats = indexer.index_with_connectors(&connectors, false).unwrap();
+        assert_eq!(stats.files_scanned, 4);
+        assert_eq!(stats.conversations_indexed, 3);
+        assert_eq!(
+            (stats.conversations_inserted, stats.conversations_updated),
+            (2, 1)
+        );
+        assert_eq!(stats.redactions.by_type, preview.redactions.by_type);
+        assert_eq!(stats.redactions.by_type.get("credential"), Some(&1));
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 4);
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 4);
+        assert_eq!(
+            indexer.storage.get_meta("last_scan_ts").unwrap().as_deref(),
+            Some("123")
+        );
+    }
+
+    #[test]
+    fn visitor_write_error_preserves_the_committed_prefix_in_both_stores() {
+        let dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("sess.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_message BEFORE INSERT ON messages
+             WHEN NEW.content = 'blocked visitor'
+             BEGIN SELECT RAISE(ABORT, 'test visitor failure'); END;",
+        )
+        .unwrap();
+        let mut connectors: [Box<dyn Connector>; 1] = [Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[
+                ("original", "searchable prefix"),
+                ("blocked", "blocked visitor"),
+                ("must-not-visit", "unexpected conversation"),
+            ],
+            recover: false,
+        })];
+        let error = indexer
+            .index_with_connectors(&connectors, true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("test visitor failure"));
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 1);
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 1);
+        assert_eq!(indexer.storage.get_meta("last_scan_ts").unwrap(), None);
+
+        db.execute_batch("DROP TRIGGER reject_message").unwrap();
+        connectors[0] = Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[
+                ("original", "searchable prefix"),
+                ("blocked", "blocked visitor"),
+            ],
+            recover: false,
+        });
+        let stats = indexer.index_with_connectors(&connectors, false).unwrap();
+        assert_eq!(stats.conversations_inserted, 1);
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 2);
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 2);
+    }
 
     #[test]
     fn test_indexer_creation() {
@@ -1116,11 +1269,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            Indexer::dry_run_since_ts_from(Some(&indexer.storage), false).unwrap(),
+            Indexer::scan_since_ts_from(Some(&indexer.storage), false).unwrap(),
             Some(123456789)
         );
         assert_eq!(
-            Indexer::dry_run_since_ts_from(Some(&indexer.storage), true).unwrap(),
+            Indexer::scan_since_ts_from(Some(&indexer.storage), true).unwrap(),
             None
         );
     }
@@ -1338,7 +1491,8 @@ mod tests {
             metadata: Default::default(),
         };
 
-        let (prepared, redaction) = indexer.prepare_conversation(conversation);
+        let mut prepared = conversation;
+        let redaction = indexer.redactor.redact_conversation(&mut prepared);
         assert_eq!(redaction.counts.by_type.get("openai_api_key"), Some(&1));
         assert_eq!(redaction.counts.by_type.get("credential"), Some(&2));
         assert_eq!(
@@ -1400,9 +1554,7 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
         };
-        indexer
-            .index_conversation(&conv, &mut IndexStats::default())
-            .unwrap();
+        index_conversation(&mut indexer, &conv, &mut IndexStats::default()).unwrap();
         indexer.tantivy.commit().unwrap();
 
         let connectors = crate::connectors::all_connectors();
@@ -1451,7 +1603,7 @@ mod tests {
         };
 
         let mut stats = IndexStats::default();
-        indexer.index_conversation(&conv, &mut stats).unwrap();
+        index_conversation(&mut indexer, &conv, &mut stats).unwrap();
         indexer.tantivy.commit().unwrap();
 
         assert_eq!(stats.conversations_indexed, 1);
@@ -1501,11 +1653,11 @@ mod tests {
 
         // Index twice with same fingerprint
         let mut stats1 = IndexStats::default();
-        indexer.index_conversation(&conv, &mut stats1).unwrap();
+        index_conversation(&mut indexer, &conv, &mut stats1).unwrap();
         indexer.tantivy.commit().unwrap();
 
         let mut stats2 = IndexStats::default();
-        indexer.index_conversation(&conv, &mut stats2).unwrap();
+        index_conversation(&mut indexer, &conv, &mut stats2).unwrap();
         indexer.tantivy.commit().unwrap();
 
         // Second time should not change (same fingerprint)
@@ -1523,5 +1675,14 @@ mod tests {
 
         let stats = indexer.rebuild().unwrap();
         assert_eq!(stats.conversations_indexed, 0);
+    }
+
+    fn index_conversation(
+        indexer: &mut Indexer,
+        conv: &Conversation,
+        stats: &mut IndexStats,
+    ) -> Result<()> {
+        let outcome = indexer.storage.upsert_conversation(conv)?;
+        Indexer::index_conversation(&mut indexer.tantivy, conv, outcome, stats)
     }
 }
