@@ -444,6 +444,7 @@ pub fn all_connectors() -> Vec<Box<dyn Connector>> {
         Box::new(crate::connectors::opencode::OpenCodeConnector::new()),
         Box::new(crate::connectors::pi_agent::PiAgentConnector::new()),
         Box::new(crate::connectors::pi_agent::PiFamilyConnector::prime_agent()),
+        Box::new(crate::connectors::s2code::S2CodeConnector::new()),
         Box::new(crate::connectors::pi_agent::PiFamilyConnector::shuvlr()),
     ]
 }
@@ -455,6 +456,7 @@ pub mod cursor;
 pub mod hermes;
 pub mod opencode;
 pub mod pi_agent;
+pub mod s2code;
 pub mod s2code_homes;
 
 #[cfg(test)]
@@ -648,7 +650,7 @@ mod tests {
     #[test]
     fn test_all_connectors_returns_supported_agents() {
         let connectors = all_connectors();
-        assert_eq!(connectors.len(), 11);
+        assert_eq!(connectors.len(), 12);
 
         let agents: Vec<Agent> = connectors.iter().map(|c| c.agent()).collect();
         assert!(agents.contains(&Agent::Antigravity));
@@ -661,6 +663,7 @@ mod tests {
         assert!(agents.contains(&Agent::OpenCode));
         assert!(agents.contains(&Agent::PiAgent));
         assert!(agents.contains(&Agent::PrimeAgent));
+        assert!(agents.contains(&Agent::S2Code));
         assert!(agents.contains(&Agent::Shuvlr));
     }
 }

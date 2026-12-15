@@ -39,9 +39,12 @@ fn make_conversation(
     }];
 
     let (provider, model, input, output, estimate) = match agent {
-        Agent::PiAgent | Agent::Factory | Agent::OhMyPi | Agent::PrimeAgent | Agent::Shuvlr => {
-            (Some("anthropic"), "claude-sonnet", 100, 50, Some(0.01))
-        }
+        Agent::PiAgent
+        | Agent::Factory
+        | Agent::OhMyPi
+        | Agent::PrimeAgent
+        | Agent::S2Code
+        | Agent::Shuvlr => (Some("anthropic"), "claude-sonnet", 100, 50, Some(0.01)),
         Agent::Codex | Agent::Cursor | Agent::Antigravity => {
             (Some("openai"), "gpt-5", 200, 100, None)
         }
