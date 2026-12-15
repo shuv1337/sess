@@ -32,14 +32,13 @@ impl ProviderRoots {
     }
 }
 
-/// Discover relocated provider roots for every s2code install under `home`.
-pub fn discover(home: &Path) -> ProviderRoots {
-    let env_home = std::env::var_os("S2CODE_HOME")
+pub(crate) fn env_home() -> Option<PathBuf> {
+    std::env::var_os("S2CODE_HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    discover_with(home, env_home.as_deref())
+        .map(PathBuf::from)
 }
 
+/// Discover relocated provider roots for every s2code install under `home`.
 pub(crate) fn discover_with(home: &Path, s2code_home: Option<&Path>) -> ProviderRoots {
     let mut roots = ProviderRoots::default();
     for userdata in userdata_dirs(home, s2code_home) {
@@ -91,7 +90,7 @@ fn read_manifest(userdata: &Path, home: &Path, roots: &mut ProviderRoots) -> boo
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|path| expand_home(path, home));
+            .filter_map(|path| absolute_home_path(path, home));
         match driver {
             Some("claudeAgent") => roots.claude_projects.extend(paths),
             Some("antigravity") => roots.antigravity.extend(paths),
@@ -113,9 +112,9 @@ fn read_settings(userdata: &Path, home: &Path, roots: &mut ProviderRoots) {
         let home_path = instance
             .pointer("/config/homePath")
             .and_then(Value::as_str)
-            .filter(|path| !path.trim().is_empty());
+            .and_then(|path| absolute_home_path(path, home));
         if let (Some("claudeAgent"), Some(path)) = (driver, home_path) {
-            roots.push_claude_home(expand_home(path, home));
+            roots.push_claude_home(path);
         }
     }
 }
@@ -144,6 +143,11 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
         None if path == "~" => home.to_path_buf(),
         None => PathBuf::from(path),
     }
+}
+
+fn absolute_home_path(path: &str, home: &Path) -> Option<PathBuf> {
+    let path = expand_home(path.trim(), home);
+    path.is_absolute().then_some(path)
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -179,7 +183,9 @@ mod tests {
             &userdata.join("settings.json"),
             r#"{"providerInstances":{
                 "claudeAgent":{"driver":"claudeAgent"},
-                "claude_hc":{"driver":"claudeAgent","config":{"homePath":"~/.claude2"}},
+                "claude_hc":{"driver":"claudeAgent","config":{"homePath":" ~/.claude2 "}},
+                "blank":{"driver":"claudeAgent","config":{"homePath":" "}},
+                "relative":{"driver":"claudeAgent","config":{"homePath":"relative"}},
                 "cursor_1":{"driver":"cursor","config":{"homePath":"~/.cursor-x"}}
             }}"#,
         );
@@ -205,8 +211,8 @@ mod tests {
         write(
             &install.join("userdata/agent-homes.json"),
             r#"{"instances":[
-                {"driver":"claudeAgent","roots":["~/.claude-work/projects"]},
-                {"driver":"antigravity","roots":["/data/agy/antigravity-acp"]}
+                {"driver":"claudeAgent","roots":[" ~/.claude-work/projects ","","relative"]},
+                {"driver":"antigravity","roots":[" /data/agy/antigravity-acp "," ","relative"]}
             ]}"#,
         );
         write(

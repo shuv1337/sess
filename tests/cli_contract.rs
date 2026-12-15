@@ -5,6 +5,7 @@ use assert_cmd::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use session_search::connectors::{Connector, antigravity::AntigravityConnector};
 use session_search::model::{
     Agent, Conversation, Message, Role, SourceFile, UsageRecord, source_fingerprint,
 };
@@ -205,6 +206,8 @@ fn isolated_index_command(data_dir: &Path, home_dir: &Path) -> Command {
     cmd.env("HOME", home_dir)
         .env("CODEX_HOME", home_dir.join(".codex"))
         .env("XDG_DATA_HOME", home_dir.join(".local/share"))
+        .env_remove("S2CODE_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("HERMES_HOME")
         .env_remove("OPENCODE_DB")
         .env_remove("OPENCODE_STORAGE_ROOT")
@@ -668,4 +671,70 @@ fn incremental_index_recovers_preserved_mtime_archive_move() {
     let conversations = storage.get_all_conversations().expect("conversations");
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].source_path, archived_path);
+}
+
+#[test]
+fn incremental_index_retires_existing_antigravity_copies_with_default_cleanup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    let summary = home.join(".gemini/antigravity");
+    let cli = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&data).unwrap();
+    {
+        let mut storage = Storage::new(&data.join("sess.db")).unwrap();
+        let mut tantivy = TantivyIndex::open_or_create(&data.join("tantivy")).unwrap();
+        tantivy.start_writer().unwrap();
+        for root in [&summary, &cli] {
+            std::fs::create_dir_all(root).unwrap();
+            let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, preview TEXT, workspace_uris TEXT,
+                    parent_conversation_id TEXT, last_modified_time TEXT, last_user_input_time TEXT
+                 );
+                 INSERT INTO conversation_summaries VALUES ('shared', 'Shared title', 'losingpreview', '[]', '', '', '');",
+            ).unwrap();
+            if root == &cli {
+                db.execute_batch(
+                    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id, chunk_index, user_body, agent_body);
+                     INSERT INTO conversations_fts VALUES ('shared', '0', 'winningprompt', 'winninganswer');",
+                ).unwrap();
+            }
+            // Index the roots independently to reproduce the duplicate rows
+            // the previous parser inserted.
+            let scan = AntigravityConnector::new()
+                .scan(std::slice::from_ref(root), None)
+                .unwrap();
+            let conversation = &scan[0];
+            let row = storage.upsert_conversation(conversation).unwrap();
+            tantivy
+                .add_conversation(conversation, row.conversation_id)
+                .unwrap();
+        }
+        tantivy.commit().unwrap();
+        storage
+            .set_meta("last_scan_ts", &i64::MAX.to_string())
+            .unwrap();
+        storage
+            .set_meta("connector_parser_revision_antigravity", "1")
+            .unwrap();
+        assert_eq!(storage.get_all_conversations().unwrap().len(), 2);
+    }
+
+    isolated_index_command(&data, &home).assert().success();
+
+    let storage = Storage::new(&data.join("sess.db")).unwrap();
+    let conversations = storage.get_all_conversations().unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id.as_deref(), Some("shared"));
+    assert!(Path::new(&conversations[0].source_path).starts_with(&cli));
+    assert_eq!(
+        run_search(&data, &["winninganswer", "--json"])["total_hits"],
+        1
+    );
+    assert_eq!(
+        run_search(&data, &["losingpreview", "--json"])["total_hits"],
+        0
+    );
 }

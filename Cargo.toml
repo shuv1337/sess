@@ -35,6 +35,7 @@ regex = "1"
 walkdir = "2"
 zstd = "0.13"
 dirs = "5"
+percent-encoding = "2"
 base64 = "0.22"
 uuid = "1"
 
