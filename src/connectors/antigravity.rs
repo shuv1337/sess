@@ -21,8 +21,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::connectors::{
-    Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, database_source_path,
-    file_modified_since, parse_database_source_path, s2code_homes, source_file,
+    Connector, ConnectorScan, RootOrigin, SourceInventory, SourceKind, SourceRole, SourceRoot,
+    database_source_path, file_modified_since, parse_database_source_path, root_paths,
+    s2code_homes, source_file,
 };
 use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, parse_timestamp};
 
@@ -64,19 +65,17 @@ impl AntigravityConnector {
         }
     }
 
-    fn product_dirs(&self) -> Vec<PathBuf> {
+    fn product_dirs(&self) -> Vec<SourceRoot> {
         let Some(home) = self.home_dir.as_ref() else {
             return Vec::new();
         };
         let gemini = home.join(".gemini");
-        let mut roots = vec![
-            gemini.join("antigravity"),
-            gemini.join("antigravity-cli"),
-            gemini.join("antigravity-ide"),
-        ];
+        let mut roots = ["antigravity", "antigravity-cli", "antigravity-ide"]
+            .map(|name| SourceRoot::new(gemini.join(name), RootOrigin::Default))
+            .to_vec();
         s2code_homes::merge_roots(
             &mut roots,
-            s2code_homes::discover_with(home, self.s2code_home.as_deref()).antigravity,
+            s2code_homes::discover_with(Some(home), self.s2code_home.as_deref()).antigravity,
         );
         roots
     }
@@ -98,10 +97,14 @@ impl Connector for AntigravityConnector {
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
+        root_paths(self.roots_with_origin())
+    }
+
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
         self.product_dirs()
             .into_iter()
             // Keep roots with uncertain status so scan() can report the error.
-            .filter(|root| is_file(&root.join(SUMMARY_DB)).unwrap_or(true))
+            .filter(|root| is_file(&root.path.join(SUMMARY_DB)).unwrap_or(true))
             .collect()
     }
 

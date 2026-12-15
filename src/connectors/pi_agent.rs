@@ -9,9 +9,10 @@ use base64::Engine;
 use serde_json::Value;
 use walkdir::WalkDir;
 
+use crate::connectors::s2code_homes::path_identity;
 use crate::connectors::{
-    Connector, ConnectorScan, file_modified_since, json_f64, json_u64, normalized_token_total,
-    parse_role, source_file,
+    Connector, ConnectorScan, RootOrigin, SourceRoot, file_modified_since, json_f64, json_u64,
+    normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
@@ -86,16 +87,6 @@ impl PiFamilyConnector {
     }
 }
 
-fn push_unique_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, root: PathBuf) {
-    if !root.as_os_str().is_empty() && seen.insert(path_identity(&root)) {
-        roots.push(root);
-    }
-}
-
-fn path_identity(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 impl PiAgentConnector {
     pub fn new() -> Self {
         Self {
@@ -103,7 +94,7 @@ impl PiAgentConnector {
         }
     }
 
-    fn pi_dirs(&self) -> Vec<PathBuf> {
+    fn pi_dirs(&self) -> Vec<SourceRoot> {
         let legacy_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
         let additional_dirs = std::env::var_os("SESS_PI_AGENT_DIRS");
         Self::pi_dirs_for(self.home_dir.as_deref(), legacy_dir, additional_dirs)
@@ -113,49 +104,62 @@ impl PiAgentConnector {
         home_dir: Option<&Path>,
         legacy_dir: Option<PathBuf>,
         additional_dirs: Option<OsString>,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<SourceRoot> {
+        let configured = legacy_dir
+            .into_iter()
+            .chain(additional_dirs.iter().flat_map(std::env::split_paths))
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| SourceRoot::new(path, RootOrigin::Env));
+        // Keep personal, Codex external-runtime, and shuvhelm Pi sessions
+        // even when an override is set.
+        let defaults = home_dir.into_iter().flat_map(|home| {
+            [
+                ".pi/agent",
+                ".shuvpi/agent",
+                ".shuvhelm/pi-agent",
+                ".shuvhelm/mate",
+            ]
+            .map(|name| SourceRoot::new(home.join(name), RootOrigin::Default))
+        });
         let mut roots = Vec::new();
-        let mut seen = HashSet::new();
-
-        if let Some(root) = legacy_dir {
-            push_unique_root(&mut roots, &mut seen, root);
-        }
-        if let Some(paths) = additional_dirs {
-            for root in std::env::split_paths(&paths) {
-                push_unique_root(&mut roots, &mut seen, root);
-            }
-        }
-        if let Some(home) = home_dir {
-            // Keep personal, Codex external-runtime, and shuvhelm Pi sessions
-            // even when an override is set.
-            push_unique_root(&mut roots, &mut seen, home.join(".pi/agent"));
-            push_unique_root(&mut roots, &mut seen, home.join(".shuvpi/agent"));
-            push_unique_root(&mut roots, &mut seen, home.join(".shuvhelm/pi-agent"));
-            push_unique_root(&mut roots, &mut seen, home.join(".shuvhelm/mate"));
-        }
-
+        s2code_homes::merge_roots(&mut roots, configured.chain(defaults));
         roots
     }
 
-    fn shiv_dir(&self) -> Option<PathBuf> {
-        if let Ok(shiv_dir) = std::env::var("SHIV_AGENT_DIR") {
-            return Some(PathBuf::from(shiv_dir));
-        }
-        self.home_dir
-            .as_ref()
-            .map(|h| h.join(".local").join("share").join("shiv"))
+    fn agent_dir(&self, env: &str, default: &str) -> Option<SourceRoot> {
+        std::env::var(env)
+            .ok()
+            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+            .or_else(|| {
+                self.home_dir
+                    .as_ref()
+                    .map(|home| SourceRoot::new(home.join(default), RootOrigin::Default))
+            })
     }
 
-    fn openclaw_dir(&self) -> Option<PathBuf> {
-        if let Ok(openclaw_dir) = std::env::var("OPENCLAW_HOME") {
-            return Some(PathBuf::from(openclaw_dir));
-        }
-        self.home_dir.as_ref().map(|h| h.join(".openclaw"))
+    fn manifest_sessions(&self) -> Vec<SourceRoot> {
+        s2code_homes::discover_with(
+            self.home_dir.as_deref(),
+            s2code_homes::env_home().as_deref(),
+        )
+        .pi_sessions
     }
 
-    fn session_roots_for_scan(&self, root: &Path, agent: Agent) -> (Vec<PathBuf>, bool) {
+    fn session_roots_for_scan(
+        &self,
+        root: &Path,
+        agent: Agent,
+        manifest_sessions: &HashSet<PathBuf>,
+    ) -> (Vec<PathBuf>, bool) {
         let mut session_roots = Vec::new();
         let mut complete = true;
+
+        if !manifest_sessions.is_empty() && manifest_sessions.contains(&path_identity(root)) {
+            if directory_is_accessible(root, agent, &mut complete) {
+                session_roots.push(root.to_path_buf());
+            }
+            return (session_roots, complete);
+        }
 
         let direct_sessions = root.join("sessions");
         if directory_is_accessible(&direct_sessions, agent, &mut complete) {
@@ -228,12 +232,14 @@ impl PiAgentConnector {
     ) -> Result<ConnectorScan> {
         let mut conversations = Vec::new();
         let mut seen_session_roots = HashSet::new();
+        let manifest_sessions = self.manifest_session_paths(agent);
         let mut complete = true;
         let mut discovered = 0usize;
         let mut parse_errors = 0usize;
 
         for root in roots {
-            let (session_roots, roots_complete) = self.session_roots_for_scan(root, agent);
+            let (session_roots, roots_complete) =
+                self.session_roots_for_scan(root, agent, &manifest_sessions);
             complete &= roots_complete;
             for sessions_root in session_roots {
                 if !seen_session_roots.insert(path_identity(&sessions_root)) {
@@ -319,6 +325,16 @@ impl PiAgentConnector {
 
         Ok(ConnectorScan::new(conversations, complete))
     }
+
+    fn manifest_session_paths(&self, agent: Agent) -> HashSet<PathBuf> {
+        if agent != Agent::PiAgent {
+            return HashSet::new();
+        }
+        self.manifest_sessions()
+            .iter()
+            .map(|root| path_identity(&root.path))
+            .collect()
+    }
 }
 
 impl Default for PiAgentConnector {
@@ -359,21 +375,28 @@ impl Connector for PiAgentConnector {
     }
 
     fn detect(&self) -> bool {
+        let manifest_sessions = self.manifest_session_paths(Agent::PiAgent);
         self.default_roots().iter().any(|root| {
-            let (session_roots, complete) = self.session_roots_for_scan(root, Agent::PiAgent);
+            let (session_roots, complete) =
+                self.session_roots_for_scan(root, Agent::PiAgent, &manifest_sessions);
             !session_roots.is_empty() || !complete
         })
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
+        root_paths(self.roots_with_origin())
+    }
+
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
         let mut roots = self.pi_dirs();
-        let mut seen: HashSet<PathBuf> = roots.iter().map(|root| path_identity(root)).collect();
-        if let Some(shiv) = self.shiv_dir() {
-            push_unique_root(&mut roots, &mut seen, shiv);
-        }
-        if let Some(openclaw) = self.openclaw_dir() {
-            push_unique_root(&mut roots, &mut seen, openclaw);
-        }
+        s2code_homes::merge_roots(
+            &mut roots,
+            self.agent_dir("SHIV_AGENT_DIR", ".local/share/shiv")
+                .into_iter()
+                .chain(self.agent_dir("OPENCLAW_HOME", ".openclaw"))
+                .filter(|root| !root.path.as_os_str().is_empty())
+                .chain(self.manifest_sessions()),
+        );
         roots
     }
 
@@ -441,7 +464,8 @@ impl Connector for PiFamilyConnector {
             home_dir: self.home_dir.clone(),
         };
         self.roots().iter().any(|root| {
-            let (session_roots, complete) = helper.session_roots_for_scan(root, self.agent);
+            let (session_roots, complete) =
+                helper.session_roots_for_scan(root, self.agent, &HashSet::new());
             !session_roots.is_empty() || !complete
         })
     }
@@ -552,32 +576,13 @@ fn session_id_from_header(path: &Path) -> Option<String> {
 }
 
 fn inventory_pi_session_ids(helper: &PiAgentConnector, roots: &[PathBuf]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for root in roots {
-        let (session_roots, _) = helper.session_roots_for_scan(root, Agent::PiAgent);
-        for sessions_root in session_roots {
-            for entry in WalkDir::new(sessions_root)
-                .follow_links(true)
-                .into_iter()
-                .flatten()
-            {
-                if entry.file_type().is_file()
-                    && entry
-                        .path()
-                        .extension()
-                        .is_some_and(|extension| extension == "jsonl")
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(is_supported_session_filename)
-                    && let Some(id) = session_id_from_header(entry.path())
-                {
-                    ids.insert(id);
-                }
-            }
-        }
-    }
-    ids
+    helper
+        .inventory(roots)
+        .unwrap_or_default()
+        .entries
+        .iter()
+        .filter_map(|entry| session_id_from_header(&entry.path))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1461,7 +1466,7 @@ mod tests {
         };
 
         let (session_roots, complete) =
-            connector.session_roots_for_scan(root.path(), Agent::PiAgent);
+            connector.session_roots_for_scan(root.path(), Agent::PiAgent, &HashSet::new());
         assert!(complete);
         assert_eq!(session_roots, vec![root.path().join("sessions")]);
     }
@@ -1495,11 +1500,11 @@ mod tests {
         let path_list =
             std::env::join_paths([personal.as_path(), extra.as_path(), extra.as_path()]).unwrap();
 
-        let roots = PiAgentConnector::pi_dirs_for(
+        let roots = root_paths(PiAgentConnector::pi_dirs_for(
             Some(home.path()),
             Some(personal.clone()),
             Some(path_list),
-        );
+        ));
 
         assert_eq!(roots.iter().filter(|root| **root == personal).count(), 1);
         assert_eq!(roots.iter().filter(|root| **root == extra).count(), 1);
@@ -1575,7 +1580,7 @@ mod tests {
         let connector = PiAgentConnector {
             home_dir: Some(home.path().to_path_buf()),
         };
-        let roots = PiAgentConnector::pi_dirs_for(Some(home.path()), None, None);
+        let roots = root_paths(PiAgentConnector::pi_dirs_for(Some(home.path()), None, None));
         let conversations = connector.scan(&roots, None).unwrap();
 
         assert_eq!(conversations.len(), 2);

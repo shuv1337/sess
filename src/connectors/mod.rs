@@ -71,6 +71,44 @@ pub struct InventoryEntry {
     pub role: SourceRole,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RootOrigin {
+    Default,
+    Env,
+    S2codeManifest,
+    S2codeSettings,
+    Glob,
+}
+
+impl RootOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Env => "env",
+            Self::S2codeManifest => "s2code-manifest",
+            Self::S2codeSettings => "s2code-settings",
+            Self::Glob => "glob",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SourceRoot {
+    pub path: PathBuf,
+    pub origin: RootOrigin,
+}
+
+impl SourceRoot {
+    pub fn new(path: PathBuf, origin: RootOrigin) -> Self {
+        Self { path, origin }
+    }
+}
+
+pub(crate) fn root_paths(roots: impl IntoIterator<Item = SourceRoot>) -> Vec<PathBuf> {
+    roots.into_iter().map(|root| root.path).collect()
+}
+
 /// Every source a connector would read under the given roots, discovered with
 /// the same code that indexing uses but without parsing anything.
 #[derive(Debug, Default)]
@@ -124,6 +162,14 @@ pub trait Connector: Send + Sync {
 
     /// Default root paths to scan.
     fn default_roots(&self) -> Vec<PathBuf>;
+
+    /// Roots and the discovery rule that supplied each one.
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
+        self.default_roots()
+            .into_iter()
+            .map(|path| SourceRoot::new(path, RootOrigin::Default))
+            .collect()
+    }
 
     /// Scan session files and return normalized conversations.
     /// `since_ts` is a best-effort incremental hint.

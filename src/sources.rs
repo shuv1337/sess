@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::connectors::{Connector, SourceKind, SourceRole};
+use crate::connectors::{Connector, SourceKind, SourceRole, SourceRoot};
 use crate::model::Agent;
 
 #[derive(Debug, Serialize)]
@@ -20,6 +20,7 @@ pub struct SourcesReport {
 pub struct AgentSources {
     pub agent: String,
     pub roots: Vec<PathBuf>,
+    pub root_origins: Vec<SourceRoot>,
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -56,7 +57,8 @@ fn collect_with_home(
         if excluded.contains(&connector.agent()) {
             continue;
         }
-        let roots = connector.default_roots();
+        let root_origins = connector.roots_with_origin();
+        let roots: Vec<_> = root_origins.iter().map(|root| root.path.clone()).collect();
         let (inventory, error) = match connector.inventory(&roots) {
             Ok(inventory) => (inventory, None),
             Err(error) => (Default::default(), Some(format!("{error:#}"))),
@@ -88,6 +90,7 @@ fn collect_with_home(
         agents.push(AgentSources {
             agent: connector.agent().slug().to_string(),
             roots,
+            root_origins,
             complete: error.is_none() && inventory.complete,
             error,
             sources,
@@ -137,6 +140,9 @@ pub fn print_summary(report: &SourcesReport) {
         );
         if let Some(error) = &agent.error {
             println!("  error: {error}");
+        }
+        for root in &agent.root_origins {
+            println!("  {} ({})", root.path.display(), root.origin.as_str());
         }
     }
 }
