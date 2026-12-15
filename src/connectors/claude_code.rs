@@ -26,12 +26,24 @@ pub struct ClaudeCodeConnector {
 
 impl ClaudeCodeConnector {
     pub fn new() -> Self {
-        Self {
-            home_dir: dirs::home_dir(),
-            s2code_home: s2code_homes::env_home(),
-            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
+        Self::with_homes(
+            dirs::home_dir(),
+            s2code_homes::env_home(),
+            std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+        )
+    }
+
+    pub(crate) fn with_homes(
+        home_dir: Option<PathBuf>,
+        s2code_home: Option<PathBuf>,
+        claude_config_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            home_dir,
+            s2code_home,
+            claude_config_dir,
         }
     }
 
@@ -437,11 +449,7 @@ mod tests {
     use super::*;
 
     fn connector_for(home: &Path) -> ClaudeCodeConnector {
-        ClaudeCodeConnector {
-            home_dir: Some(home.to_path_buf()),
-            s2code_home: None,
-            claude_config_dir: None,
-        }
+        ClaudeCodeConnector::with_homes(Some(home.to_path_buf()), None, None)
     }
     use std::fs::{FileTimes, OpenOptions};
     use std::io::Write;

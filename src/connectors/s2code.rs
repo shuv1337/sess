@@ -38,9 +38,13 @@ pub struct S2CodeConnector {
 
 impl S2CodeConnector {
     pub fn new() -> Self {
+        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
-            home_dir: dirs::home_dir(),
-            s2code_home: s2code_homes::env_home(),
+            home_dir,
+            s2code_home,
         }
     }
 
@@ -807,10 +811,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn connector() -> S2CodeConnector {
-        S2CodeConnector {
-            home_dir: None,
-            s2code_home: None,
-        }
+        S2CodeConnector::with_homes(None, None)
     }
 
     fn encode_lines(lines: &[&str], checksum: bool) -> Vec<u8> {

@@ -35,13 +35,15 @@ pub struct ProviderRoots {
     pub transcripts: Vec<SourceRoot>,
 }
 
+/// Read the production override at connector construction. Discovery itself
+/// only uses the homes its caller supplies.
 pub(crate) fn env_home() -> Option<PathBuf> {
     std::env::var_os("S2CODE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-/// Discover relocated provider roots for every s2code install under `home`.
+/// Discover relocated roots from the optional install override and installs under `home`.
 pub(crate) fn discover_with(home: Option<&Path>, s2code_home: Option<&Path>) -> ProviderRoots {
     let mut roots = ProviderRoots::default();
     for SourceRoot {
@@ -226,12 +228,85 @@ pub fn merge_roots<R: AsRef<Path>>(roots: &mut Vec<R>, extra: impl IntoIterator<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::root_paths;
+    use crate::connectors::{
+        Connector, antigravity::AntigravityConnector, claude_code::ClaudeCodeConnector,
+        codex::CodexConnector, pi_agent::PiAgentConnector, root_paths, s2code::S2CodeConnector,
+    };
+    use std::process::Command;
     use tempfile::TempDir;
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn explicit_homes_ignore_ambient_s2code_home() {
+        const FIXTURE_ENV: &str = "SESS_TEST_EXPLICIT_HOME";
+        if let Some(fixture) = std::env::var_os(FIXTURE_ENV) {
+            let home = Some(PathBuf::from(fixture));
+            let install = env_home().expect("child must have S2CODE_HOME");
+            for s2code_home in [None, Some(install.clone())] {
+                let connectors: [&dyn Connector; 5] = [
+                    &AntigravityConnector::with_homes(home.clone(), s2code_home.clone()),
+                    &ClaudeCodeConnector::with_homes(home.clone(), s2code_home.clone(), None),
+                    &CodexConnector::with_homes(home.clone(), s2code_home.clone()),
+                    &PiAgentConnector::with_homes(home.clone(), s2code_home.clone()),
+                    &S2CodeConnector::with_homes(home.clone(), s2code_home.clone()),
+                ];
+                for connector in connectors {
+                    let includes_install = connector
+                        .default_roots()
+                        .iter()
+                        .any(|root| root.starts_with(&install));
+                    assert_eq!(
+                        includes_install,
+                        s2code_home.is_some(),
+                        "{} roots should only include this s2code install when explicitly supplied",
+                        connector.agent(),
+                    );
+                }
+            }
+            return;
+        }
+
+        let fixture = TempDir::new().unwrap();
+        let home = fixture.path().join("home");
+        let install = fixture.path().join("external-s2code");
+        let userdata = install.join("userdata");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(userdata.join("transcripts")).unwrap();
+        write(&userdata.join("antigravity/conversation_summaries.db"), "");
+        let instances: Vec<_> = ["antigravity", "claudeAgent", "codex", "pi"]
+            .into_iter()
+            .map(|driver| {
+                serde_json::json!({
+                    "instanceId": driver, "driver": driver, "roots": [userdata.join(driver)],
+                })
+            })
+            .collect();
+        write(
+            &userdata.join(MANIFEST),
+            &serde_json::json!({"schema": MANIFEST_SCHEMA, "instances": instances}).to_string(),
+        );
+
+        // Set the override in a subprocess so other tests see no env mutation.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "connectors::s2code_homes::tests::explicit_homes_ignore_ambient_s2code_home",
+            ])
+            .env_clear()
+            .env(FIXTURE_ENV, home)
+            .env("S2CODE_HOME", install)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     #[test]

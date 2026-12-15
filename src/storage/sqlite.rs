@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
     types::Type as SqliteType,
 };
 
@@ -38,6 +40,25 @@ pub struct StaleDeletionSummary {
 }
 
 pub type MissingSourceClassification = (Vec<MissingSource>, Vec<(i64, PathBuf, String)>);
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        // Switching from rollback journaling to WAL upgrades a lock. SQLite
+        // can return BUSY without calling its busy handler.
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
 
 fn invalid_persisted_enum(column: usize, kind: &str, value: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -308,11 +329,15 @@ impl Storage {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open database at {}", path.display()))?;
 
-        // Enable WAL mode and other optimizations
+        // Bound the WAL transition with our own retries, then use SQLite's
+        // busy handler for ordinary contention (including BEGIN IMMEDIATE).
+        conn.busy_timeout(Duration::ZERO)
+            .context("Failed to configure busy handling for SQLite WAL setup")?;
+        enable_wal(&conn).context("Failed to enable SQLite WAL mode")?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .context("Failed to set database busy timeout")?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;  -- 5s, lets concurrent opens/indexes wait
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA cache_size = -64000;  -- 64MB
             ",
@@ -382,7 +407,8 @@ impl Storage {
         // committed by the first instead of racing the same ALTER statements.
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Failed to acquire database migration write lock")?;
         tx.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
@@ -2564,12 +2590,18 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    Storage::new(&path).map(drop)
+                    let storage = Storage::new(&path).unwrap();
+                    let journal_mode: String = storage
+                        .conn
+                        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(journal_mode, "wal");
+                    assert!(migrations_are_current(&storage.conn).unwrap());
                 })
             })
             .collect::<Vec<_>>();
         for handle in handles {
-            handle.join().unwrap().unwrap();
+            handle.join().unwrap();
         }
 
         let storage = Storage::new(&path).unwrap();

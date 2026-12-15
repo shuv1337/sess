@@ -469,7 +469,7 @@ mod tests {
     fn streaming_adapter_keeps_rows_and_incomplete_status_after_parse_error() {
         let dir = TempDir::new().unwrap();
         let roots = [dir.path().to_path_buf()];
-        let connector = codex::CodexConnector::new();
+        let connector = codex::CodexConnector::with_homes(None, None);
         for name in ["first", "second"] {
             std::fs::write(
                 dir.path().join(format!("rollout-{name}.jsonl")),

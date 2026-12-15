@@ -151,9 +151,13 @@ pub struct CodexConnector {
 
 impl CodexConnector {
     pub fn new() -> Self {
+        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
-            home_dir: dirs::home_dir(),
-            s2code_home: s2code_homes::env_home(),
+            home_dir,
+            s2code_home,
         }
     }
 
@@ -960,22 +964,6 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     #[test]
-    fn isolated_connector_ignores_ambient_s2code_home() {
-        let home = TempDir::new().unwrap();
-        let connector = CodexConnector {
-            home_dir: Some(home.path().to_path_buf()),
-            s2code_home: None,
-        };
-        let roots = connector.roots_with_origin();
-        assert_eq!(roots.len(), 2);
-        assert!(
-            roots
-                .iter()
-                .all(|root| { matches!(root.origin, RootOrigin::Default | RootOrigin::Env) })
-        );
-    }
-
-    #[test]
     fn test_parse_codex_jsonl() {
         let jsonl_content = r#"
 {"type":"session_meta","payload":{"cwd":"/home/user/codex-project","session_id":"test"}}
@@ -1362,10 +1350,7 @@ mod tests {
         std::fs::write(day.join("rollout-2026-11-15-zst.jsonl.zst"), compressed).unwrap();
         std::fs::write(day.join("rollout-ignored.zst"), b"not a rollout").unwrap();
 
-        let connector = CodexConnector {
-            home_dir: Some(temp.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = CodexConnector::with_homes(Some(temp.path().to_path_buf()), None);
         let scan = connector.scan(&connector.default_roots(), None).unwrap();
         assert!(scan.complete);
         assert_eq!(scan.len(), 1);
@@ -1400,10 +1385,7 @@ mod tests {
             .set_times(FileTimes::new().set_modified(old_time))
             .unwrap();
 
-        let connector = CodexConnector {
-            home_dir: Some(temp.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = CodexConnector::with_homes(Some(temp.path().to_path_buf()), None);
         let roots = vec![active_root.clone(), archive_root.clone()];
         let initial = connector.scan(&roots, None).unwrap();
         assert_eq!(initial.len(), 1);
@@ -1629,10 +1611,7 @@ mod tests {
 
     #[test]
     fn test_codex_connector_scan_nonexistent() {
-        let connector = CodexConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = CodexConnector::with_homes(None, None);
         let result = connector
             .scan(&[PathBuf::from("/totally/nonexistent")], None)
             .unwrap();
@@ -1644,10 +1623,7 @@ mod tests {
     fn traversal_error_marks_codex_scan_incomplete() {
         let dir = tempfile::TempDir::new().unwrap();
         std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken")).unwrap();
-        let connector = CodexConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = CodexConnector::with_homes(None, None);
 
         let scan = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
         assert!(!scan.complete);
