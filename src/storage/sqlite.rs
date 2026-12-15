@@ -442,10 +442,27 @@ impl Storage {
         }
     }
 
+    /// Snapshot the set of known sources before a connector starts inserting
+    /// rows. Conversation IDs autoincrement and ingest does not delete rows.
+    pub(crate) fn last_conversation_id(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM conversations",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn has_source_path_at(&self, source_path: &Path, last_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE source_path = ? AND id <= ?)",
+            rusqlite::params![source_path.to_string_lossy().as_ref(), last_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Upsert a conversation
     pub fn upsert_conversation(&mut self, conv: &Conversation) -> Result<UpsertOutcome> {
         let tx = self.conn.transaction()?;
-
         let source_path_str = conv.source_path.to_string_lossy().to_string();
         let workspace_str = conv
             .workspace
