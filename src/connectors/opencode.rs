@@ -12,8 +12,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, database_source_path, file_modified_since, flatten_json_content,
-    json_f64, json_u64, normalized_token_total, parse_database_source_path, source_file,
+    Connector, ConnectorScan, RootOrigin, SourceRoot, database_source_path, file_modified_since,
+    flatten_json_content, json_f64, json_u64, normalized_token_total, parse_database_source_path,
+    root_paths, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, SourceFile, UsageGrain,
@@ -44,7 +45,7 @@ pub enum OpenCodePhase {
 }
 
 pub struct OpenCodeConnector {
-    storage_root: Option<PathBuf>,
+    storage_root: Option<SourceRoot>,
     data_root: Option<PathBuf>,
     /// Data directories of OpenCode forks (e.g. shuvcode) that keep their own
     /// SQLite stores alongside, or copied from, the upstream data directory.
@@ -65,8 +66,12 @@ impl OpenCodeConnector {
         // Check OPENCODE_STORAGE_ROOT env var first for the legacy JSON tree.
         let storage_root = std::env::var("OPENCODE_STORAGE_ROOT")
             .ok()
-            .map(PathBuf::from)
-            .or_else(|| data_root.as_ref().map(|root| root.join("storage")));
+            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+            .or_else(|| {
+                data_root
+                    .as_ref()
+                    .map(|root| SourceRoot::new(root.join("storage"), RootOrigin::Default))
+            });
         let db_override = std::env::var_os("OPENCODE_DB")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -109,24 +114,28 @@ impl Connector for OpenCodeConnector {
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
+        root_paths(self.roots_with_origin())
+    }
+
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
         let mut roots = Vec::new();
         if let Some(root) = &self.storage_root {
             roots.push(root.clone());
         }
         if let Some(root) = &self.data_root {
-            roots.push(root.clone());
+            roots.push(SourceRoot::new(root.clone(), RootOrigin::Default));
         }
         roots.extend(
             self.fork_data_roots
                 .iter()
                 .filter(|root| root.is_dir())
-                .cloned(),
+                .map(|root| SourceRoot::new(root.clone(), RootOrigin::Default)),
         );
         if let Some(path) = &self.db_override {
-            roots.push(path.clone());
+            roots.push(SourceRoot::new(path.clone(), RootOrigin::Env));
         }
-        roots.sort();
-        roots.dedup();
+        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        roots.dedup_by(|a, b| a.path == b.path);
         roots
     }
 
@@ -3020,7 +3029,10 @@ mod tests {
         create_opencode_tree(dir.path());
 
         let connector = OpenCodeConnector {
-            storage_root: Some(dir.path().to_path_buf()),
+            storage_root: Some(SourceRoot::new(
+                dir.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3054,7 +3066,10 @@ mod tests {
         fs::create_dir_all(&session_dir).unwrap();
 
         let connector = OpenCodeConnector {
-            storage_root: Some(dir.path().to_path_buf()),
+            storage_root: Some(SourceRoot::new(
+                dir.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3077,7 +3092,10 @@ mod tests {
         .unwrap();
 
         let connector = OpenCodeConnector {
-            storage_root: Some(dir.path().to_path_buf()),
+            storage_root: Some(SourceRoot::new(
+                dir.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3090,7 +3108,10 @@ mod tests {
     #[test]
     fn test_connector_detect_nonexistent() {
         let connector = OpenCodeConnector {
-            storage_root: Some(PathBuf::from("/nonexistent/storage")),
+            storage_root: Some(SourceRoot::new(
+                "/nonexistent/storage".into(),
+                RootOrigin::Default,
+            )),
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3101,7 +3122,7 @@ mod tests {
     #[test]
     fn test_connector_default_roots() {
         let connector = OpenCodeConnector {
-            storage_root: Some(PathBuf::from("/test/storage")),
+            storage_root: Some(SourceRoot::new("/test/storage".into(), RootOrigin::Default)),
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3475,7 +3496,7 @@ mod tests {
 
         fs::remove_file(database).unwrap();
         let connector = OpenCodeConnector {
-            storage_root: Some(storage),
+            storage_root: Some(SourceRoot::new(storage, RootOrigin::Default)),
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
@@ -3563,7 +3584,7 @@ mod tests {
         }
 
         let connector = OpenCodeConnector {
-            storage_root: Some(storage),
+            storage_root: Some(SourceRoot::new(storage, RootOrigin::Default)),
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,

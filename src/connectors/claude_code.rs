@@ -8,8 +8,8 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, file_modified_since, flatten_json_content, json_u64,
-    normalized_token_total, parse_role, s2code_homes, source_file,
+    Connector, ConnectorScan, RootOrigin, SourceRoot, file_modified_since, flatten_json_content,
+    json_u64, normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
@@ -37,19 +37,22 @@ impl ClaudeCodeConnector {
 
     /// `~/.claude/projects`, then `$CLAUDE_CONFIG_DIR/projects`, then Claude
     /// homes that s2code assigns to its provider instances.
-    fn projects_dirs(&self) -> Vec<PathBuf> {
+    fn projects_dirs(&self) -> Vec<SourceRoot> {
         let Some(home) = self.home_dir.as_ref() else {
             return Vec::new();
         };
-        let mut roots = vec![home.join(".claude").join("projects")];
+        let mut roots = vec![SourceRoot::new(
+            home.join(".claude/projects"),
+            RootOrigin::Default,
+        )];
         let config_dir = self
             .claude_config_dir
             .as_ref()
-            .map(|dir| dir.join("projects"));
+            .map(|dir| SourceRoot::new(dir.join("projects"), RootOrigin::Env));
         s2code_homes::merge_roots(&mut roots, config_dir);
         s2code_homes::merge_roots(
             &mut roots,
-            s2code_homes::discover_with(home, self.s2code_home.as_deref()).claude_projects,
+            s2code_homes::discover_with(Some(home), self.s2code_home.as_deref()).claude_projects,
         );
         roots
     }
@@ -141,10 +144,14 @@ impl Connector for ClaudeCodeConnector {
     }
 
     fn detect(&self) -> bool {
-        self.projects_dirs().iter().any(|path| path.exists())
+        self.projects_dirs().iter().any(|root| root.path.exists())
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
+        root_paths(self.projects_dirs())
+    }
+
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
         self.projects_dirs()
     }
 

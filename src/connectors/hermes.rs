@@ -7,8 +7,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::connectors::{
-    Connector, ConnectorScan, database_source_path, file_modified_since, flatten_json_content,
-    parse_database_source_path, parse_role, source_file,
+    Connector, ConnectorScan, RootOrigin, SourceRoot, database_source_path, file_modified_since,
+    flatten_json_content, parse_database_source_path, parse_role, root_paths, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, SourceFile, UsageGrain,
@@ -18,34 +18,38 @@ use crate::model::{
 const PARSER_REVISION: &str = "5";
 
 pub struct HermesConnector {
-    base_home: Option<PathBuf>,
+    base_home: Option<SourceRoot>,
 }
 
 impl HermesConnector {
     pub fn new() -> Self {
         let base_home = std::env::var_os("HERMES_HOME")
             .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".hermes")));
+            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+            .or_else(|| {
+                dirs::home_dir()
+                    .map(|home| SourceRoot::new(home.join(".hermes"), RootOrigin::Default))
+            });
         Self { base_home }
     }
 
-    fn homes(&self) -> Vec<PathBuf> {
+    fn homes(&self) -> Vec<SourceRoot> {
         let Some(base) = &self.base_home else {
             return Vec::new();
         };
         let mut homes = vec![base.clone()];
-        let profiles = base.join("profiles");
+        let profiles = base.path.join("profiles");
         if let Ok(entries) = std::fs::read_dir(profiles) {
             homes.extend(
                 entries
                     .flatten()
                     .map(|entry| entry.path())
-                    .filter(|path| path.is_dir() && path.join("state.db").is_file()),
+                    .filter(|path| path.is_dir() && path.join("state.db").is_file())
+                    .map(|path| SourceRoot::new(path, RootOrigin::Glob)),
             );
         }
-        homes.sort();
-        homes.dedup();
+        homes.sort_by(|a, b| a.path.cmp(&b.path));
+        homes.dedup_by(|a, b| a.path == b.path);
         homes
     }
 }
@@ -64,10 +68,14 @@ impl Connector for HermesConnector {
     fn detect(&self) -> bool {
         self.homes()
             .iter()
-            .any(|home| home.join("state.db").is_file())
+            .any(|home| home.path.join("state.db").is_file())
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
+        root_paths(self.homes())
+    }
+
+    fn roots_with_origin(&self) -> Vec<SourceRoot> {
         self.homes()
     }
 
@@ -945,7 +953,10 @@ mod tests {
         let home = TempDir::new().unwrap();
         create_database(home.path());
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -1016,7 +1027,10 @@ mod tests {
             .unwrap();
         drop(connection);
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -1126,7 +1140,10 @@ mod tests {
         drop(connection);
 
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
         assert_eq!(conversations.len(), 1);
@@ -1208,7 +1225,10 @@ mod tests {
         drop(connection);
 
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
         let usage = &conversations[0].usage;
@@ -1324,7 +1344,10 @@ mod tests {
         drop(connection);
 
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
         let usage = &conversations[0].usage[0];
@@ -1374,7 +1397,10 @@ mod tests {
         drop(connection);
 
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
         let child = conversations
@@ -1399,7 +1425,10 @@ mod tests {
         let home = TempDir::new().unwrap();
         create_database(home.path());
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let before = connector.scan(&connector.default_roots(), None).unwrap();
         let before = &before[0];
@@ -1433,7 +1462,10 @@ mod tests {
         let home = TempDir::new().unwrap();
         create_database(home.path());
         let connector = HermesConnector {
-            base_home: Some(home.path().to_path_buf()),
+            base_home: Some(SourceRoot::new(
+                home.path().to_path_buf(),
+                RootOrigin::Default,
+            )),
         };
         let source = database_source_path(home.path(), Agent::Hermes, "session-1");
         let connection = Connection::open(home.path().join("state.db")).unwrap();
