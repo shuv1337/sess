@@ -17,7 +17,7 @@ use crate::model::{
     Agent, Conversation, ConversationLink, ConversationMetadata, Message, Role,
     S2CODE_PROVIDER_LINK_KIND, SourceFile, UsageGrain, UsageMetadata, UsageRecord,
 };
-use crate::usage::{SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
+use crate::usage::{ConversationLabel, SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
 /// A DB row whose backing source file is missing on disk.
 #[derive(Debug, Clone)]
@@ -1207,7 +1207,8 @@ impl Storage {
                     u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
                     u.total_tokens, u.reported_total_tokens, u.component_total_tokens,
                     u.token_semantics, u.actual_cost_usd, u.estimated_cost_usd,
-                    u.cost_status, u.cost_source, u.cost_currency, u.pricing_version
+                    u.cost_status, u.cost_source, u.cost_currency, u.pricing_version,
+                    u.idx
              FROM usage_events u
              JOIN conversations c ON c.id = u.conversation_id
              ORDER BY COALESCE(u.timestamp, u.interval_start), u.conversation_id, u.idx",
@@ -1256,10 +1257,30 @@ impl Storage {
                 cost_source: row.get(35)?,
                 cost_currency: row.get(36)?,
                 pricing_version: row.get(37)?,
+                idx: row.get(38)?,
             })
         })?;
         let events = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
+
+        // Labels are loaded once per record rather than repeated on each of
+        // its usage rows.
+        let mut label_stmt = self.conn.prepare(
+            "SELECT id, title, external_id FROM conversations
+             WHERE id IN (SELECT DISTINCT conversation_id FROM usage_events)",
+        )?;
+        let conversation_labels = label_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ConversationLabel {
+                        title: row.get(1)?,
+                        external_id: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<HashMap<_, _>, _>>()?;
+        drop(label_stmt);
 
         let mut coverage_stmt = self.conn.prepare(
             "WITH message_counts AS (
@@ -1312,6 +1333,7 @@ impl Storage {
             indexed_conversations: stats.total_conversations as u64,
             indexed_messages: stats.total_messages as u64,
             source_coverage,
+            conversation_labels,
         })
     }
 
@@ -2289,6 +2311,10 @@ mod tests {
         );
         assert_eq!(dataset.indexed_conversations, 1);
         assert_eq!(dataset.indexed_messages, 2);
+        assert_eq!(dataset.events[0].idx, 0);
+        let label = &dataset.conversation_labels[&outcome.conversation_id];
+        assert_eq!(label.title, conv.title);
+        assert_eq!(label.external_id, conv.external_id);
 
         conv.source_fingerprint = "replacement".to_string();
         conv.usage[0].total_tokens = 200;

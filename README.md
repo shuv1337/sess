@@ -128,6 +128,22 @@ includes an aggregate only when its complete interval is contained, and a trend
 bucket receives it only when the interval fits that one bucket. Unallocated and
 excluded tokens are disclosed rather than assigned invented timing.
 
+Prompt cache health is reported in every format (`cache_health` in JSON, a
+`cache` block on each breakdown row). Hit, write, and miss rates are weighted
+by tokens over `input + cache read + cache write`; output and reasoning are
+excluded and cache writes count as misses. Each transcript record's
+single-call turns are walked in order: the first is a cold start, and a later
+turn is a cache break when it writes at least 50,000 cache tokens or reads at
+most 20% of a previous read of at least 50,000. Breaks, model/provider switches,
+and the idle gap since the previous turn (`<5m`, `5m–1h`, `>1h`, unknown) are
+reported overall, per trend bucket, and for the sessions, workspaces, and models
+with the most mid-session miss tokens. Provider, model, variant, task, and time
+filters keep the preceding turn as context, so a selected turn is still
+compared with the invocation that actually came before it.
+
+Antigravity per-turn usage comes from each conversation's
+`brain/<id>/.system_generated/logs/transcript.jsonl` planner responses.
+
 Actual cost, source estimates, and the optional public-list estimate are
 separate fields with explicit coverage. The bundled estimator only prices exact
 first-party model matches when complete token components and an unambiguous

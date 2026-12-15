@@ -829,3 +829,114 @@ fn incremental_index_retires_existing_antigravity_copies_with_default_cleanup() 
         0
     );
 }
+
+fn seed_cache_turns() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let mut storage = Storage::new(&data_dir.join("sess.db")).expect("storage");
+    let start = 1_783_000_000_000_i64;
+    let mut conversation = make_conversation(
+        Agent::ClaudeCode,
+        "/home/user/repos/cache-app",
+        "/tmp/sess/claude-cache.jsonl",
+        "Cache <heavy> session",
+        "Long running session with a cache break.",
+        start,
+    );
+    // Cold start, warm turn, then a break after a ten-minute idle gap.
+    conversation.usage = [
+        (0, 1_000, 0, 120_000),
+        (60_000, 500, 120_000, 0),
+        (660_000, 800, 0, 121_000),
+    ]
+    .into_iter()
+    .map(|(offset, input, read, write)| UsageRecord {
+        timestamp: Some(start + offset),
+        provider: Some("anthropic".to_string()),
+        model: Some("claude-opus".to_string()),
+        source_event_id: None,
+        api_calls: 1,
+        input_tokens: input,
+        output_tokens: 10,
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        reasoning_tokens: 0,
+        total_tokens: input + read + write + 10,
+        actual_cost_usd: None,
+        estimated_cost_usd: None,
+        metadata: Default::default(),
+    })
+    .collect();
+    storage
+        .upsert_conversation(&conversation)
+        .expect("upsert cache conversation");
+    drop(storage);
+    (tmp, data_dir)
+}
+
+#[test]
+fn cli_usage_reports_prompt_cache_health_in_every_format() {
+    let (_tmp, data_dir) = seed_cache_turns();
+    let json = run_usage_json(&data_dir, &[]);
+    let cache = &json["cache_health"];
+    assert_eq!(cache["eligible_turns"], 3);
+    assert_eq!(cache["overall"]["prompt_tokens"], 363_300);
+    assert_eq!(cache["overall"]["cache_read_tokens"], 120_000);
+    assert_eq!(cache["attribution"]["initial_turns"], 1);
+    assert_eq!(cache["attribution"]["initial_miss_tokens"], 121_000);
+    assert_eq!(cache["attribution"]["mid_session_turns"], 2);
+    assert_eq!(cache["attribution"]["cache_breaks"], 1);
+    assert_eq!(cache["attribution"]["write_spikes"], 1);
+    assert_eq!(cache["attribution"]["read_drops"], 1);
+    assert_eq!(cache["attribution"]["break_pct"], 50.0);
+    let gaps = cache["by_idle_gap"].as_array().expect("idle gaps");
+    assert_eq!(gaps.len(), 4);
+    assert_eq!(gaps[0]["bucket"], "under_5m");
+    assert_eq!(gaps[1]["bucket"], "5m_to_1h");
+    assert_eq!(gaps[1]["attribution"]["cache_breaks"], 1);
+    assert_eq!(
+        cache["trend"].as_array().unwrap().len(),
+        json["trend"].as_array().unwrap().len()
+    );
+    assert_eq!(cache["top_sessions"][0]["label"], "Cache <heavy> session");
+    assert_eq!(
+        cache["top_workspaces"][0]["workspace"],
+        "/home/user/repos/cache-app"
+    );
+    assert_eq!(cache["top_models"][0]["key"], "claude-opus");
+    assert!(json["by_harness"][0]["cache"]["cache_hit_pct"].is_f64());
+
+    let mut cmd = Command::cargo_bin("sess").expect("sess binary");
+    let assert = cmd
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--no-auto-index")
+        .arg("--all")
+        .arg("usage")
+        .assert()
+        .success();
+    let terminal = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+    assert!(terminal.contains("Prompt Cache"));
+    assert!(terminal.contains("Cache by Idle Gap"));
+    assert!(terminal.contains("Top Cache-Miss Sessions"));
+    assert!(terminal.contains("Hit%"));
+
+    let report_path = data_dir.join("reports/cache.html");
+    Command::cargo_bin("sess")
+        .expect("sess binary")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--no-auto-index")
+        .arg("--all")
+        .arg("usage")
+        .arg("--html")
+        .arg(&report_path)
+        .assert()
+        .success();
+    let html = std::fs::read_to_string(report_path).expect("usage report");
+    assert!(html.contains("Prompt Cache Health"));
+    assert!(html.contains("Cache &lt;heavy&gt; session"));
+    assert!(!html.contains("Cache <heavy> session"));
+    assert!(!html.contains("https://"));
+}

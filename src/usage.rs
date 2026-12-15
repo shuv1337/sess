@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Agent, UsageGrain, route_host};
 
+pub mod cache;
+
+pub use cache::{CacheHealthReport, CacheMetrics, ConversationLabel};
+
 const UNKNOWN_KEY: &str = "__unknown__";
 const UNKNOWN_LABEL: &str = "Unknown";
 pub const LIST_PRICE_CATALOG_VERSION: &str = "public-list-2026-07-21";
@@ -119,6 +123,10 @@ pub struct UsageEventRow {
     pub cost_source: Option<String>,
     pub cost_currency: Option<String>,
     pub pricing_version: Option<String>,
+    /// Source order within the transcript record; orders turns that share a
+    /// timestamp or lack one.
+    #[serde(default)]
+    pub idx: i64,
 }
 
 /// Indexed-data coverage by source harness. These are transcript-record facts,
@@ -145,6 +153,9 @@ pub struct UsageDataset {
     pub indexed_conversations: u64,
     pub indexed_messages: u64,
     pub source_coverage: Vec<SourceCoverage>,
+    /// Title and native ID per transcript record with usage, for labels.
+    #[serde(default)]
+    pub conversation_labels: HashMap<i64, ConversationLabel>,
 }
 
 /// Filters applied before any report aggregation.
@@ -273,6 +284,9 @@ pub struct UsageBreakdown {
     pub logical_sessions: u64,
     pub tokens: TokenCounts,
     pub cost: UsageCost,
+    /// Prompt-cache rates derived from the summed token components.
+    #[serde(default)]
+    pub cache: CacheMetrics,
 }
 
 /// Joint provider/model aggregate. Provider and model families are used when
@@ -344,6 +358,9 @@ pub struct UsageReport {
     pub source_coverage_scope: String,
     pub source_coverage: Vec<SourceCoverage>,
     pub list_price_catalog_version: Option<String>,
+    /// Prompt-cache efficiency and cache-miss attribution.
+    #[serde(default)]
+    pub cache_health: CacheHealthReport,
 }
 
 #[derive(Debug, Default)]
@@ -474,6 +491,7 @@ impl GroupAccumulator {
             request_attempts: totals.request_attempts,
             conversations: totals.conversations,
             logical_sessions: totals.logical_sessions,
+            cache: CacheMetrics::from_tokens(&totals.tokens),
             tokens: totals.tokens,
             cost: totals.cost,
         }
@@ -548,7 +566,8 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
             total.saturating_add(event.payload.tokens.total)
         });
     let selected: Vec<_> = deduplicated
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|event| event_matches_time(event, filters))
         .collect();
 
@@ -881,6 +900,36 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
     let (trend, trend_is_sparse) =
         finish_timeline(timeline, bucket, timeline_since, timeline_until);
 
+    // Cache attribution keeps predecessors that only the provider, model,
+    // variant, task, or time filters removed, so a selected turn is still
+    // compared with the invocation that actually preceded it.
+    let separate_context = !filters.providers.is_empty()
+        || !filters.models.is_empty()
+        || !filters.variants.is_empty()
+        || !filters.tasks.is_empty();
+    let (context_events, selection) = if separate_context {
+        (
+            deduplicated_events(
+                dataset
+                    .events
+                    .iter()
+                    .filter(|event| event_matches_context(event, filters)),
+            ),
+            cache::Selection::Keyed,
+        )
+    } else {
+        (deduplicated, cache::Selection::Time(filters))
+    };
+    let cache_health = cache::build_cache_health(cache::CacheInputs {
+        context: &context_events,
+        selected: &selected,
+        selection,
+        bucket,
+        trend: &trend,
+        totals: &totals.tokens,
+        labels: &dataset.conversation_labels,
+    });
+
     UsageReport {
         generated_at,
         filters: filters.clone(),
@@ -920,6 +969,7 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
         list_price_catalog_version: filters
             .estimate_list_costs
             .then(|| LIST_PRICE_CATALOG_VERSION.to_string()),
+        cache_health,
     }
 }
 
@@ -1054,10 +1104,7 @@ fn event_preference(
 }
 
 fn event_matches_dimensions(event: &UsageEventRow, filters: &UsageFilters) -> bool {
-    if !filters.agents.is_empty() && !filters.agents.contains(&event.agent) {
-        return false;
-    }
-    if filters.exclude_synthetic && event.is_synthetic {
+    if !event_matches_context(event, filters) {
         return false;
     }
     if !dimension_matches_either(
@@ -1077,7 +1124,17 @@ fn event_matches_dimensions(event: &UsageEventRow, filters: &UsageFilters) -> bo
     if !dimension_matches(event.model_variant.as_deref(), &filters.variants) {
         return false;
     }
-    if !dimension_matches(event.task.as_deref(), &filters.tasks) {
+    dimension_matches(event.task.as_deref(), &filters.tasks)
+}
+
+/// Filters that bound which transcripts a report covers. Unlike provider,
+/// model, variant, task, and time filters, they never split one transcript's
+/// turn sequence.
+fn event_matches_context(event: &UsageEventRow, filters: &UsageFilters) -> bool {
+    if !filters.agents.is_empty() && !filters.agents.contains(&event.agent) {
+        return false;
+    }
+    if filters.exclude_synthetic && event.is_synthetic {
         return false;
     }
     if let Some(workspace) = filters.workspace.as_deref()
@@ -1834,6 +1891,7 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         format_count(report.totals.tokens.reasoning)
     )
     .unwrap();
+    cache::render_cache_terminal(&mut output, report, top);
 
     writeln!(output).unwrap();
     writeln!(output, "Coverage").unwrap();
@@ -1957,7 +2015,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_harness,
         report.totals.tokens.total,
         top,
-        true,
+        BreakdownColumns {
+            harness_icon: true,
+            cache_hit: true,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -1966,7 +2027,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_provider_family,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: true,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -1975,7 +2039,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_provider,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: true,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -1984,7 +2051,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_model_family,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: true,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -1993,7 +2063,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_model,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: true,
+        },
     );
     render_terminal_pairs(&mut output, report, top);
     render_terminal_breakdown(
@@ -2003,7 +2076,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_usage_grain,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: false,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -2012,7 +2088,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_record_kind,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: false,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -2021,7 +2100,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_cost_status,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: false,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -2030,7 +2112,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_provider_inference_confidence,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: false,
+        },
     );
     render_terminal_breakdown(
         &mut output,
@@ -2039,7 +2124,10 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
         &report.by_token_semantics,
         report.totals.tokens.total,
         top,
-        false,
+        BreakdownColumns {
+            harness_icon: false,
+            cache_hit: false,
+        },
     );
     render_source_coverage_terminal(&mut output, &report.source_coverage);
 
@@ -2048,6 +2136,11 @@ pub fn render_terminal(report: &UsageReport, top: usize) -> String {
     writeln!(
         output,
         "  Cache buckets are separate from input; reasoning is a subset of output."
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "  Cache hit = cache read ÷ (input + cache read + cache write); writes count as misses."
     )
     .unwrap();
     writeln!(
@@ -2112,6 +2205,13 @@ fn render_source_coverage_terminal(output: &mut String, rows: &[SourceCoverage])
     }
 }
 
+/// Optional columns of a terminal breakdown table.
+#[derive(Debug, Clone, Copy)]
+struct BreakdownColumns {
+    harness_icon: bool,
+    cache_hit: bool,
+}
+
 fn render_terminal_breakdown(
     output: &mut String,
     title: &str,
@@ -2119,16 +2219,24 @@ fn render_terminal_breakdown(
     rows: &[UsageBreakdown],
     total_tokens: u64,
     top: usize,
-    show_harness_icon: bool,
+    columns: BreakdownColumns,
 ) {
+    let BreakdownColumns {
+        harness_icon: show_harness_icon,
+        cache_hit: show_cache,
+    } = columns;
     writeln!(output).unwrap();
     writeln!(output, "{title}").unwrap();
-    writeln!(
+    write!(
         output,
         "  {heading:<29} {:>16}  {:>7}  {:>10}  {:>12}",
         "Tokens", "Share", "Calls", "Cost*"
     )
     .unwrap();
+    if show_cache {
+        write!(output, "  {:>7}", "Hit%").unwrap();
+    }
+    writeln!(output).unwrap();
     let visible = visible_rows(rows, top);
     let omitted = rows.len().saturating_sub(visible.len());
     for row in visible {
@@ -2147,7 +2255,7 @@ fn render_terminal_breakdown(
             .accounted_usd
             .map(format_approx_usd)
             .unwrap_or_else(|| "—".to_string());
-        writeln!(
+        write!(
             output,
             "  {label:<29} {:>16}  {:>6.1}%  {:>10}  {:>12}",
             format_count(row.tokens.total),
@@ -2156,6 +2264,15 @@ fn render_terminal_breakdown(
             cost,
         )
         .unwrap();
+        if show_cache {
+            write!(
+                output,
+                "  {:>7}",
+                cache::format_pct(row.cache.cache_hit_pct)
+            )
+            .unwrap();
+        }
+        writeln!(output).unwrap();
     }
     if omitted > 0 {
         writeln!(output, "  … {omitted} more").unwrap();
@@ -2216,6 +2333,7 @@ pub fn render_html(report: &UsageReport, top: usize) -> String {
         (false, false) => "Cost coverage",
     };
     let trend_svg = render_trend_svg(&report.trend);
+    let cache_section = cache::render_cache_html(report, top);
     let harnesses = render_split_html(
         &report.by_harness,
         top,
@@ -2448,6 +2566,12 @@ pub fn render_html(report: &UsageReport, top: usize) -> String {
     .quality-card{{padding:16px;border:1px solid var(--border);border-radius:14px;background:var(--recessed)}}
     .quality-card strong{{display:block;color:var(--text-strong);font-size:1.25rem}}
     .quality-card span{{color:var(--text-dim);font-size:.75rem}}
+    .cache-kpis{{margin-bottom:22px}}
+    .cache-health h3{{margin:26px 0 12px;color:var(--text-strong);font-size:1rem;letter-spacing:-.01em}}
+    .trend .cache-line{{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}}
+    .trend .cache-line.hit{{stroke:var(--good)}}.trend .cache-line.miss{{stroke:var(--warn)}}
+    .trend .cache-line.break{{stroke:var(--bad);stroke-dasharray:5 4}}
+    .trend .cache-point{{fill:var(--surface);stroke:var(--good);stroke-width:2}}
     footer{{display:flex;justify-content:space-between;gap:20px;margin-top:30px;padding:18px 2px;color:var(--text-dim);font-size:.75rem}}
     @media(max-width:900px){{.hero{{grid-template-columns:1fr 1fr}}.metric.primary{{grid-column:1/-1}}.coverage{{grid-template-columns:1fr 1fr}}.two-up{{grid-template-columns:1fr}}.quality-grid{{grid-template-columns:1fr}}}}
     @media(max-width:560px){{main{{width:min(100% - 22px,1180px);padding-top:30px}}.hero{{grid-template-columns:1fr}}.metric.primary{{grid-column:auto}}.coverage{{grid-template-columns:1fr 1fr}}section{{padding:19px}}.model-row{{grid-template-columns:32px minmax(0,1fr) auto}}.model-share{{display:none}}footer{{display:block}}}}
@@ -2487,6 +2611,11 @@ pub fn render_html(report: &UsageReport, top: usize) -> String {
     <div class="section-head"><div><div class="section-kicker">Through time</div><h2>Safely allocated token trend</h2></div><div class="section-kicker">{trend_points_label}</div></div>
     {trend_svg}
     <div class="section-kicker">{unallocated_tokens} selected tokens span bucket boundaries or lack exact timing; {excluded_tokens} were outside a requested time window.</div>
+  </section>
+
+  <section class="cache-health">
+    <div class="section-head"><div><div class="section-kicker">Prompt cache</div><h2>Prompt Cache Health</h2></div><div class="section-kicker">Top {top} + unknown</div></div>
+    {cache_section}
   </section>
 
   <div class="two-up">
@@ -3129,6 +3258,7 @@ mod tests {
             cost_source: None,
             cost_currency: None,
             pricing_version: None,
+            idx: 0,
         }
     }
 
@@ -3164,7 +3294,7 @@ mod tests {
             events: vec![first, second, unknown],
             indexed_conversations: 20,
             indexed_messages: 200,
-            source_coverage: vec![],
+            ..UsageDataset::default()
         };
 
         let report = build_report(&dataset, &UsageFilters::default());
@@ -3680,6 +3810,7 @@ mod tests {
                 transcript_records: 10,
                 ..SourceCoverage::default()
             }],
+            ..UsageDataset::default()
         };
         let terminal = render_terminal(&build_report(&dataset, &UsageFilters::default()), 1);
         assert!(terminal.contains("1,234,568"));
@@ -3743,7 +3874,7 @@ mod tests {
             )],
             indexed_conversations: 1,
             indexed_messages: 2,
-            source_coverage: vec![],
+            ..UsageDataset::default()
         };
         let html = render_html(&build_report(&dataset, &UsageFilters::default()), 10);
         assert!(html.starts_with("<!doctype html>"));
