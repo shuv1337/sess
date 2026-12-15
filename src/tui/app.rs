@@ -371,7 +371,8 @@ impl App {
             Some(Agent::OhMyPi) => Some(Agent::OpenCode),
             Some(Agent::OpenCode) => Some(Agent::PiAgent),
             Some(Agent::PiAgent) => Some(Agent::PrimeAgent),
-            Some(Agent::PrimeAgent) => Some(Agent::Shuvlr),
+            Some(Agent::PrimeAgent) => Some(Agent::S2Code),
+            Some(Agent::S2Code) => Some(Agent::Shuvlr),
             Some(Agent::Shuvlr) => None,
         };
         self.trigger_search();

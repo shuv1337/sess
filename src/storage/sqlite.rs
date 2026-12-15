@@ -87,6 +87,7 @@ fn agent_from_slug(slug: &str, column: usize) -> rusqlite::Result<Agent> {
         "opencode" => Ok(Agent::OpenCode),
         "pi_agent" => Ok(Agent::PiAgent),
         "prime_agent" => Ok(Agent::PrimeAgent),
+        "s2code" => Ok(Agent::S2Code),
         "shuvlr" => Ok(Agent::Shuvlr),
         _ => Err(invalid_persisted_enum(column, "agent", slug)),
     }
@@ -508,16 +509,30 @@ impl Storage {
                         .is_some_and(|value| value.eq_ignore_ascii_case("faux"))
             });
 
-        // Check if conversation exists
-        let existing: Option<i64> = tx
+        // Check if conversation exists. s2code's non-empty header thread ID is
+        // authoritative for s2code rows, including duplicate-file conflicts.
+        let existing: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM conversations WHERE source_path = ?",
-                [&source_path_str],
-                |row| row.get(0),
+                "SELECT id, source_path FROM conversations
+                 WHERE source_path = ?1
+                    OR (?2 = 's2code' AND agent = 's2code'
+                        AND ?3 IS NOT NULL AND ?3 != '' AND external_id = ?3)
+                 ORDER BY CASE
+                    WHEN ?2 = 's2code' AND agent = 's2code'
+                         AND ?3 IS NOT NULL AND ?3 != '' AND external_id = ?3 THEN 0
+                    ELSE 1
+                 END, id
+                 LIMIT 1",
+                rusqlite::params![
+                    &source_path_str,
+                    conv.agent.slug(),
+                    conv.external_id.as_deref()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        let (conv_id, inserted, changed) = if let Some(id) = existing {
+        let (conv_id, inserted, changed) = if let Some((id, existing_source_path)) = existing {
             // Check fingerprint to see if we need to update
             let existing_fp: String = tx.query_row(
                 "SELECT source_fingerprint FROM conversations WHERE id = ?",
@@ -525,7 +540,18 @@ impl Storage {
                 |row| row.get(0),
             )?;
 
-            if existing_fp != conv.source_fingerprint {
+            let target_path_occupied = existing_source_path != source_path_str
+                && tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM conversations WHERE source_path = ? AND id != ?
+                     )",
+                    rusqlite::params![&source_path_str, id],
+                    |row| row.get(0),
+                )?;
+            let refresh_source_path =
+                existing_source_path != source_path_str && !target_path_occupied;
+
+            if existing_fp != conv.source_fingerprint || refresh_source_path {
                 // Update the conversation
                 tx.execute(
                     "UPDATE conversations SET
@@ -541,7 +567,8 @@ impl Storage {
                         logical_session_id = ?,
                         parent_external_id = ?,
                         record_kind = ?,
-                        is_synthetic = ?
+                        is_synthetic = ?,
+                        source_path = ?
                     WHERE id = ?",
                     rusqlite::params![
                         conv.agent.slug(),
@@ -557,6 +584,11 @@ impl Storage {
                         conv.metadata.parent_external_id.as_deref(),
                         record_kind,
                         is_synthetic,
+                        if refresh_source_path {
+                            &source_path_str
+                        } else {
+                            &existing_source_path
+                        },
                         id,
                     ],
                 )?;
@@ -1808,6 +1840,73 @@ mod tests {
         let stats = storage.stats().unwrap();
         assert_eq!(stats.total_conversations, 1);
         assert_eq!(stats.total_messages, 2);
+    }
+
+    #[test]
+    fn s2code_external_id_fallback_never_hijacks_another_agent() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut provider = create_test_conversation();
+        provider.agent = Agent::Codex;
+        provider.external_id = Some("shared-native-id".into());
+        provider.source_path = PathBuf::from("/test/provider.jsonl");
+        provider.source_files[0].path = provider.source_path.clone();
+        let provider_id = storage
+            .upsert_conversation(&provider)
+            .unwrap()
+            .conversation_id;
+
+        let mut s2code = create_test_conversation();
+        s2code.agent = Agent::S2Code;
+        s2code.external_id = Some("shared-native-id".into());
+        s2code.source_path = PathBuf::from("/test/s2code.jsonl.zst");
+        s2code.source_files[0].path = s2code.source_path.clone();
+        s2code.source_fingerprint = "s2code-fingerprint".into();
+        let s2code_id = storage
+            .upsert_conversation(&s2code)
+            .unwrap()
+            .conversation_id;
+
+        assert_ne!(provider_id, s2code_id);
+        assert_eq!(storage.stats().unwrap().total_conversations, 2);
+        assert_eq!(
+            storage
+                .get_conversation(provider_id)
+                .unwrap()
+                .unwrap()
+                .agent,
+            Agent::Codex
+        );
+        assert_eq!(
+            storage.get_conversation(s2code_id).unwrap().unwrap().agent,
+            Agent::S2Code
+        );
+    }
+
+    #[test]
+    fn s2code_external_id_fallback_refreshes_path_with_same_fingerprint() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut conv = create_test_conversation();
+        conv.agent = Agent::S2Code;
+        conv.external_id = Some("moved-thread".into());
+        conv.source_path = PathBuf::from("/definitely/missing/old.jsonl.zst");
+        conv.source_files[0].path = conv.source_path.clone();
+        conv.source_fingerprint = "s2code:same-fingerprint".into();
+        let first = storage.upsert_conversation(&conv).unwrap();
+
+        conv.source_path = PathBuf::from("/definitely/missing/new.jsonl.zst");
+        conv.source_files[0].path = conv.source_path.clone();
+        let moved = storage.upsert_conversation(&conv).unwrap();
+
+        assert_eq!(moved.conversation_id, first.conversation_id);
+        assert!(moved.changed);
+        assert!(!moved.inserted);
+        let stored = storage
+            .get_conversation(first.conversation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.source_path, conv.source_path);
     }
 
     fn provider_link(external_id: &str) -> ConversationLink {

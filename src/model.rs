@@ -17,6 +17,7 @@ pub enum Agent {
     OpenCode,
     PiAgent,
     PrimeAgent,
+    S2Code,
     Shuvlr,
 }
 
@@ -33,6 +34,7 @@ impl Agent {
             Agent::OpenCode => "opencode",
             Agent::PiAgent => "pi_agent",
             Agent::PrimeAgent => "prime_agent",
+            Agent::S2Code => "s2code",
             Agent::Shuvlr => "shuvlr",
         }
     }
@@ -49,6 +51,7 @@ impl Agent {
             Agent::OpenCode => "OpenCode",
             Agent::PiAgent => "Pi Agent",
             Agent::PrimeAgent => "Prime Agent",
+            Agent::S2Code => "s2code",
             Agent::Shuvlr => "shuvlr",
         }
     }
@@ -65,6 +68,7 @@ impl Agent {
             Agent::OpenCode => "■",
             Agent::PiAgent => "▲",
             Agent::PrimeAgent => "◇",
+            Agent::S2Code => "◎",
             Agent::Shuvlr => "▰",
         }
     }
@@ -81,6 +85,7 @@ impl Agent {
             Agent::OpenCode => (30, 144, 255),    // Blue
             Agent::PiAgent => (255, 165, 0),      // Orange
             Agent::PrimeAgent => (168, 85, 247),  // Violet
+            Agent::S2Code => (99, 102, 241),      // Indigo
             Agent::Shuvlr => (20, 184, 166),      // Teal
         }
     }
@@ -107,6 +112,7 @@ impl std::str::FromStr for Agent {
             "opencode" | "open_code" => Ok(Agent::OpenCode),
             "pi_agent" | "piagent" | "pi" => Ok(Agent::PiAgent),
             "prime_agent" | "primeagent" | "prime" => Ok(Agent::PrimeAgent),
+            "s2code" => Ok(Agent::S2Code),
             "shuvlr" => Ok(Agent::Shuvlr),
             _ => anyhow::bail!("Unknown agent: {}", s),
         }
@@ -786,6 +792,7 @@ mod tests {
         assert_eq!(Agent::OpenCode.slug(), "opencode");
         assert_eq!(Agent::PiAgent.slug(), "pi_agent");
         assert_eq!(Agent::PrimeAgent.slug(), "prime_agent");
+        assert_eq!(Agent::S2Code.slug(), "s2code");
         assert_eq!(Agent::Shuvlr.slug(), "shuvlr");
     }
 
@@ -799,6 +806,7 @@ mod tests {
         assert_eq!(Agent::OpenCode.display_name(), "OpenCode");
         assert_eq!(Agent::PiAgent.display_name(), "Pi Agent");
         assert_eq!(Agent::PrimeAgent.display_name(), "Prime Agent");
+        assert_eq!(Agent::S2Code.display_name(), "s2code");
         assert_eq!(Agent::Shuvlr.display_name(), "shuvlr");
     }
 
@@ -824,6 +832,7 @@ mod tests {
         assert_eq!("piagent".parse::<Agent>().unwrap(), Agent::PiAgent);
         assert_eq!("pi".parse::<Agent>().unwrap(), Agent::PiAgent);
         assert_eq!("prime".parse::<Agent>().unwrap(), Agent::PrimeAgent);
+        assert_eq!("s2code".parse::<Agent>().unwrap(), Agent::S2Code);
         assert_eq!("shuvlr".parse::<Agent>().unwrap(), Agent::Shuvlr);
         // Case insensitive
         assert_eq!("CLAUDE".parse::<Agent>().unwrap(), Agent::ClaudeCode);
@@ -846,12 +855,13 @@ mod tests {
             Agent::OpenCode,
             Agent::PiAgent,
             Agent::PrimeAgent,
+            Agent::S2Code,
             Agent::Shuvlr,
         ]
         .iter()
         .map(|a| a.icon())
         .collect();
-        assert_eq!(icons.len(), 11);
+        assert_eq!(icons.len(), 12);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
@@ -870,6 +880,7 @@ mod tests {
             Agent::OpenCode,
             Agent::PiAgent,
             Agent::PrimeAgent,
+            Agent::S2Code,
             Agent::Shuvlr,
         ]
         .iter()

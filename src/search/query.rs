@@ -246,6 +246,7 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
             "opencode" => Agent::OpenCode,
             "pi_agent" => Agent::PiAgent,
             "prime_agent" => Agent::PrimeAgent,
+            "s2code" => Agent::S2Code,
             "shuvlr" => Agent::Shuvlr,
             _ => Agent::ClaudeCode,
         };

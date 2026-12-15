@@ -29,6 +29,7 @@ clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tantivy = "0.22"
 blake3 = "1"
+sha2 = "0.10"
 regex = "1"
 
 # Connectors
