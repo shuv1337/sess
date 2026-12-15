@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::Conversation;
 
 /// Bump whenever the built-in redaction behavior changes.
-pub const REDACTOR_VERSION: u32 = 2;
+pub const REDACTOR_VERSION: u32 = 3;
 pub const EXTRA_PATTERNS_FILE: &str = "redaction-patterns.txt";
 
 #[derive(Debug, Clone)]
@@ -224,17 +224,12 @@ fn builtin_rules() -> Result<Vec<Rule>> {
     let definitions = [
         (
             "private_key",
-            r"(?m)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:\r?\n|\\n)(?:(?:(?:Proc-Type|DEK-Info):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{1,80}(?:\r?\n|\\n))|(?:(?:\r?\n|\\n)))*-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*[A-Za-z0-9+/=]{1,80}[ \t]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*[ \t]*-----END (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
             Replacement::Whole,
         ),
         (
             "private_key",
-            r"(?m)-----BEGIN PGP PRIVATE KEY BLOCK-----(?:\r?\n|\\n)(?:(?:(?:Version|Comment):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{1,80}(?:\r?\n|\\n))|(?:(?:\r?\n|\\n)))*-----END PGP PRIVATE KEY BLOCK-----",
-            Replacement::Whole,
-        ),
-        (
-            "private_key",
-            r"(?m)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:\r?\n|\\n)(?:(?:(?:Proc-Type|DEK-Info):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{16,80}(?:(?:\r?\n|\\n)|$))){1,}",
+            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*?(?:[ \t]*[A-Za-z0-9+/=]{16,80}[ \t]*(?:(?:\r?\n|\\n)|$)){1,}",
             Replacement::Whole,
         ),
         // Legacy fallback titles were truncated to their first line before the
@@ -297,7 +292,7 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         ),
         (
             "aws_secret_access_key",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
             Replacement::SecretAssignment,
         ),
         (
@@ -322,12 +317,12 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         ),
         (
             "credential",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
             Replacement::SecretAssignment,
         ),
         (
             "credential",
-            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
             Replacement::SecretAssignment,
         ),
     ];
@@ -439,8 +434,13 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
                 let key = captures.name("key").map_or("", |value| value.as_str());
                 let operator = captures.name("op").map_or("=", |value| value.as_str());
                 let (value, quoted) = captured_value(captures);
-                if !matches!(operator, "=" | ":")
-                    || is_non_secret_key(key)
+                let key_excluded = is_non_secret_key(key);
+                if key_excluded && quoted {
+                    let (inner, inner_count) = apply_rule(value, rule);
+                    count += inner_count;
+                    Cow::Owned(assignment_with_value(captures, &inner))
+                } else if !matches!(operator, "=" | ":")
+                    || key_excluded
                     || is_non_secret_value(key, value, quoted)
                 {
                     Cow::Owned(
@@ -466,6 +466,10 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
 }
 
 fn redacted_assignment(captures: &Captures<'_>, replacement: &str) -> String {
+    assignment_with_value(captures, replacement)
+}
+
+fn assignment_with_value(captures: &Captures<'_>, replacement: &str) -> String {
     let prefix = captures.name("prefix").map_or("", |value| value.as_str());
     let value = if captures.name("edq").is_some() {
         format!(r#"\"{replacement}\""#)
@@ -489,7 +493,10 @@ fn captured_value<'a>(captures: &'a Captures<'_>) -> (&'a str, bool) {
         return (&value[1..value.len() - 1], true);
     }
     (
-        captures.name("bare").map_or("", |value| value.as_str()),
+        captures
+            .name("template")
+            .or_else(|| captures.name("bare"))
+            .map_or("", |value| value.as_str()),
         false,
     )
 }
@@ -539,7 +546,7 @@ fn is_non_secret_key(key: &str) -> bool {
         .collect();
     [
         "has_", "is_", "use_", "max_", "min_", "num_", "pad_", "eos_", "bos_", "cancel_",
-        "remove_", "delete_", "import_", "mask_", "old_",
+        "remove_", "delete_", "import_", "mask_",
     ]
     .iter()
     .any(|prefix| leaf.starts_with(prefix))
@@ -576,10 +583,15 @@ fn is_non_secret_key(key: &str) -> bool {
             "_writeback",
             "_expires_at",
             "_autocomplete_value",
-            "_auth",
+            "_ref",
+            "_policy",
+            "_strategy",
+            "_provider",
+            "_description",
         ]
         .iter()
-        .any(|suffix| leaf.ends_with(suffix))
+        .any(|suffix| leaf.ends_with(suffix) && !(*suffix == "_id" && leaf.ends_with("secret_id")))
+        || matches!(leaf, "1password" | "persist_credentials")
         || key.contains("tokenizer")
         || key.contains("tiktoken")
         || key.contains("tokens")
@@ -602,7 +614,7 @@ fn is_non_secret_value(key: &str, value: &str, quoted: bool) -> bool {
     let lower = value.to_ascii_lowercase();
     let normalized_key = normalized_key(key);
     let key_leaf = normalized_key.rsplit('.').next().unwrap_or(&normalized_key);
-    if value.len() < 6
+    if value.is_empty()
         || matches!(
             lower.as_str(),
             "null"
@@ -620,29 +632,99 @@ fn is_non_secret_value(key: &str, value: &str, quoted: bool) -> bool {
                 | "redacted"
                 | "<redacted>"
         )
-        || lower == normalized_key
-        || lower == key_leaf
-        || lower.chars().all(|character| character.is_ascii_digit())
         || (lower.len() >= 2
             && lower
                 .chars()
                 .all(|character| character == lower.chars().next().unwrap()))
-        || lower.starts_with('$')
-        || lower.starts_with("{{")
-        || (lower.starts_with('<') && lower.ends_with('>'))
+        || is_env_reference(value)
         || lower.starts_with("process.env.")
         || lower.starts_with("os.environ")
-        || lower.starts_with('/')
-        || lower.starts_with("./")
-        || lower.starts_with("../")
+        || lower.starts_with("env::var")
+        || (key_leaf == "credentials"
+            && matches!(lower.as_str(), "include" | "same-origin" | "omit"))
+        || (key_leaf == "secrets" && lower == "inherit")
     {
         return true;
     }
     !quoted
-        && (["(", ")", "::", "->", "=>"]
-            .iter()
-            .any(|part| value.contains(part))
-            || value.contains('.'))
+        && (value.len() < 6
+            || matches!(value, "{" | "[" | "|" | ">" | "|-" | "&")
+            || value == "Option<String>)"
+            || lower == normalized_key
+            || lower == key_leaf
+            || (value.chars().all(|character| character.is_ascii_digit())
+                && !["password", "passwd", "pwd", "pin", "secret"]
+                    .iter()
+                    .any(|part| key_leaf.contains(part)))
+            || is_code_shape(value)
+            || (key_leaf != "aws_secret_access_key" && is_filesystem_path(value)))
+}
+
+fn is_env_reference(value: &str) -> bool {
+    let identifier = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    };
+    value.strip_prefix('$').is_some_and(identifier)
+        || value
+            .strip_prefix("${")
+            .and_then(|value| value.strip_suffix('}'))
+            .is_some_and(|value| !value.is_empty())
+        || value.starts_with("{{") && value.ends_with("}}") && value.len() > 4
+        || value.starts_with('<') && value.ends_with('>') && value.len() > 2
+}
+
+fn is_identifier_path(value: &str) -> bool {
+    let normalized = value.replace("::", ".");
+    normalized.split('.').all(|segment| {
+        (1..=24).contains(&segment.len())
+            && segment
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
+            && segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            && !(segment.len() >= 12
+                && segment
+                    .chars()
+                    .any(|character| character.is_ascii_lowercase())
+                && segment
+                    .chars()
+                    .any(|character| character.is_ascii_uppercase())
+                && segment.chars().any(|character| character.is_ascii_digit()))
+    })
+}
+
+fn is_code_shape(value: &str) -> bool {
+    let value = value.strip_suffix(['?', ';']).unwrap_or(value);
+    if let Some(prefix) = value
+        .strip_suffix(')')
+        .and_then(|value| value.split_once('('))
+    {
+        return is_identifier_path(prefix.0);
+    }
+    (value.contains('.') || value.contains("::")) && is_identifier_path(value)
+}
+
+fn is_filesystem_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value.split('/').skip(1).all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
+                && !(segment.len() >= 16
+                    && segment
+                        .chars()
+                        .any(|character| character.is_ascii_lowercase())
+                    && segment
+                        .chars()
+                        .any(|character| character.is_ascii_uppercase())
+                    && segment.chars().any(|character| character.is_ascii_digit()))
+        })
 }
 
 #[cfg(test)]
@@ -780,24 +862,90 @@ mod tests {
             "has_password=false",
             r#"{"password": null}"#,
             r#"secret_name="my-k8s-secret""#,
-            r#"secret_path="/etc/service/secret""#,
+            r#"secret_path="/etc/secrets/tls.key""#,
             r#"api_key_env="OPENAI_API_KEY""#,
-            "--token-file=/run/token",
-            "cancel_token=ctx.x",
+            "--token-file=/etc/auth/token",
+            "cancel_token=ctx.cancellation_token",
             "pad_token_id=0",
             "max_token=4096",
+            "max_tokens=4096",
             "API_KEY=${OPENAI_API_KEY}",
             "TOKEN=$GITHUB_TOKEN",
             r#"password="xxx""#,
             r#"api_key="<redacted>""#,
             "PASSWORD=changeme",
-            r#"if api_key == "fixture-value""#,
+            r#"if api_key == "abcdefgh12345678""#,
             r#"if api_key === "fixture-value""#,
             r#"if api_key != "fixture-value""#,
             r#"api_key := "fixture-value""#,
+            "token: 1024",
+            r#"credentials: "include""#,
+            "secrets: inherit",
+            "persist_credentials: false",
+            r#"credential_ref="vault-item-7""#,
+            r#"password_policy="min-12-chars""#,
+            "1Password: use the CLI",
         ];
         for probe in probes {
             assert_eq!(redactor().redact(probe).text, probe, "probe: {probe}");
+        }
+    }
+
+    #[test]
+    fn invariant_secret_assignments_are_fully_redacted_and_idempotent() {
+        let probes = [
+            r#"{\"password\": \"abc\\\"defghijkl\"}"#.to_string(),
+            r#"{\"password\": \"secret1\\\"secret2\"}"#.to_string(),
+            r"API_KEY='it\'s-a-long-secret-value'".to_string(),
+            r#"{\"api_key\": \"abc\\\"defghijkl123\"}"#.to_string(),
+            "aws_secret_access_key=/wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            r#"aws_secret_access_key="/wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY""#.to_string(),
+            r#"API_SECRET="/9aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789ab""#.to_string(),
+            [
+                "SENDGRID_API_KEY=SG.",
+                "aBcDeFgHiJkLmNoPqRsTuV.wXyZ0123456789aBcDeFgHiJkLmNoPqRsTuVwXyZ01234",
+            ]
+            .concat(),
+            [
+                "DISCORD_TOKEN=MTAxMjM0NTY3ODkwMTIzNDU2.",
+                "GaBcDe.fGhIjKlMnOpQrStUvWxYz0123456789abcdef",
+            ]
+            .concat(),
+            "--token v4.local.aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789".to_string(),
+            r#"curl -H "X-Api-Key: SG.aBcDeFgHiJkLmNoPqRsTuV.wXyZ0123456789aBcDeFgHiJ""#
+                .to_string(),
+            r#"password="$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ012345""#
+                .to_string(),
+            r#"secret="$ANSIBLE_VAULT;1.1;AES256;6162636465666768""#.to_string(),
+            r#"password="$uperSecret123!""#.to_string(),
+            r#"DB_PASSWORD='$ecretPass99!'"#.to_string(),
+            "DB_PASSWORD=p@ss(word)123".to_string(),
+            "password: Tr0ub4dor.3x".to_string(),
+            r#"password="aB3$x""#.to_string(),
+            r#"password="password""#.to_string(),
+            r#"password="123456""#.to_string(),
+            "DB_PASSWORD=847261".to_string(),
+            r#"old_password="MyOldRealPassword123!""#.to_string(),
+            "VAULT_SECRET_ID=98765432-abcd-4321-abcd-0123456789ab".to_string(),
+            r#"token_auth="my-actual-secret-token-123""#.to_string(),
+            r#"token_url="https://api.example.invalid/oauth?client_secret=real-secret-value-123""#
+                .to_string(),
+            r#"token_payload='{\"access_token\": \"real-secret-value-123\"}'"#.to_string(),
+        ];
+        for probe in probes {
+            let once = redactor().redact(&probe).text;
+            assert!(once.contains("***REDACTED:"), "probe: {probe}");
+            assert_ne!(once, probe, "probe: {probe}");
+            for leaked_tail in [
+                "defghijkl",
+                "secret2",
+                "long-secret-value",
+                "defghijkl123",
+                "real-secret-value-123",
+            ] {
+                assert!(!once.contains(leaked_tail), "probe: {probe}");
+            }
+            assert_eq!(redactor().redact(&once).text, once, "probe: {probe}");
         }
     }
 
@@ -892,6 +1040,36 @@ mod tests {
             redactor().redact("-----BEGIN PRIVATE KEY-----").text,
             marker("private_key")
         );
+
+        let blocks = [
+            concat!(
+                "    -----BEGIN PRIVATE KEY-----\n",
+                "    QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+                "    -----END PRIVATE KEY-----",
+            ),
+            concat!(
+                "-----BEGIN RSA PRIVATE KEY-----\n",
+                "Proc-Type: 4,ENCRYPTED\n",
+                "DEK-Info: AES-256-CBC,0123456789ABCDEF\n\n",
+                "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+            ),
+            concat!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+                "Charset: UTF-8\nHash: SHA256\n\n",
+                "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+                "-----END PGP PRIVATE KEY BLOCK-----",
+            ),
+            concat!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+                "Version: fixture\n\n",
+                "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+            ),
+        ];
+        for block in blocks {
+            let once = redactor().redact(block).text;
+            assert_eq!(once, marker("private_key"), "block: {block}");
+            assert_eq!(redactor().redact(&once).text, once);
+        }
     }
 
     #[test]
