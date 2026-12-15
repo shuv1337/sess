@@ -20,7 +20,9 @@ use crate::connectors::{
     Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, file_modified_since,
     inventory_files, source_file,
 };
-use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, source_fingerprint};
+use crate::model::{
+    Agent, Conversation, ConversationMetadata, Message, Role, cursor_chat_id, source_fingerprint,
+};
 
 const PARSER_REVISION: &str = "2";
 const COMPACTION_DIR: &str = "compaction";
@@ -263,10 +265,6 @@ fn load_chat_meta(chats_dir: &Path) -> HashMap<String, ChatMeta> {
     chats
 }
 
-fn chat_id(stem: &str) -> &str {
-    stem.strip_prefix("agent-").unwrap_or(stem)
-}
-
 fn parse_cursor_transcript(
     path: &Path,
     chats: &HashMap<String, ChatMeta>,
@@ -280,7 +278,7 @@ fn parse_cursor_transcript(
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let external_id = chat_id(&stem).to_string();
+    let external_id = cursor_chat_id(&stem).to_string();
 
     // <project>/agent-transcripts/<chat>/subagents/<id>.jsonl
     let parent_id = path
@@ -288,7 +286,7 @@ fn parse_cursor_transcript(
         .filter(|dir| dir.file_name().is_some_and(|name| name == "subagents"))
         .and_then(Path::parent)
         .and_then(Path::file_name)
-        .map(|name| chat_id(&name.to_string_lossy()).to_string());
+        .map(|name| cursor_chat_id(&name.to_string_lossy()).to_string());
     let logical_id = parent_id.clone().unwrap_or_else(|| external_id.clone());
 
     let mut messages = Vec::new();
@@ -395,6 +393,7 @@ fn parse_cursor_transcript(
         ended_at: Some(ended_at),
         messages,
         usage: Vec::new(),
+        links: vec![],
         metadata: ConversationMetadata {
             logical_session_id: Some(logical_id),
             parent_external_id: parent_id.clone(),

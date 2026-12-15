@@ -350,6 +350,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         }
     }
 

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -532,6 +532,74 @@ pub struct Conversation {
     pub usage: Vec<UsageRecord>,
     #[serde(default)]
     pub metadata: ConversationMetadata,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ConversationLink>,
+}
+
+/// A claim on another transcript, keyed by its agent and native ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConversationLink {
+    pub link_kind: String,
+    pub agent: Agent,
+    pub external_id: String,
+}
+
+#[allow(
+    dead_code,
+    reason = "Consumed by the s2code connector and grouped search"
+)]
+pub const S2CODE_PROVIDER_LINK_KIND: &str = "s2code_provider";
+
+/// Resolve an s2code native ref to the exact ID used for provider lookup.
+#[allow(dead_code, reason = "Consumed by the s2code connector")]
+pub fn normalize_native_id(driver: &str, native_id: Option<&str>) -> Option<ConversationLink> {
+    let native_id = native_id?.trim();
+    if native_id.is_empty() || native_id.starts_with("pending:") {
+        return None;
+    }
+
+    let (agent, external_id) = match driver {
+        "opencode"
+            if native_id
+                .strip_prefix("ses_")
+                .is_some_and(|id| !id.is_empty()) =>
+        {
+            (Agent::OpenCode, native_id)
+        }
+        "codex" => (Agent::Codex, uuid_ref(native_id)?),
+        "claudeAgent" => (Agent::ClaudeCode, uuid_ref(native_id)?),
+        "antigravity" => (Agent::Antigravity, uuid_ref(native_id)?),
+        "pi" => {
+            let file_name = native_id.rsplit(['/', '\\']).next()?;
+            let stem = Path::new(file_name).file_stem()?.to_str()?;
+            let (_, id) = stem.rsplit_once('_')?;
+            (Agent::PiAgent, uuid_ref(id)?)
+        }
+        "cursor" => (Agent::Cursor, cursor_chat_id(native_id)),
+        _ => return None,
+    };
+    if external_id.chars().any(char::is_whitespace) || external_id.is_empty() {
+        return None;
+    }
+    Some(ConversationLink {
+        link_kind: S2CODE_PROVIDER_LINK_KIND.to_string(),
+        agent,
+        external_id: external_id.to_string(),
+    })
+}
+
+fn uuid_ref(id: &str) -> Option<&str> {
+    uuid::Uuid::parse_str(id).ok().map(|_| id)
+}
+
+pub(crate) fn pi_session_id_from_path(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let candidate = stem.rsplit_once('_').map(|(_, id)| id).unwrap_or(stem);
+    uuid_ref(candidate)
+}
+
+pub(crate) fn cursor_chat_id(stem: &str) -> &str {
+    stem.strip_prefix("agent-").unwrap_or(stem)
 }
 
 /// Relationship and provenance of one physical transcript record.
@@ -873,6 +941,70 @@ mod tests {
 
     // ── Conversation ───────────────────────────────────────
 
+    #[test]
+    fn normalizes_s2code_native_ids() {
+        let uuid = "019B766D-D800-7000-8000-123456789ABC";
+        let pi_stem = format!("2026-01-01T00-00-00Z_{uuid}");
+        let pi_path = format!("/sessions/project_with_underscores/{pi_stem}.jsonl");
+        let pi_windows_path = format!(r"C:\sessions\project_with_underscores\{pi_stem}.jsonl");
+
+        for (driver, native_id, agent, external_id) in [
+            ("opencode", "ses_AbC", Agent::OpenCode, "ses_AbC"),
+            ("codex", uuid, Agent::Codex, uuid),
+            ("claudeAgent", uuid, Agent::ClaudeCode, uuid),
+            ("antigravity", uuid, Agent::Antigravity, uuid),
+            ("pi", &pi_path, Agent::PiAgent, uuid),
+            ("pi", &pi_stem, Agent::PiAgent, uuid),
+            ("pi", &pi_windows_path, Agent::PiAgent, uuid),
+            ("cursor", "agent-chat_123", Agent::Cursor, "chat_123"),
+            ("cursor", "agent-agent-chat", Agent::Cursor, "agent-chat"),
+            ("cursor", "chat_123", Agent::Cursor, "chat_123"),
+        ] {
+            let link = normalize_native_id(driver, Some(native_id)).unwrap();
+            assert_eq!(link.link_kind, S2CODE_PROVIDER_LINK_KIND);
+            assert_eq!(link.agent, agent);
+            assert_eq!(link.external_id, external_id);
+            let padded = format!(" {native_id} ");
+            assert_eq!(normalize_native_id(driver, Some(&padded)), Some(link));
+        }
+    }
+
+    #[test]
+    fn ignores_unlinkable_native_ids() {
+        for (driver, native_id) in [
+            ("grok", Some("native-id")),
+            ("unknown", Some("native-id")),
+            ("cursor", None),
+            ("cursor", Some("")),
+            ("cursor", Some(" \t\n")),
+            ("cursor", Some("pending:123")),
+            ("cursor", Some(" \tpending:123")),
+            ("cursor", Some("agent-")),
+            ("cursor", Some("agent-chat 123")),
+            ("opencode", Some("not-session")),
+            ("opencode", Some("ses_")),
+            ("opencode", Some("ses_Ab C")),
+            ("codex", Some("not-a-uuid")),
+            ("claudeAgent", Some("not-a-uuid")),
+            ("antigravity", Some("not-a-uuid")),
+            (
+                "pi",
+                Some("/sessions/2026-01-01T00-00-00Z_not-a-uuid.jsonl"),
+            ),
+            ("pi", Some("/sessions/plain.jsonl")),
+        ] {
+            assert_eq!(normalize_native_id(driver, native_id), None);
+        }
+    }
+
+    #[test]
+    fn s2code_pi_ref_requires_a_delimiter_but_connector_accepts_a_bare_uuid() {
+        let uuid = "019B766D-D800-7000-8000-123456789ABC";
+        let bare = format!("/sessions/{uuid}.jsonl");
+        assert_eq!(normalize_native_id("pi", Some(&bare)), None);
+        assert_eq!(pi_session_id_from_path(Path::new(&bare)), Some(uuid));
+    }
+
     fn make_conv(messages: Vec<Message>) -> Conversation {
         Conversation {
             agent: Agent::ClaudeCode,
@@ -887,7 +1019,16 @@ mod tests {
             messages,
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         }
+    }
+
+    #[test]
+    fn conversation_without_serialized_links_defaults_to_empty() {
+        let serialized = serde_json::to_value(make_conv(vec![])).unwrap();
+        assert!(serialized.get("links").is_none());
+        let restored: Conversation = serde_json::from_value(serialized).unwrap();
+        assert!(restored.links.is_empty());
     }
 
     #[test]
@@ -1047,6 +1188,7 @@ mod tests {
             messages: vec![],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         assert_eq!(conv.source_mtime_max(), 300);
     }

@@ -65,6 +65,7 @@ fn seed_source_less_conversation() -> Fixture {
             ..UsageRecord::default()
         }],
         metadata: Default::default(),
+        links: vec![],
     };
 
     let mut storage = Storage::new(&data_dir.join("sess.db")).expect("storage");

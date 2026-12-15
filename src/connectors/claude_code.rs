@@ -418,6 +418,7 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
         ended_at,
         messages,
         usage,
+        links: vec![],
         metadata: ConversationMetadata {
             logical_session_id: logical_session_id.clone(),
             parent_external_id: is_child.then_some(logical_session_id).flatten(),
