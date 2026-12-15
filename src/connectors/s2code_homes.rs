@@ -110,16 +110,20 @@ fn read_manifest(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
     let Some(instances) = manifest.get("instances").and_then(Value::as_array) else {
         return false;
     };
-    if !legacy
-        && !instances.iter().all(|instance| {
-            instance.get("instanceId").is_some_and(Value::is_string)
-                && instance.get("driver").is_some_and(Value::is_string)
-                && instance
-                    .get("roots")
-                    .and_then(Value::as_array)
-                    .is_some_and(|paths| paths.iter().all(Value::is_string))
-        })
-    {
+    // An invalid manifest must not suppress the settings and directory fallbacks.
+    if !instances.iter().all(|instance| {
+        (legacy || instance.get("instanceId").is_some_and(Value::is_string))
+            && instance.get("driver").is_some_and(Value::is_string)
+            && instance
+                .get("roots")
+                .and_then(Value::as_array)
+                .is_some_and(|paths| {
+                    paths.iter().all(|path| {
+                        path.as_str()
+                            .is_some_and(|path| legacy || Path::new(path).is_absolute())
+                    })
+                })
+    }) {
         return false;
     }
     for instance in instances {
@@ -134,8 +138,7 @@ fn read_manifest(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
                 if legacy {
                     absolute_home_path(path, home)
                 } else {
-                    let path = PathBuf::from(path);
-                    path.is_absolute().then_some(path)
+                    Some(PathBuf::from(path))
                 }
             })
             .map(|path| SourceRoot::new(path, RootOrigin::S2codeManifest));
@@ -164,10 +167,9 @@ fn read_settings(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
             .and_then(Value::as_str)
             .and_then(|path| absolute_home_path(path, home));
         if let (Some("claudeAgent"), Some(path)) = (driver, home_path) {
-            roots.claude_projects.push(SourceRoot::new(
-                path.join("projects"),
-                RootOrigin::S2codeSettings,
-            ));
+            roots
+                .claude_projects
+                .push(SourceRoot::new(path.join("projects"), RootOrigin::Glob));
         }
     }
 }
@@ -255,7 +257,7 @@ mod tests {
             roots.claude_projects,
             vec![SourceRoot::new(
                 home.path().join(".claude2/projects"),
-                RootOrigin::S2codeSettings
+                RootOrigin::Glob
             )]
         );
         assert_eq!(
@@ -359,14 +361,22 @@ mod tests {
 
         for invalid in [
             "{",
+            r#"{"instances":[null]}"#,
             r#"{"schema":"s2code-agent-homes.v2","instances":[]}"#,
             r#"{"schema":"s2code-agent-homes.v1","instances":[{"driver":"codex","roots":[]}]}"#,
+            r#"{"schema":"s2code-agent-homes.v1","instances":[
+                {"instanceId":"claude","driver":"claudeAgent","roots":["/valid/projects"]},
+                {"instanceId":"codex","driver":"codex","roots":["relative/home"]}
+            ]}"#,
         ] {
             write(&userdata.join(MANIFEST), invalid);
             let roots = discover_with(Some(home.path()), None);
             assert_eq!(
-                root_paths(roots.claude_projects),
-                [home.path().join(".fallback/projects")]
+                roots.claude_projects,
+                [SourceRoot::new(
+                    home.path().join(".fallback/projects"),
+                    RootOrigin::Glob
+                )]
             );
             assert!(roots.codex_homes.is_empty());
         }

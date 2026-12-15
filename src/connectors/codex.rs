@@ -146,12 +146,14 @@ impl CodexUsageSignature {
 
 pub struct CodexConnector {
     home_dir: Option<PathBuf>,
+    s2code_home: Option<PathBuf>,
 }
 
 impl CodexConnector {
     pub fn new() -> Self {
         Self {
             home_dir: dirs::home_dir(),
+            s2code_home: s2code_homes::env_home(),
         }
     }
 
@@ -296,7 +298,7 @@ impl Connector for CodexConnector {
             .filter(|value| !value.is_empty())
             .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
             .or_else(|| home.map(|home| SourceRoot::new(home.join(".codex"), RootOrigin::Default)));
-        let relocated = s2code_homes::discover_with(home, s2code_homes::env_home().as_deref());
+        let relocated = s2code_homes::discover_with(home, self.s2code_home.as_deref());
         let mut homes: Vec<_> = configured.into_iter().collect();
         s2code_homes::merge_roots(&mut homes, relocated.codex_homes);
         let mut roots = Vec::new();
@@ -956,6 +958,22 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     #[test]
+    fn isolated_connector_ignores_ambient_s2code_home() {
+        let home = TempDir::new().unwrap();
+        let connector = CodexConnector {
+            home_dir: Some(home.path().to_path_buf()),
+            s2code_home: None,
+        };
+        let roots = connector.roots_with_origin();
+        assert_eq!(roots.len(), 2);
+        assert!(
+            roots
+                .iter()
+                .all(|root| { matches!(root.origin, RootOrigin::Default | RootOrigin::Env) })
+        );
+    }
+
+    #[test]
     fn test_parse_codex_jsonl() {
         let jsonl_content = r#"
 {"type":"session_meta","payload":{"cwd":"/home/user/codex-project","session_id":"test"}}
@@ -1344,6 +1362,7 @@ mod tests {
 
         let connector = CodexConnector {
             home_dir: Some(temp.path().to_path_buf()),
+            s2code_home: None,
         };
         let scan = connector.scan(&connector.default_roots(), None).unwrap();
         assert!(scan.complete);
@@ -1381,6 +1400,7 @@ mod tests {
 
         let connector = CodexConnector {
             home_dir: Some(temp.path().to_path_buf()),
+            s2code_home: None,
         };
         let roots = vec![active_root.clone(), archive_root.clone()];
         let initial = connector.scan(&roots, None).unwrap();
@@ -1609,6 +1629,7 @@ mod tests {
     fn test_codex_connector_scan_nonexistent() {
         let connector = CodexConnector {
             home_dir: Some(PathBuf::from("/nonexistent")),
+            s2code_home: None,
         };
         let result = connector
             .scan(&[PathBuf::from("/totally/nonexistent")], None)
@@ -1623,6 +1644,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken")).unwrap();
         let connector = CodexConnector {
             home_dir: Some(PathBuf::from("/nonexistent")),
+            s2code_home: None,
         };
 
         let scan = connector.scan(&[dir.path().to_path_buf()], None).unwrap();

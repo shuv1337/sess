@@ -77,7 +77,6 @@ pub enum RootOrigin {
     Default,
     Env,
     S2codeManifest,
-    S2codeSettings,
     Glob,
 }
 
@@ -87,7 +86,6 @@ impl RootOrigin {
             Self::Default => "default",
             Self::Env => "env",
             Self::S2codeManifest => "s2code-manifest",
-            Self::S2codeSettings => "s2code-settings",
             Self::Glob => "glob",
         }
     }

@@ -118,6 +118,20 @@ fn sources_reports_manifest_roots_and_keeps_existing_root_paths() {
     );
     has_origin("pi_agent", &home.join(".pi/agent"), "default");
     has_origin("pi_agent", &pi_relocated, "s2code-manifest");
+    let pi_agent = agent("pi_agent");
+    assert!(
+        !pi_agent["roots"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(pi_alias))
+    );
+    assert!(
+        pi_agent["root_origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|root| root["path"] != json!(pi_alias))
+    );
     has_origin("hermes", &home.join(".hermes/profiles/work"), "glob");
     assert!(run(&[]).contains(&format!("{} (s2code-manifest)", pi_relocated.display())));
 }
