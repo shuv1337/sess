@@ -80,10 +80,7 @@ impl PiFamilyConnector {
     }
 
     fn pi_helper(&self) -> PiAgentConnector {
-        PiAgentConnector {
-            home_dir: self.home_dir.clone(),
-            s2code_home: self.s2code_home.clone(),
-        }
+        PiAgentConnector::with_homes(self.home_dir.clone(), self.s2code_home.clone())
     }
 
     fn excluded_session_ids(&self) -> HashSet<String> {
@@ -97,9 +94,13 @@ impl PiFamilyConnector {
 
 impl PiAgentConnector {
     pub fn new() -> Self {
+        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
-            home_dir: dirs::home_dir(),
-            s2code_home: s2code_homes::env_home(),
+            home_dir,
+            s2code_home,
         }
     }
 
@@ -1427,10 +1428,7 @@ mod tests {
         std::fs::write(&other_file, r#"{"type":"message","timestamp":"2024-01-15T10:00:00Z","message":{"role":"user","content":"Skip me"}}
 "#).unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(None, None);
 
         let conversations = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
         assert_eq!(conversations.len(), 2);
@@ -1443,10 +1441,7 @@ mod tests {
         let sessions = dir.path().join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         std::os::unix::fs::symlink(sessions.join("missing"), sessions.join("broken")).unwrap();
-        let connector = PiAgentConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(None, None);
 
         let scan = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
         assert!(!scan.complete);
@@ -1458,10 +1453,7 @@ mod tests {
         let openclaw = home.path().join(".openclaw");
         std::fs::create_dir_all(&openclaw).unwrap();
         std::fs::write(openclaw.join("agents"), "not a directory").unwrap();
-        let connector = PiAgentConnector {
-            home_dir: Some(home.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(Some(home.path().to_path_buf()), None);
 
         assert!(connector.detect());
         let scan = connector.scan(&connector.default_roots(), None).unwrap();
@@ -1474,10 +1466,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("sessions")).unwrap();
         std::fs::create_dir_all(root.path().join("agents")).unwrap();
         std::fs::write(root.path().join("agents/planner.md"), "# Planner").unwrap();
-        let connector = PiAgentConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(None, None);
 
         let (session_roots, complete) =
             connector.session_roots_for_scan(root.path(), Agent::PiAgent, &HashSet::new());
@@ -1492,10 +1481,7 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".local/share/shiv/sessions")).unwrap();
         std::fs::create_dir_all(home.path().join(".openclaw/agents/main/sessions")).unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(home.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(Some(home.path().to_path_buf()), None);
 
         let roots = connector.default_roots();
         assert!(roots.contains(&home.path().join(".pi/agent")));
@@ -1556,10 +1542,7 @@ mod tests {
         )
         .unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(temp.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(Some(temp.path().to_path_buf()), None);
         let conversations = connector
             .scan(&[first.clone(), second, first], None)
             .unwrap();
@@ -1599,10 +1582,7 @@ mod tests {
         )
         .unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(home.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(Some(home.path().to_path_buf()), None);
         let roots = root_paths(PiAgentConnector::pi_dirs_for(Some(home.path()), None, None));
         let conversations = connector.scan(&roots, None).unwrap();
 
@@ -1644,10 +1624,7 @@ mod tests {
         )
         .unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(home.path().to_path_buf()),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(Some(home.path().to_path_buf()), None);
 
         let conversations = connector
             .scan(&[home.path().join(".openclaw")], None)
@@ -1661,10 +1638,7 @@ mod tests {
 
     #[test]
     fn test_pi_connector_scan_nonexistent() {
-        let connector = PiAgentConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(None, None);
         let result = connector
             .scan(&[PathBuf::from("/nonexistent/root")], None)
             .unwrap();
@@ -1693,10 +1667,7 @@ mod tests {
             )
             .unwrap();
 
-        let connector = PiAgentConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-            s2code_home: None,
-        };
+        let connector = PiAgentConnector::with_homes(None, None);
         let roots = vec![root.path().to_path_buf()];
         let since_ts = 20_000;
         assert!(connector.scan(&roots, Some(since_ts)).unwrap().is_empty());

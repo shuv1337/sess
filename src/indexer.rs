@@ -1225,7 +1225,7 @@ mod tests {
     fn test_connector_parser_revision_forces_one_full_rescan() {
         let temp_dir = TempDir::new().unwrap();
         let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
-        let connector = crate::connectors::codex::CodexConnector::new();
+        let connector = crate::connectors::codex::CodexConnector::with_homes(None, None);
         let roots = vec![temp_dir.path().join("codex")];
         std::fs::create_dir_all(&roots[0]).unwrap();
         let root_fingerprint = Indexer::discovered_root_fingerprint(&roots);
@@ -1283,7 +1283,7 @@ mod tests {
     fn test_unchanged_connector_roots_keep_incremental_since_timestamp() {
         let temp_dir = TempDir::new().unwrap();
         let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
-        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::with_homes(None, None);
         let roots = vec![temp_dir.path().join("pi-agent")];
         std::fs::create_dir_all(&roots[0]).unwrap();
 
@@ -1312,7 +1312,7 @@ mod tests {
     fn test_incomplete_connector_scan_retries_without_time_bound() {
         let temp_dir = TempDir::new().unwrap();
         let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
-        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::with_homes(None, None);
         let roots = vec![temp_dir.path().join("pi-agent")];
         std::fs::create_dir_all(&roots[0]).unwrap();
         let root_fingerprint = Indexer::discovered_root_fingerprint(&roots);
@@ -1346,7 +1346,7 @@ mod tests {
     fn test_changed_connector_roots_force_unbounded_scan() {
         let temp_dir = TempDir::new().unwrap();
         let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
-        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::with_homes(None, None);
         let first_root = temp_dir.path().join("pi-agent");
         let additional_root = temp_dir.path().join("fleet-agent");
         std::fs::create_dir_all(&first_root).unwrap();
@@ -1371,7 +1371,7 @@ mod tests {
         let data_dir = temp_dir.path().join("data");
         let patterns = temp_dir.path().join("redaction-patterns.txt");
         std::fs::write(&patterns, "internal_id\tACME-[0-9]{6}\n").unwrap();
-        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::with_homes(None, None);
         let roots = vec![temp_dir.path().join("pi-agent")];
         std::fs::create_dir_all(&roots[0]).unwrap();
 
@@ -1412,7 +1412,7 @@ mod tests {
     fn test_late_discovered_connector_root_forces_unbounded_scan() {
         let temp_dir = TempDir::new().unwrap();
         let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
-        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::with_homes(None, None);
         let first_root = temp_dir.path().join("pi-agent");
         let late_root = temp_dir.path().join("later-fleet-agent");
         std::fs::create_dir_all(&first_root).unwrap();
@@ -1560,7 +1560,9 @@ mod tests {
         index_conversation(&mut indexer, &conv, &mut IndexStats::default()).unwrap();
         indexer.tantivy.commit().unwrap();
 
-        let connectors = crate::connectors::all_connectors();
+        let connectors: Vec<Box<dyn Connector>> = vec![Box::new(
+            crate::connectors::claude_code::ClaudeCodeConnector::with_homes(None, None, None),
+        )];
         let completed = HashSet::from([Agent::ClaudeCode]);
         assert!(!stale_cleanup_enabled(&indexer.storage).unwrap());
         let summary = indexer.delete_missing(&connectors, &completed).unwrap();

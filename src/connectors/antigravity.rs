@@ -58,9 +58,13 @@ impl ScanSources {
 
 impl AntigravityConnector {
     pub fn new() -> Self {
+        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
-            home_dir: dirs::home_dir(),
-            s2code_home: s2code_homes::env_home(),
+            home_dir,
+            s2code_home,
             sources: Mutex::default(),
         }
     }
@@ -624,11 +628,7 @@ mod tests {
     }
 
     fn connector_for(home: &Path) -> AntigravityConnector {
-        AntigravityConnector {
-            home_dir: Some(home.to_path_buf()),
-            s2code_home: None,
-            sources: Mutex::default(),
-        }
+        AntigravityConnector::with_homes(Some(home.to_path_buf()), None)
     }
 
     fn insert_summary(db: &Connection, id: &str) {
