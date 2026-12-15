@@ -210,7 +210,10 @@ pub(crate) fn path_identity(path: &Path) -> PathBuf {
 /// Append `extra` roots to `roots`, skipping any that resolve to a root already
 /// present (s2code links some instance directories back to the defaults).
 pub fn merge_roots<R: AsRef<Path>>(roots: &mut Vec<R>, extra: impl IntoIterator<Item = R>) {
-    let mut seen: HashSet<PathBuf> = roots.iter().map(|root| path_identity(root.as_ref())).collect();
+    let mut seen: HashSet<PathBuf> = roots
+        .iter()
+        .map(|root| path_identity(root.as_ref()))
+        .collect();
     for root in extra {
         if seen.insert(path_identity(root.as_ref())) {
             roots.push(root);
