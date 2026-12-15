@@ -89,6 +89,10 @@ pub enum Commands {
         #[arg(long, default_value = "0")]
         offset: usize,
 
+        /// Keep linked s2code and provider hits separate
+        #[arg(long)]
+        no_group: bool,
+
         /// Ranking mode
         #[arg(short, long, value_enum, default_value = "recent")]
         ranking: RankingModeArg,
@@ -101,7 +105,7 @@ pub enum Commands {
         #[arg(long, default_value = "60")]
         rrf_k: u32,
 
-        /// Output as JSON
+        /// Output as JSON (total_hits counts ungrouped keyword matches)
         #[arg(long)]
         json: bool,
     },
@@ -347,6 +351,7 @@ fn local_midnight(date: chrono::NaiveDate) -> anyhow::Result<i64> {
 #[derive(Serialize)]
 pub struct SearchOutput {
     pub query: String,
+    /// Ungrouped Tantivy match count, regardless of the number of displayed hits.
     pub total_hits: usize,
     pub query_time_ms: u64,
     pub hits: Vec<SearchHitOutput>,
@@ -363,6 +368,22 @@ pub struct SearchHitOutput {
     pub created_at: String,
     pub score: f32,
     pub snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_agent: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_external_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s2code_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s2code_conversation_id: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provider_links: Vec<ProviderLinkOutput>,
+}
+
+#[derive(Serialize)]
+pub struct ProviderLinkOutput {
+    pub agent: &'static str,
+    pub external_id: String,
 }
 
 #[derive(Serialize)]
@@ -409,23 +430,47 @@ impl SearchOutput {
             hits: results
                 .hits
                 .into_iter()
-                .map(|h| SearchHitOutput {
-                    id: h.conversation_id,
-                    agent: h.agent.slug().to_string(),
-                    title: h.title.unwrap_or_else(|| "Untitled".to_string()),
-                    workspace: h.workspace,
-                    source_path: h.source_path,
-                    preview: h.preview,
-                    created_at: h
-                        .created_at
-                        .map(|ts| {
-                            chrono::DateTime::from_timestamp_millis(ts)
-                                .map(|dt| dt.to_rfc3339())
-                                .unwrap_or_default()
+                .map(|h| {
+                    let matched_agent = h.matched_provider().map(|(agent, _)| agent.slug());
+                    let linked = h.linked_thread;
+                    let s2code_conversation_id =
+                        linked.as_ref().map(|thread| thread.conversation_id);
+                    let (s2code_thread_id, matched_external_id, provider_links) = linked
+                        .map(|thread| {
+                            let links = thread
+                                .provider_links
+                                .into_iter()
+                                .map(|link| ProviderLinkOutput {
+                                    agent: link.agent.slug(),
+                                    external_id: link.external_id,
+                                })
+                                .collect();
+                            (thread.thread_id, thread.matched_external_id, links)
                         })
-                        .unwrap_or_default(),
-                    score: h.score,
-                    snippet: h.snippet,
+                        .unwrap_or_default();
+                    SearchHitOutput {
+                        id: h.conversation_id,
+                        agent: h.agent.slug().to_string(),
+                        title: h.title.unwrap_or_else(|| "Untitled".to_string()),
+                        workspace: h.workspace,
+                        source_path: h.source_path,
+                        preview: h.preview,
+                        created_at: h
+                            .created_at
+                            .map(|ts| {
+                                chrono::DateTime::from_timestamp_millis(ts)
+                                    .map(|dt| dt.to_rfc3339())
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default(),
+                        score: h.score,
+                        snippet: h.snippet,
+                        matched_agent,
+                        matched_external_id,
+                        s2code_thread_id,
+                        s2code_conversation_id,
+                        provider_links,
+                    }
                 })
                 .collect(),
         }

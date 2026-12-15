@@ -1,16 +1,21 @@
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::time::Instant;
 
 use anyhow::Result;
 use tantivy::{
-    Order, Term,
-    collector::{Count, TopDocs},
-    query::{AllQuery, BooleanQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery},
+    DocAddress, DocId, Order, Score, Searcher, SegmentReader, Term,
+    collector::{Count, DocSetCollector, TopDocs},
+    query::{
+        AllQuery, BooleanQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery, TermSetQuery,
+    },
     schema::{IndexRecordOption, Value as TantivyValue},
 };
 
-use crate::model::Agent;
+use crate::model::{Agent, ConversationLink};
+use crate::scope::path_is_within;
 use crate::search::index::TantivyIndex;
+use crate::storage::{Storage, sqlite::LinkedSearchOwner};
 
 /// Ranking mode for search results
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,18 +108,56 @@ pub struct SearchResult {
     pub created_at: Option<i64>,
     pub score: f32,
     pub snippet: Option<String>,
+    pub linked_thread: Option<LinkedThread>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkedThread {
+    pub conversation_id: i64,
+    pub thread_id: Option<String>,
+    pub matched_external_id: Option<String>,
+    pub provider_links: Vec<ConversationLink>,
+}
+
+impl SearchResult {
+    pub fn matched_provider(&self) -> Option<(Agent, &str)> {
+        Some((
+            self.agent,
+            self.linked_thread
+                .as_ref()?
+                .matched_external_id
+                .as_deref()?,
+        ))
+    }
+
+    pub fn match_label(&self) -> Option<String> {
+        let (agent, id) = self.matched_provider()?;
+        Some(format!("matched in {} {id}", agent.slug()))
+    }
 }
 
 /// Search results
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     pub hits: Vec<SearchResult>,
+    /// Ungrouped Tantivy match count, including for hybrid search.
     pub total_hits: usize,
     pub query_time_ms: u64,
 }
 
-/// Execute a search query
+/// Execute a keyword search without linked transcript metadata.
 pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResults> {
+    execute_ranked(query, index, None, &[])
+}
+
+/// Rank keyword matches, optionally apply semantic boosts, and group linked hits
+/// when storage is available and the query spans agents.
+pub fn execute_ranked(
+    query: &SearchQuery,
+    index: &TantivyIndex,
+    storage: Option<&Storage>,
+    semantic_results: &[(i64, f32)],
+) -> Result<SearchResults> {
     let start = Instant::now();
     let searcher = index.reader().searcher();
 
@@ -124,10 +167,6 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_content = schema.get_field("content")?;
-    let field_preview = schema.get_field("preview")?;
-    let field_created_at = schema.get_field("created_at")?;
-    let field_conv_db_id = schema.get_field("conv_db_id")?;
-    let field_source_path = schema.get_field("source_path")?;
 
     let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
 
@@ -174,54 +213,130 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
         Box::new(BooleanQuery::new(subqueries))
     };
 
-    // Execute search
     let total_hits = searcher.search(&final_query, &Count)?;
+    let link_storage = storage.filter(|_| query.agent_filter.is_none_or(|a| a == Agent::S2Code));
+    let page_end = query.offset.saturating_add(query.limit);
+    let (initial_window, max_window) = if link_storage.is_some() && query.agent_filter.is_none() {
+        (
+            page_end.saturating_mul(3).max(60),
+            page_end.saturating_mul(10).max(2000),
+        )
+    } else {
+        (page_end, page_end)
+    };
+    let max_window = max_window.min(total_hits);
+    let mut window = initial_window.min(max_window);
+    let mut hits = Vec::new();
 
-    // When the user has no free-text query, BM25 scores carry no useful signal
-    // (AllQuery / pure filter queries return uniform scores), so TopDocs picks
-    // an arbitrary subset by internal docid. For "browse" cases (empty query,
-    // or Newest/Oldest ranking) sort at the collector level using the
-    // `created_at` fast field so we get the globally newest/oldest docs, not
-    // the newest within an arbitrary 50-doc window.
-    let no_text_query = query.text.trim().is_empty();
+    if query.limit > 0 && window > 0 {
+        let now = chrono::Utc::now().timestamp_millis();
+        // RRF needs a global lexical rank for every semantic neighbor, even if
+        // a neighbor falls beyond the first window. Rank lightweight addresses
+        // once for hybrid search and hydrate stored documents only by window.
+        let hybrid_docs = if semantic_results.is_empty() {
+            None
+        } else {
+            let mut docs = rank_documents(query, &searcher, final_query.as_ref(), total_hits, now)?;
+            let ranks = semantic_ranks(&searcher, semantic_results)?;
+            rrf_fusion(&mut docs, &ranks, query.rrf_k);
+            Some(docs)
+        };
+        loop {
+            let ranked_window;
+            let docs = if let Some(ref docs) = hybrid_docs {
+                &docs[..window]
+            } else {
+                ranked_window =
+                    rank_documents(query, &searcher, final_query.as_ref(), window, now)?;
+                &ranked_window
+            };
+            hits = load_hits(&searcher, docs)?;
+            if let Some(storage) = link_storage {
+                hits = group_hits(query, storage, hits)?;
+            }
+            if hits.len() >= page_end || window == max_window {
+                break;
+            }
+            window = window.saturating_mul(2).min(max_window);
+        }
+    }
+
+    let hits = hits
+        .into_iter()
+        .skip(query.offset)
+        .take(query.limit)
+        .map(|mut hit| {
+            hit.snippet = generate_snippet(&hit.preview, &query.text);
+            hit
+        })
+        .collect();
+    Ok(SearchResults {
+        hits,
+        total_hits,
+        query_time_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn rank_documents(
+    query: &SearchQuery,
+    searcher: &Searcher,
+    final_query: &dyn Query,
+    window: usize,
+    now: i64,
+) -> Result<Vec<(Score, DocAddress)>> {
+    // Keep exact timestamp ordering for date modes and default browsing.
     let sort_by_date = matches!(query.ranking, RankingMode::Newest | RankingMode::Oldest)
-        || (no_text_query
+        || (query.text.trim().is_empty()
             && matches!(
                 query.ranking,
                 RankingMode::RecentHeavy | RankingMode::Balanced
             ));
-    let date_order = if matches!(query.ranking, RankingMode::Oldest) {
-        Order::Asc
-    } else {
-        Order::Desc
-    };
-
-    let mut date_sorted_docs: Vec<(i64, tantivy::DocAddress)> = Vec::new();
-    let mut score_sorted_docs: Vec<(f32, tantivy::DocAddress)> = Vec::new();
-
+    let ranking = query.ranking;
     if sort_by_date {
-        let collector = TopDocs::with_limit(query.limit + query.offset)
-            .order_by_fast_field::<i64>("created_at", date_order.clone());
-        date_sorted_docs = searcher.search(&final_query, &collector)?;
-    } else {
-        let collector = TopDocs::with_limit(query.limit + query.offset);
-        score_sorted_docs = searcher.search(&final_query, &collector)?;
+        let order = if ranking == RankingMode::Oldest {
+            Order::Asc
+        } else {
+            Order::Desc
+        };
+        let collector = TopDocs::with_limit(window).order_by_fast_field::<i64>("created_at", order);
+        return Ok(searcher
+            .search(final_query, &collector)?
+            .into_iter()
+            .map(|(timestamp, address)| {
+                let score = ranking.blend_scores(0.0, calculate_recency_score(timestamp, now));
+                (score, address)
+            })
+            .collect());
     }
 
-    let mut hits = Vec::new();
+    // Blend before TopDocs truncates, so a larger window extends the same
+    // ranking rather than bringing new high-recency hits ahead of earlier pages.
+    let collector = TopDocs::with_limit(window).tweak_score(move |segment: &SegmentReader| {
+        let timestamps = segment
+            .fast_fields()
+            .i64("created_at")
+            .expect("sess index schema requires a created_at fast field")
+            .first_or_default_col(0);
+        move |doc: DocId, score: Score| {
+            let recency = calculate_recency_score(timestamps.get_val(doc), now);
+            ranking.blend_scores(score, recency)
+        }
+    });
+    Ok(searcher.search(final_query, &collector)?)
+}
 
-    // Unified iteration over the chosen collector's output.
-    let doc_iter: Box<dyn Iterator<Item = (f32, tantivy::DocAddress)>> = if sort_by_date {
-        Box::new(
-            date_sorted_docs
-                .into_iter()
-                .map(|(_ts, addr)| (0.0_f32, addr)),
-        )
-    } else {
-        Box::new(score_sorted_docs.into_iter())
-    };
+fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<SearchResult>> {
+    let schema = searcher.schema();
+    let field_agent = schema.get_field("agent")?;
+    let field_workspace = schema.get_field("workspace")?;
+    let field_title = schema.get_field("title")?;
+    let field_preview = schema.get_field("preview")?;
+    let field_created_at = schema.get_field("created_at")?;
+    let field_conv_db_id = schema.get_field("conv_db_id")?;
+    let field_source_path = schema.get_field("source_path")?;
+    let mut hits = Vec::with_capacity(docs.len());
 
-    for (score, doc_address) in doc_iter.skip(query.offset) {
+    for &(score, doc_address) in docs {
         let doc: tantivy::TantivyDocument = searcher.doc(doc_address)?;
 
         let conv_id: i64 = doc
@@ -274,14 +389,6 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
 
         let created_at = doc.get_first(field_created_at).and_then(|v| v.as_i64());
 
-        // Calculate blended score
-        let bm25_score = score;
-        let recency = calculate_recency_score(created_at.unwrap_or(0));
-        let blended_score = query.ranking.blend_scores(bm25_score, recency);
-
-        // Generate snippet
-        let snippet = generate_snippet(&preview, &query.text);
-
         hits.push(SearchResult {
             conversation_id: conv_id,
             agent,
@@ -290,30 +397,63 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
             source_path,
             preview,
             created_at,
-            score: blended_score,
-            snippet,
+            score,
+            snippet: None,
+            linked_thread: None,
         });
     }
 
-    // Re-sort post-hoc. If we already collected in date order, this is a no-op
-    // beyond confirming order. For score-based modes, sort by the blended score.
-    if sort_by_date {
-        if matches!(date_order, Order::Desc) {
-            hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        } else {
-            hits.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    Ok(hits)
+}
+
+fn group_hits(
+    query: &SearchQuery,
+    storage: &Storage,
+    hits: Vec<SearchResult>,
+) -> Result<Vec<SearchResult>> {
+    let hit_ids = hits
+        .iter()
+        .map(|hit| hit.conversation_id)
+        .collect::<Vec<_>>();
+    let mut owners = storage.linked_search_owners(&hit_ids)?;
+    owners.retain(|_, owner| owner_in_scope(query, owner));
+    let mut seen = HashSet::new();
+    let mut grouped = Vec::new();
+    // The hits are already ranked. The first hit for an owner supplies the
+    // score, view ID and preview whether it came from the thread or a provider.
+    for mut hit in hits {
+        if let Some(owner) = owners.remove(&hit.conversation_id) {
+            if !seen.insert(owner.conversation_id) {
+                continue;
+            }
+            if owner.provider_external_id.is_some() {
+                hit.title = owner.title;
+            }
+            hit.linked_thread = Some(LinkedThread {
+                conversation_id: owner.conversation_id,
+                thread_id: owner.thread_id,
+                matched_external_id: owner.provider_external_id,
+                provider_links: owner.provider_links,
+            });
         }
-    } else {
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+        grouped.push(hit);
     }
+    Ok(grouped)
+}
 
-    let query_time_ms = start.elapsed().as_millis() as u64;
-
-    Ok(SearchResults {
-        hits,
-        total_hits,
-        query_time_ms,
-    })
+fn owner_in_scope(query: &SearchQuery, owner: &LinkedSearchOwner) -> bool {
+    // Use the same empty-workspace and timestamp sentinel as Tantivy.
+    let workspace = owner.workspace.as_deref().unwrap_or("");
+    let created_at = owner.started_at.unwrap_or(0);
+    query
+        .workspace_filter
+        .as_deref()
+        .is_none_or(|exact| exact == workspace)
+        && query.scope_roots.as_ref().is_none_or(|roots| {
+            workspace.is_empty() || roots.iter().any(|root| path_is_within(workspace, root))
+        })
+        && query.since.is_none_or(|since| created_at >= since)
+        && query.until.is_none_or(|until| created_at <= until)
 }
 
 /// Build the project-scope filter: OR over every root's exact term and
@@ -346,10 +486,10 @@ fn scope_filter_query(
                 IndexRecordOption::Basic,
             )),
         ));
-        // Subtree prefix: ["<root>/", "<root>/\u{10FFFF}") — component
-        // boundary is enforced by the trailing slash.
+        // '/' immediately precedes '0' in byte order, so this range matches
+        // the full subtree prefix, including any valid Unicode suffix.
         let lower = Term::from_field_text(field_workspace, &format!("{root}/"));
-        let upper = Term::from_field_text(field_workspace, &format!("{root}/\u{10FFFF}"));
+        let upper = Term::from_field_text(field_workspace, &format!("{root}0"));
         clauses.push((
             Occur::Should,
             Box::new(RangeQuery::new_term_bounds(
@@ -433,11 +573,10 @@ fn lexical_term_query(field: tantivy::schema::Field, text: &str) -> Box<dyn Quer
     ]))
 }
 
-fn calculate_recency_score(timestamp: i64) -> f32 {
+fn calculate_recency_score(timestamp: i64, now: i64) -> f32 {
     // Normalize recency to 0-1 range
     // Assume timestamps are in milliseconds
-    let now = chrono::Utc::now().timestamp_millis();
-    let age_days = (now - timestamp) / (1000 * 60 * 60 * 24);
+    let age_days = now.saturating_sub(timestamp) / (1000 * 60 * 60 * 24);
 
     if age_days <= 0 {
         1.0
@@ -483,46 +622,42 @@ fn generate_snippet(preview: &str, query: &str) -> Option<String> {
     }
 }
 
-/// Perform RRF fusion of keyword and semantic results
-pub fn rrf_fusion(
-    keyword_results: &[SearchResult],
-    semantic_results: &[(i64, f32)], // (conv_id, similarity_score)
-    k: u32,
-    limit: usize,
-) -> Vec<SearchResult> {
-    use std::collections::HashMap;
-
-    let mut scores: HashMap<i64, f32> = HashMap::new();
-    let mut result_map: HashMap<i64, SearchResult> = HashMap::new();
-
-    // Add keyword scores
-    for (rank, result) in keyword_results.iter().enumerate() {
-        let rrf_score = 1.0 / (k as f32 + (rank + 1) as f32);
-        *scores.entry(result.conversation_id).or_insert(0.0) += rrf_score;
-        result_map.insert(result.conversation_id, result.clone());
+fn semantic_ranks(
+    searcher: &Searcher,
+    semantic_results: &[(i64, f32)],
+) -> Result<HashMap<DocAddress, usize>> {
+    let field = searcher.schema().get_field("conv_db_id")?;
+    let ranks: HashMap<_, _> = semantic_results
+        .iter()
+        .enumerate()
+        .map(|(rank, &(id, _))| (id as u64, rank + 1))
+        .collect();
+    let query = TermSetQuery::new(ranks.keys().map(|&id| Term::from_field_u64(field, id)));
+    let mut by_address = HashMap::new();
+    for address in searcher.search(&query, &DocSetCollector)? {
+        let doc: tantivy::TantivyDocument = searcher.doc(address)?;
+        if let Some(rank) = doc
+            .get_first(field)
+            .and_then(|value| value.as_u64())
+            .and_then(|id| ranks.get(&id))
+        {
+            by_address.insert(address, *rank);
+        }
     }
+    Ok(by_address)
+}
 
-    // Add semantic scores
-    for (rank, (conv_id, _sim)) in semantic_results.iter().enumerate() {
-        let rrf_score = 1.0 / (k as f32 + (rank + 1) as f32);
-        *scores.entry(*conv_id).or_insert(0.0) += rrf_score;
+/// Semantic neighbors boost keyword matches; they do not bypass the keyword
+/// query or its filters. A tie retains the original lexical order.
+fn rrf_fusion(docs: &mut [(Score, DocAddress)], semantic: &HashMap<DocAddress, usize>, k: u32) {
+    let reciprocal = |rank| 1.0 / (k as f32 + rank as f32);
+    for (rank, (score, address)) in docs.iter_mut().enumerate() {
+        *score = reciprocal(rank + 1);
+        if let Some(rank) = semantic.get(address) {
+            *score += reciprocal(*rank);
+        }
     }
-
-    // Sort by RRF score
-    let mut sorted: Vec<(i64, f32)> = scores.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-    // Build results
-    sorted
-        .into_iter()
-        .take(limit)
-        .filter_map(|(conv_id, score)| {
-            result_map.get_mut(&conv_id).map(|result| {
-                result.score = score;
-                result.clone()
-            })
-        })
-        .collect()
+    docs.sort_by(|a, b| b.0.total_cmp(&a.0));
 }
 
 #[cfg(test)]
@@ -531,20 +666,6 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
-    fn make_search_result(id: i64, agent: Agent, title: &str, score: f32) -> SearchResult {
-        SearchResult {
-            conversation_id: id,
-            agent,
-            title: Some(title.to_string()),
-            workspace: Some("/test".to_string()),
-            source_path: format!("/test/{}.jsonl", id),
-            preview: format!("Preview for {}", title),
-            created_at: Some(1705312800000 + id * 1000),
-            score,
-            snippet: None,
-        }
-    }
 
     // ── RankingMode ────────────────────────────────────────
 
@@ -624,21 +745,23 @@ mod tests {
     #[test]
     fn test_recency_score_now() {
         let now = chrono::Utc::now().timestamp_millis();
-        let score = calculate_recency_score(now);
+        let score = calculate_recency_score(now, now);
         assert!(score > 0.99); // Just now → ~1.0
     }
 
     #[test]
     fn test_recency_score_old() {
-        let old = chrono::Utc::now().timestamp_millis() - (400 * 24 * 60 * 60 * 1000); // 400 days ago
-        let score = calculate_recency_score(old);
+        let now = chrono::Utc::now().timestamp_millis();
+        let old = now - (400 * 24 * 60 * 60 * 1000);
+        let score = calculate_recency_score(old, now);
         assert!(score <= 0.0); // Over 365 days → 0
     }
 
     #[test]
     fn test_recency_score_half_year() {
-        let half_year = chrono::Utc::now().timestamp_millis() - (182 * 24 * 60 * 60 * 1000);
-        let score = calculate_recency_score(half_year);
+        let now = chrono::Utc::now().timestamp_millis();
+        let half_year = now - (182 * 24 * 60 * 60 * 1000);
+        let score = calculate_recency_score(half_year, now);
         assert!(score > 0.4 && score < 0.6); // ~0.5
     }
 
@@ -674,68 +797,39 @@ mod tests {
 
     #[test]
     fn test_rrf_fusion_keyword_only() {
-        let keyword = vec![
-            make_search_result(1, Agent::ClaudeCode, "First", 1.0),
-            make_search_result(2, Agent::Codex, "Second", 0.8),
-        ];
-
-        let fused = rrf_fusion(&keyword, &[], 60, 10);
-        assert_eq!(fused.len(), 2);
-        assert_eq!(fused[0].conversation_id, 1); // Rank 1
-        assert_eq!(fused[1].conversation_id, 2); // Rank 2
+        let first = DocAddress::new(0, 1);
+        let second = DocAddress::new(0, 2);
+        let mut docs = [(1.0, first), (0.8, second)];
+        rrf_fusion(&mut docs, &HashMap::new(), 60);
+        assert_eq!(docs, [(1.0 / 61.0, first), (1.0 / 62.0, second)]);
     }
 
     #[test]
     fn test_rrf_fusion_overlapping() {
-        let keyword = vec![
-            make_search_result(1, Agent::ClaudeCode, "Shared", 1.0),
-            make_search_result(2, Agent::Codex, "Keyword only", 0.8),
-        ];
-        let semantic = vec![
-            (1, 0.95), // Also found semantically
-            (3, 0.90), // Semantic only (won't appear since not in result_map)
-        ];
-
-        let fused = rrf_fusion(&keyword, &semantic, 60, 10);
-
-        // Conv 1 should be boosted (appears in both)
-        let conv1 = fused.iter().find(|r| r.conversation_id == 1).unwrap();
-        let conv2 = fused.iter().find(|r| r.conversation_id == 2).unwrap();
-        assert!(conv1.score > conv2.score);
-    }
-
-    #[test]
-    fn test_rrf_fusion_limit() {
-        let keyword: Vec<SearchResult> = (0..20)
-            .map(|i| {
-                make_search_result(
-                    i,
-                    Agent::ClaudeCode,
-                    &format!("Result {}", i),
-                    1.0 - i as f32 * 0.01,
-                )
-            })
-            .collect();
-
-        let fused = rrf_fusion(&keyword, &[], 60, 5);
-        assert_eq!(fused.len(), 5);
-    }
-
-    #[test]
-    fn test_rrf_fusion_empty() {
-        let fused = rrf_fusion(&[], &[], 60, 10);
-        assert!(fused.is_empty());
+        let lexical_only = DocAddress::new(0, 1);
+        let shared = DocAddress::new(0, 2);
+        let semantic_only = DocAddress::new(0, 3);
+        let mut docs = [(1.0, lexical_only), (0.8, shared)];
+        rrf_fusion(
+            &mut docs,
+            &HashMap::from([(shared, 1), (semantic_only, 2)]),
+            60,
+        );
+        assert_eq!(
+            docs,
+            [
+                (1.0 / 62.0 + 1.0 / 61.0, shared),
+                (1.0 / 61.0, lexical_only)
+            ]
+        );
     }
 
     #[test]
     fn test_rrf_fusion_k_parameter() {
-        let keyword = vec![make_search_result(1, Agent::ClaudeCode, "First", 1.0)];
-
-        // Different k values should produce different scores
-        let fused_k60 = rrf_fusion(&keyword, &[], 60, 10);
-        let fused_k10 = rrf_fusion(&keyword, &[], 10, 10);
-
-        assert!(fused_k10[0].score > fused_k60[0].score); // Lower k → higher individual scores
+        let doc = DocAddress::new(0, 1);
+        let mut docs = [(1.0, doc)];
+        rrf_fusion(&mut docs, &HashMap::new(), 10);
+        assert_eq!(docs, [(1.0 / 11.0, doc)]);
     }
 
     // ── execute (integration with Tantivy) ────────────────

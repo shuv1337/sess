@@ -448,7 +448,7 @@ impl App {
             self.results = results;
             self.total_hits = total;
             self.search_time_ms = time_ms;
-            self.status = format!("{} hits in {}ms", total, time_ms);
+            self.status = format!("{} keyword matches before grouping in {}ms", total, time_ms);
 
             if self.results.is_empty() {
                 self.selected = 0;
@@ -481,7 +481,7 @@ pub fn run_app(
     let mut terminal = Terminal::new(backend)?;
 
     // Create search thread
-    let search_thread = SearchThread::new(tantivy.clone());
+    let search_thread = SearchThread::new(tantivy.clone(), refresh_cfg.data_dir.join("sess.db"));
 
     // Spawn background refresh thread.
     let refresh = RefreshThread::spawn(refresh_cfg);
@@ -596,6 +596,7 @@ mod tests {
             created_at: Some(1),
             score: 1.0,
             snippet: None,
+            linked_thread: None,
         }
     }
 

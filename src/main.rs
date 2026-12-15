@@ -151,11 +151,13 @@ fn run() -> Result<()> {
             until,
             limit,
             offset,
+            no_group,
             ranking,
             semantic,
             rrf_k,
             json,
         }) => {
+            let agent_filter = agent.as_deref().map(str::parse).transpose()?;
             let mut indexer = Indexer::new(&data_dir, !flags.no_semantic && semantic)?;
 
             maybe_auto_refresh(&flags, &mut indexer)?;
@@ -168,9 +170,9 @@ fn run() -> Result<()> {
             };
 
             // Build search query
-            let mut search_query = search::SearchQuery {
+            let search_query = search::SearchQuery {
                 text: query.clone(),
-                agent_filter: agent.as_ref().and_then(|a| a.parse().ok()),
+                agent_filter,
                 workspace_filter: workspace,
                 scope_roots: scope_roots.clone(),
                 since: since.and_then(|s| cli::parse_date(&s).ok()),
@@ -181,39 +183,27 @@ fn run() -> Result<()> {
                 rrf_k,
             };
 
-            // Execute keyword search
-            let mut keyword_results = search::query::execute(&search_query, indexer.tantivy())?;
-
-            // Execute semantic search if enabled
-            if semantic && indexer.semantic().is_some() {
-                if let Some(semantic_idx) = indexer.semantic() {
-                    // Get all embeddings from storage
-                    let embeddings = indexer.storage().get_all_embeddings()?;
-
-                    if !embeddings.is_empty() {
-                        let mut semantic_results = semantic_idx.search(&query, &embeddings, 50)?;
-
-                        // Semantic hits are unscoped conversation ids; drop
-                        // out-of-scope ones before fusion so they cannot leak
-                        // back into a project-scoped result set.
-                        if let Some(ref roots) = scope_roots {
-                            let allowed = indexer.storage().scoped_conversation_ids(roots)?;
-                            semantic_results.retain(|(id, _)| allowed.contains(id));
-                        }
-
-                        // Merge using RRF
-                        keyword_results.hits = search::query::rrf_fusion(
-                            &keyword_results.hits,
-                            &semantic_results,
-                            rrf_k,
-                            limit,
-                        );
+            let mut semantic_results = Vec::new();
+            if let Some(semantic_idx) = indexer.semantic() {
+                let embeddings = indexer.storage().get_all_embeddings()?;
+                if !embeddings.is_empty() {
+                    semantic_results = semantic_idx.search(&query, &embeddings, 50)?;
+                    if let Some(ref roots) = scope_roots {
+                        let allowed = indexer.storage().scoped_conversation_ids(roots)?;
+                        semantic_results.retain(|(id, _)| allowed.contains(id));
                     }
                 }
             }
 
+            let results = search::query::execute_ranked(
+                &search_query,
+                indexer.tantivy(),
+                (!no_group).then(|| indexer.storage()),
+                &semantic_results,
+            )?;
+
             if json {
-                let output = SearchOutput::from_results(keyword_results, &query);
+                let output = SearchOutput::from_results(results, &query);
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
                 // Human-friendly output
@@ -224,12 +214,12 @@ fn run() -> Result<()> {
                     println!("Scope: {} (use -g/--all for everything)", scope.describe());
                 }
                 println!(
-                    "Found {} results in {}ms",
-                    keyword_results.total_hits, keyword_results.query_time_ms
+                    "Found {} keyword matches before grouping in {}ms",
+                    results.total_hits, results.query_time_ms
                 );
                 println!();
 
-                for (i, hit) in keyword_results.hits.iter().enumerate() {
+                for (i, hit) in results.hits.iter().enumerate() {
                     let title = hit.title.clone().unwrap_or_else(|| "Untitled".to_string());
                     let date = hit
                         .created_at
@@ -241,6 +231,9 @@ fn run() -> Result<()> {
                         .unwrap_or_default();
 
                     println!("{}. [{}] {} - {}", i + 1, hit.agent.icon(), title, date);
+                    if let Some(label) = hit.match_label() {
+                        println!("   {label}");
+                    }
                     println!("   {}", hit.source_path);
                     if !hit.preview.is_empty() {
                         let preview = if hit.preview.len() > 100 {
