@@ -2572,6 +2572,7 @@ dependencies = [
  "dirs 5.0.1",
  "fastembed",
  "humantime",
+ "percent-encoding",
  "predicates",
  "ratatui",
  "rayon",

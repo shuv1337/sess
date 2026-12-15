@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::connectors::{
     Connector, ConnectorScan, file_modified_since, flatten_json_content, json_u64,
-    normalized_token_total, parse_role, source_file,
+    normalized_token_total, parse_role, s2code_homes, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
@@ -20,12 +20,18 @@ const PARSER_REVISION: &str = "3";
 
 pub struct ClaudeCodeConnector {
     home_dir: Option<PathBuf>,
+    s2code_home: Option<PathBuf>,
+    claude_config_dir: Option<PathBuf>,
 }
 
 impl ClaudeCodeConnector {
     pub fn new() -> Self {
         Self {
             home_dir: dirs::home_dir(),
+            s2code_home: s2code_homes::env_home(),
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
         }
     }
 
@@ -36,13 +42,14 @@ impl ClaudeCodeConnector {
             return Vec::new();
         };
         let mut roots = vec![home.join(".claude").join("projects")];
-        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|value| !value.is_empty())
-            .map(|dir| PathBuf::from(dir).join("projects"));
-        crate::connectors::s2code_homes::merge_roots(&mut roots, config_dir);
-        crate::connectors::s2code_homes::merge_roots(
+        let config_dir = self
+            .claude_config_dir
+            .as_ref()
+            .map(|dir| dir.join("projects"));
+        s2code_homes::merge_roots(&mut roots, config_dir);
+        s2code_homes::merge_roots(
             &mut roots,
-            crate::connectors::s2code_homes::discover(home).claude_projects,
+            s2code_homes::discover_with(home, self.s2code_home.as_deref()).claude_projects,
         );
         roots
     }
@@ -421,6 +428,14 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connector_for(home: &Path) -> ClaudeCodeConnector {
+        ClaudeCodeConnector {
+            home_dir: Some(home.to_path_buf()),
+            s2code_home: None,
+            claude_config_dir: None,
+        }
+    }
     use std::fs::{FileTimes, OpenOptions};
     use std::io::Write;
     use std::time::{Duration, SystemTime};
@@ -578,9 +593,7 @@ mod tests {
         std::fs::write(&session_file, r#"{"type":"user","cwd":"/test","message":{"role":"user","content":"Hello"},"timestamp":"2024-01-15T10:00:00Z"}
 "#).unwrap();
 
-        let connector = ClaudeCodeConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")), // Don't use real home
-        };
+        let connector = connector_for(dir.path());
 
         let conversations = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
         assert_eq!(conversations.len(), 1);
@@ -588,9 +601,8 @@ mod tests {
 
     #[test]
     fn test_claude_connector_scan_nonexistent_root() {
-        let connector = ClaudeCodeConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-        };
+        let home = TempDir::new().unwrap();
+        let connector = connector_for(home.path());
         let conversations = connector
             .scan(&[PathBuf::from("/totally/nonexistent")], None)
             .unwrap();
@@ -602,9 +614,7 @@ mod tests {
     fn traversal_error_marks_claude_scan_incomplete() {
         let dir = TempDir::new().unwrap();
         std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken")).unwrap();
-        let connector = ClaudeCodeConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-        };
+        let connector = connector_for(dir.path());
 
         let scan = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
         assert!(!scan.complete);
@@ -617,9 +627,7 @@ mod tests {
         std::fs::write(&session_file, r#"{"type":"user","cwd":"/test","message":{"role":"user","content":"Hello"},"timestamp":"2024-01-15T10:00:00Z"}
 "#).unwrap();
 
-        let connector = ClaudeCodeConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-        };
+        let connector = connector_for(dir.path());
 
         // Very far future timestamp should return nothing
         let future_ts = chrono::Utc::now().timestamp_millis() + 1_000_000;
@@ -648,9 +656,7 @@ mod tests {
             )
             .unwrap();
 
-        let connector = ClaudeCodeConnector {
-            home_dir: Some(PathBuf::from("/nonexistent")),
-        };
+        let connector = connector_for(dir.path());
         let roots = vec![dir.path().to_path_buf()];
         let since_ts = 20_000;
         assert!(connector.scan(&roots, Some(since_ts)).unwrap().is_empty());

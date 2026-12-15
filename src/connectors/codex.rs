@@ -17,7 +17,7 @@ use crate::model::{
     parse_timestamp, source_fingerprint,
 };
 
-const CODEX_PARSER_REVISION: &str = "9";
+const CODEX_PARSER_REVISION: &str = "10";
 
 /// Per-turn fallback text. External-runtime rollouts (e.g. Pi reviewers driven
 /// through Codex) carry no `response_item` messages: the prompt survives only
@@ -29,6 +29,7 @@ struct TurnFallback {
     start: usize,
     user_seen: bool,
     assistant_seen: bool,
+    item_ids: HashSet<String>,
     users: Vec<(String, Option<i64>)>,
     assistant: Option<(String, Option<i64>)>,
 }
@@ -42,56 +43,70 @@ impl TurnFallback {
         }
     }
 
+    fn push_canonical(
+        &mut self,
+        messages: &mut Vec<Message>,
+        timestamps: &mut Vec<i64>,
+        role: Role,
+        content: String,
+        timestamp: Option<i64>,
+        model: Option<String>,
+    ) {
+        if push_message(
+            messages,
+            timestamps,
+            role.clone(),
+            content,
+            timestamp,
+            model,
+        ) {
+            self.note_canonical(&role);
+        }
+    }
+
     fn flush(
         &mut self,
         messages: &mut Vec<Message>,
         timestamps: &mut Vec<i64>,
-        user_title_candidates: &mut Vec<String>,
-        model: Option<String>,
+        model: Option<&str>,
     ) {
         let start = self.start.min(messages.len());
-        if !self.user_seen {
-            let mut at = start;
-            for (content, timestamp) in self.users.drain(..) {
-                let content = content.trim();
-                if content.is_empty() {
-                    continue;
-                }
-                let role = if is_codex_context_message(content) {
-                    Role::System
-                } else {
-                    Role::User
-                };
-                if role == Role::User && user_title_candidates.is_empty() {
-                    user_title_candidates.push(content.to_string());
-                }
-                if let Some(ts) = timestamp {
-                    timestamps.push(ts);
-                }
-                messages.insert(
-                    at,
-                    Message {
-                        idx: at,
-                        role,
-                        content: content.to_string(),
-                        timestamp,
-                        model: model.clone(),
-                    },
-                );
-                at += 1;
+        let mut at = start;
+        let user_items = self.users.drain(..).filter_map(|(content, timestamp)| {
+            let role = parse_codex_role("user", &content)?;
+            (!self.user_seen || role != Role::User).then_some((role, content, timestamp))
+        });
+        let assistant = self
+            .assistant
+            .take()
+            .filter(|_| !self.assistant_seen)
+            .map(|(content, timestamp)| (Role::Assistant, content, timestamp));
+        for (role, content, timestamp) in user_items.chain(assistant) {
+            let content = content.trim();
+            if content.is_empty()
+                || messages[start..]
+                    .iter()
+                    .any(|message| message.content.trim() == content)
+            {
+                continue;
             }
-        }
-        if !self.assistant_seen
-            && let Some((content, timestamp)) = self.assistant.take()
-        {
-            push_message(
-                messages,
-                timestamps,
-                Role::Assistant,
-                content,
-                timestamp,
-                model,
+            if let Some(ts) = timestamp {
+                timestamps.push(ts);
+            }
+            if role == Role::Assistant {
+                at = messages.len();
+            }
+            messages.insert(
+                at,
+                Message {
+                    idx: at,
+                    role,
+                    content: content.to_string(),
+                    timestamp,
+                    model: model.map(str::to_owned),
+                },
             );
+            at += 1;
         }
         *self = Self {
             start: messages.len(),
@@ -491,8 +506,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                         continue;
                     };
 
-                    turn.note_canonical(&role);
-                    push_message(
+                    turn.push_canonical(
                         &mut messages,
                         &mut timestamps,
                         role,
@@ -521,8 +535,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                                 {
                                     user_title_candidates.push(message.trim().to_string());
                                 }
-                                turn.note_canonical(&role);
-                                push_message(
+                                turn.push_canonical(
                                     &mut messages,
                                     &mut timestamps,
                                     role,
@@ -534,8 +547,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                         }
                         Some("agent_message") => {
                             if let Some(message) = payload.get("message").and_then(|v| v.as_str()) {
-                                turn.note_canonical(&Role::Assistant);
-                                push_message(
+                                turn.push_canonical(
                                     &mut messages,
                                     &mut timestamps,
                                     Role::Assistant,
@@ -615,12 +627,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                             }
                         }
                         Some("task_started") => {
-                            turn.flush(
-                                &mut messages,
-                                &mut timestamps,
-                                &mut user_title_candidates,
-                                current_model.clone(),
-                            );
+                            turn.flush(&mut messages, &mut timestamps, current_model.as_deref());
                         }
                         Some("item_completed") => {
                             if let Some(item) = payload.get("item")
@@ -630,7 +637,13 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                                     .get("content")
                                     .map(flatten_json_content)
                                     .unwrap_or_default();
-                                turn.users.push((content, entry_timestamp(&value, payload)));
+                                if !content.trim().is_empty()
+                                    && item.get("id").and_then(Value::as_str).is_none_or(|id| {
+                                        id.is_empty() || turn.item_ids.insert(id.to_owned())
+                                    })
+                                {
+                                    turn.users.push((content, entry_timestamp(&value, payload)));
+                                }
                             }
                         }
                         Some("task_complete") => {
@@ -640,12 +653,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                                 turn.assistant =
                                     Some((message.to_string(), entry_timestamp(&value, payload)));
                             }
-                            turn.flush(
-                                &mut messages,
-                                &mut timestamps,
-                                &mut user_title_candidates,
-                                current_model.clone(),
-                            );
+                            turn.flush(&mut messages, &mut timestamps, current_model.as_deref());
                         }
                         _ => {
                             // Skip other event types like turn_aborted.
@@ -659,12 +667,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
         }
     }
 
-    turn.flush(
-        &mut messages,
-        &mut timestamps,
-        &mut user_title_candidates,
-        current_model.clone(),
-    );
+    turn.flush(&mut messages, &mut timestamps, current_model.as_deref());
     for (idx, message) in messages.iter_mut().enumerate() {
         message.idx = idx;
     }
@@ -803,10 +806,10 @@ fn push_message(
     content: String,
     timestamp: Option<i64>,
     model: Option<String>,
-) {
+) -> bool {
     let content = content.trim();
     if content.is_empty() {
-        return;
+        return false;
     }
 
     // Codex emits the same visible message as both a response_item and an
@@ -815,7 +818,7 @@ fn push_message(
     if messages.last().is_some_and(|previous| {
         previous.role == role && previous.content == content && previous.timestamp == timestamp
     }) {
-        return;
+        return false;
     }
 
     if let Some(ts) = timestamp {
@@ -829,6 +832,7 @@ fn push_message(
         timestamp,
         model,
     });
+    true
 }
 
 #[derive(Deserialize)]
@@ -1027,6 +1031,74 @@ mod tests {
                 (Role::Assistant, "Added.", 3),
             ]
         );
+    }
+
+    #[test]
+    fn blank_canonical_records_leave_room_for_fallback_text() {
+        let content = r#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"  "}}
+{"type":"event_msg","payload":{"type":"user_message","message":"  "}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item-1","content":"Prompt"}}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Answer"}}
+"#;
+        let conv = parse_content(content).unwrap();
+        assert_eq!(conv.messages.len(), 2);
+        assert_eq!(conv.messages[0].content, "Prompt");
+        assert_eq!(conv.messages[1].content, "Answer");
+    }
+
+    #[test]
+    fn fallback_messages_keep_roles_and_dedupe_by_id_and_text_within_the_turn() {
+        let content = r#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"role":"user","content":"<environment_context>existing</environment_context>"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"ctx","content":" <environment_context>existing</environment_context> "}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"extra","content":"<environment_context>new</environment_context>"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"shell","content":"<user_shell_command>pwd</user_shell_command>"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"shell","content":"different replay"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"copy","content":" <user_shell_command>pwd</user_shell_command> "}}}
+{"type":"event_msg","payload":{"type":"agent_reasoning","text":"Already indexed"}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":" Already indexed "}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"shell","content":"<user_shell_command>pwd</user_shell_command>"}}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Already indexed"}}
+"#;
+        let conv = parse_content(content).unwrap();
+        let messages: Vec<_> = conv
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (
+                    Role::System,
+                    "<environment_context>new</environment_context>"
+                ),
+                (Role::Tool, "<user_shell_command>pwd</user_shell_command>"),
+                (
+                    Role::System,
+                    "<environment_context>existing</environment_context>"
+                ),
+                (Role::Assistant, "Already indexed"),
+                (Role::Tool, "<user_shell_command>pwd</user_shell_command>"),
+                (Role::Assistant, "Already indexed"),
+            ]
+        );
+        assert_eq!(conv.title, None);
+    }
+
+    #[test]
+    fn fallback_prompt_does_not_displace_later_canonical_title() {
+        let content = r#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":"Fallback prompt"}}}
+{"type":"event_msg","payload":{"type":"task_complete"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Canonical title"}}
+"#;
+        let conv = parse_content(content).unwrap();
+        assert_eq!(conv.messages[0].content, "Fallback prompt");
+        assert_eq!(conv.title.as_deref(), Some("Canonical title"));
     }
 
     #[test]

@@ -10,32 +10,57 @@
 //! chunks of its `conversations_fts` table where that table exists (the CLI
 //! keeps it; ACP profiles do not). Step payloads are not decoded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use percent_encoding::percent_decode_str;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::connectors::{
     Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, database_source_path,
-    file_modified_since, parse_database_source_path, source_file,
+    file_modified_since, parse_database_source_path, s2code_homes, source_file,
 };
 use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, parse_timestamp};
 
-const PARSER_REVISION: &str = "1";
+const PARSER_REVISION: &str = "2";
 const SUMMARY_DB: &str = "conversation_summaries.db";
 /// s2code's ACP profiles store its injected instructions as the preview.
 const HARNESS_PREVIEW_PREFIX: &str = "<t3_code_instructions>";
 
 pub struct AntigravityConnector {
     home_dir: Option<PathBuf>,
+    s2code_home: Option<PathBuf>,
+    sources: Mutex<ScanSources>,
+}
+
+/// Completed reads (including failures) for the current index run, keyed by
+/// canonical database so aliases do not trigger extra SQLite opens.
+#[derive(Default)]
+struct ScanSources {
+    paths: HashMap<PathBuf, Result<Option<PathBuf>, String>>,
+    ids: HashMap<PathBuf, Result<HashSet<String>, String>>,
+    winners: HashMap<String, PathBuf>,
+}
+
+impl ScanSources {
+    fn resolve(&mut self, path: PathBuf) -> Result<Option<PathBuf>, String> {
+        self.paths
+            .entry(path.clone())
+            .or_insert_with(|| canonical_database(&path).map_err(|error| format!("{error:#}")))
+            .clone()
+    }
 }
 
 impl AntigravityConnector {
     pub fn new() -> Self {
         Self {
             home_dir: dirs::home_dir(),
+            s2code_home: s2code_homes::env_home(),
+            sources: Mutex::default(),
         }
     }
 
@@ -49,9 +74,9 @@ impl AntigravityConnector {
             gemini.join("antigravity-cli"),
             gemini.join("antigravity-ide"),
         ];
-        crate::connectors::s2code_homes::merge_roots(
+        s2code_homes::merge_roots(
             &mut roots,
-            crate::connectors::s2code_homes::discover(home).antigravity,
+            s2code_homes::discover_with(home, self.s2code_home.as_deref()).antigravity,
         );
         roots
     }
@@ -69,51 +94,98 @@ impl Connector for AntigravityConnector {
     }
 
     fn detect(&self) -> bool {
-        self.product_dirs()
-            .iter()
-            .any(|root| root.join(SUMMARY_DB).is_file())
+        !self.default_roots().is_empty()
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
         self.product_dirs()
+            .into_iter()
+            // Keep roots with uncertain status so scan() can report the error.
+            .filter(|root| is_file(&root.join(SUMMARY_DB)).unwrap_or(true))
+            .collect()
     }
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
-        let mut conversations = Vec::new();
+        let mut sources = ScanSources::default();
         let mut complete = true;
+        let mut seen = HashSet::new();
+        let mut databases = Vec::new();
+        let mut modified = since_ts.is_none();
         for root in roots {
-            let database = root.join(SUMMARY_DB);
-            if !database.is_file() {
-                continue;
-            }
+            let database = match sources.resolve(root.join(SUMMARY_DB)) {
+                Ok(Some(database)) if seen.insert(database.clone()) => database,
+                Ok(_) => continue,
+                Err(error) => {
+                    complete = false;
+                    warn_scan_error(root, &error);
+                    continue;
+                }
+            };
             let wal = sidecar(&database, "-wal");
-            if since_ts.is_some()
-                && !file_modified_since(&database, since_ts)
-                && !file_modified_since(&wal, since_ts)
-            {
-                continue;
-            }
-            match parse_summary_database(root, &database) {
-                Ok(mut parsed) => {
-                    tracing::debug!(
-                        agent = Agent::Antigravity.slug(),
-                        root = %root.display(),
-                        parsed = parsed.len(),
-                        "Completed Antigravity summary scan"
-                    );
-                    conversations.append(&mut parsed);
+            match wal.try_exists() {
+                Ok(has_wal) => {
+                    modified |= file_modified_since(&database, since_ts)
+                        || (has_wal && file_modified_since(&wal, since_ts));
                 }
                 Err(error) => {
                     complete = false;
-                    tracing::warn!(
+                    modified = true;
+                    warn_scan_error(root, &error);
+                }
+            }
+            databases.push((root, database));
+        }
+
+        // Treat the roots as one source for incremental parsing: when any DB
+        // changes, its copies still have to compete with unchanged peers.
+        // Otherwise only read the ID sets needed for stale-source checks.
+        let mut winners = BTreeMap::<String, (bool, Conversation)>::new();
+        for (root, database) in databases {
+            match read_summary_database(root, &database, modified) {
+                Ok((ids, parsed)) => {
+                    tracing::debug!(
                         agent = Agent::Antigravity.slug(),
                         root = %root.display(),
-                        error = %error,
-                        "Failed to read Antigravity conversation summaries"
+                        discovered = ids.len(),
+                        parsed = parsed.len(),
+                        "Completed Antigravity summary scan"
                     );
+                    sources.ids.insert(database, Ok(ids));
+                    for (id, has_chunks, conversation) in parsed {
+                        let winner = winners.entry(id);
+                        match winner {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert((has_chunks, conversation));
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut entry)
+                                if has_chunks && !entry.get().0 =>
+                            {
+                                entry.insert((has_chunks, conversation));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(error) => {
+                    complete = false;
+                    warn_scan_error(root, &error);
+                    sources.ids.insert(database, Err(format!("{error:#}")));
                 }
             }
         }
+        let conversations = winners
+            .into_iter()
+            .map(|(id, (_, conversation))| {
+                if complete {
+                    sources.winners.insert(id, conversation.source_path.clone());
+                }
+                conversation
+            })
+            .collect();
+        *self
+            .sources
+            .lock()
+            .expect("Antigravity source cache poisoned") = sources;
         Ok(ConnectorScan::new(conversations, complete))
     }
 
@@ -126,19 +198,36 @@ impl Connector for AntigravityConnector {
         else {
             return Ok(false);
         };
-        let database = root.join(SUMMARY_DB);
-        if !database.is_file() {
+        let mut sources = self
+            .sources
+            .lock()
+            .expect("Antigravity source cache poisoned");
+        let database = sources
+            .resolve(root.join(SUMMARY_DB))
+            .map_err(anyhow::Error::msg)?;
+        let Some(database) = database else {
+            return Ok(false);
+        };
+        let ids = sources
+            .ids
+            .entry(database.clone())
+            .or_insert_with(|| {
+                open_read_only(&database)
+                    .and_then(|connection| read_ids(&connection))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| anyhow::Error::msg(error.clone()))?;
+        if !ids.contains(&conversation_id) {
             return Ok(false);
         }
-        let connection = open_read_only(&database)?;
-        Ok(connection
-            .query_row(
-                "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1",
-                [&conversation_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        // A different live winner makes this path a moved source, even when
+        // the losing copy still physically exists. The virtual filename is
+        // shared across roots, so the normal moved-row cleanup can remove it.
+        Ok(sources
+            .winners
+            .get(&conversation_id)
+            .is_none_or(|winner| winner == path))
     }
 
     fn inventory(&self, roots: &[PathBuf]) -> Result<SourceInventory> {
@@ -148,8 +237,14 @@ impl Connector for AntigravityConnector {
         };
         for root in roots {
             let database = root.join(SUMMARY_DB);
-            if !database.is_file() {
-                continue;
+            match is_file(&database) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    inventory.complete = false;
+                    warn_scan_error(root, &error);
+                    continue;
+                }
             }
             inventory.push(database, SourceKind::Sqlite, SourceRole::Indexable);
             match std::fs::read_dir(root.join("conversations")) {
@@ -172,6 +267,34 @@ impl Connector for AntigravityConnector {
     }
 }
 
+fn is_file(path: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Could not inspect {}", path.display())),
+    }
+}
+
+fn canonical_database(path: &Path) -> Result<Option<PathBuf>> {
+    if !is_file(path)? {
+        return Ok(None);
+    }
+    match path.canonicalize() {
+        Ok(database) => Ok(Some(database)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Could not resolve {}", path.display())),
+    }
+}
+
+fn warn_scan_error(root: &Path, error: &dyn std::fmt::Display) {
+    tracing::warn!(
+        agent = Agent::Antigravity.slug(),
+        root = %root.display(),
+        error = %error,
+        "Failed to read Antigravity conversation summaries"
+    );
+}
+
 struct SummaryRow {
     id: String,
     title: String,
@@ -182,8 +305,59 @@ struct SummaryRow {
     last_user_input: String,
 }
 
-fn parse_summary_database(root: &Path, database: &Path) -> Result<Vec<Conversation>> {
-    let connection = open_read_only(database)?;
+fn read_ids(connection: &Connection) -> Result<HashSet<String>> {
+    let mut statement = connection.prepare(
+        "SELECT conversation_id FROM conversation_summaries
+         WHERE conversation_id IS NOT NULL AND conversation_id <> ''",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+type ParsedConversation = (String, bool, Conversation);
+
+fn read_summary_database(
+    root: &Path,
+    database: &Path,
+    parse: bool,
+) -> Result<(HashSet<String>, Vec<ParsedConversation>)> {
+    let mut connection = open_read_only(database)?;
+    if !parse {
+        return Ok((read_ids(&connection)?, Vec::new()));
+    }
+
+    let transaction = connection.transaction()?;
+    let rows = read_summaries(&transaction)?;
+    let chunks = read_chunks(&transaction)?;
+    let parents = read_parents(&transaction)?;
+    transaction.commit()?;
+
+    let mut source_files: Vec<_> = [database.to_path_buf(), sidecar(database, "-wal")]
+        .iter()
+        .filter_map(|path| source_file(path))
+        .collect();
+    source_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut ids = HashSet::with_capacity(rows.len());
+    let mut conversations = Vec::new();
+    for row in rows {
+        let parsed = build_conversation(
+            root,
+            &row,
+            chunks.get(&row.id).map(Vec::as_slice).unwrap_or_default(),
+            parents.get(&row.id).map(String::as_str),
+            &source_files,
+        );
+        if let Some((has_chunks, conversation)) = parsed {
+            conversations.push((row.id.clone(), has_chunks, conversation));
+        }
+        ids.insert(row.id);
+    }
+    Ok((ids, conversations))
+}
+
+fn read_summaries(connection: &Connection) -> Result<Vec<SummaryRow>> {
     let mut statement = connection
         .prepare(
             "SELECT conversation_id, title, preview, workspace_uris, parent_conversation_id,
@@ -193,7 +367,7 @@ fn parse_summary_database(root: &Path, database: &Path) -> Result<Vec<Conversati
              ORDER BY conversation_id",
         )
         .context("conversation_summaries layout not recognised")?;
-    let rows = statement
+    Ok(statement
         .query_map([], |row| {
             Ok(SummaryRow {
                 id: row.get(0)?,
@@ -205,30 +379,7 @@ fn parse_summary_database(root: &Path, database: &Path) -> Result<Vec<Conversati
                 last_user_input: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let chunks = read_chunks(&connection)?;
-    let parents = read_parents(&connection)?;
-    let mut source_files: Vec<_> = [database.to_path_buf(), sidecar(database, "-wal")]
-        .iter()
-        .filter_map(|path| source_file(path))
-        .collect();
-    source_files.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let mut conversations = Vec::new();
-    for row in rows {
-        let Some(conversation) = build_conversation(
-            root,
-            &row,
-            chunks.get(&row.id).map(Vec::as_slice).unwrap_or_default(),
-            parents.get(&row.id),
-            &source_files,
-        ) else {
-            continue;
-        };
-        conversations.push(conversation);
-    }
-    Ok(conversations)
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// `(chunk_index, user_body, agent_body)` per conversation, in chunk order.
@@ -240,6 +391,7 @@ fn read_chunks(connection: &Connection) -> Result<HashMap<String, Vec<(String, S
     let mut statement = connection.prepare(
         "SELECT conversation_id, user_body, agent_body FROM conversations_fts
          WHERE CAST(chunk_index AS INTEGER) >= 0
+           AND conversation_id IS NOT NULL AND conversation_id <> ''
          ORDER BY conversation_id, CAST(chunk_index AS INTEGER)",
     )?;
     let rows = statement.query_map([], |row| {
@@ -261,8 +413,11 @@ fn read_parents(connection: &Connection) -> Result<HashMap<String, String>> {
     if !table_exists(connection, "conversation_parents")? {
         return Ok(parents);
     }
-    let mut statement =
-        connection.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
+    let mut statement = connection.prepare(
+        "SELECT conversation_id, parent_id FROM conversation_parents
+         WHERE conversation_id IS NOT NULL AND conversation_id <> ''
+           AND parent_id IS NOT NULL AND trim(parent_id) <> ''",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -277,9 +432,9 @@ fn build_conversation(
     root: &Path,
     row: &SummaryRow,
     chunks: &[(String, String)],
-    parent_from_table: Option<&String>,
+    parent_from_table: Option<&str>,
     source_files: &[crate::model::SourceFile],
-) -> Option<Conversation> {
+) -> Option<(bool, Conversation)> {
     let title = Some(row.title.trim())
         .filter(|title| !title.is_empty())
         .map(|title| crate::model::truncate_title(title, 100));
@@ -292,7 +447,8 @@ fn build_conversation(
         push_message(&mut messages, Role::User, user);
         push_message(&mut messages, Role::Assistant, agent);
     }
-    if messages.is_empty() {
+    let has_chunks = !messages.is_empty();
+    if !has_chunks {
         match (preview, title.as_deref()) {
             (Some(preview), _) => push_message(&mut messages, Role::User, preview),
             (None, Some(title)) => push_message(&mut messages, Role::System, title),
@@ -313,10 +469,12 @@ fn build_conversation(
         .into_iter()
         .flatten()
         .min();
-    let parent = Some(row.parent.trim())
-        .filter(|parent| !parent.is_empty())
-        .map(str::to_owned)
-        .or_else(|| parent_from_table.cloned());
+    let parent = [Some(row.parent.as_str()), parent_from_table]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|parent| !parent.is_empty() && *parent != row.id)
+        .map(str::to_owned);
 
     let mut conversation = Conversation {
         agent: Agent::Antigravity,
@@ -345,7 +503,7 @@ fn build_conversation(
         },
     };
     conversation.source_fingerprint = fingerprint(&conversation);
-    Some(conversation)
+    Some((has_chunks, conversation))
 }
 
 fn push_message(messages: &mut Vec<Message>, role: Role, content: &str) {
@@ -386,7 +544,15 @@ fn workspace(uris: &str) -> Option<PathBuf> {
     let uris: Vec<String> = serde_json::from_str(uris).ok()?;
     uris.iter()
         .filter_map(|uri| uri.strip_prefix("file://"))
-        .find(|path| !path.ends_with("/userdata/attachments"))
+        .map(|path| path.strip_prefix("localhost").unwrap_or(path))
+        .filter(|path| path.starts_with('/'))
+        .filter_map(|path| percent_decode_str(path).decode_utf8().ok())
+        .find(|path| {
+            !path
+                .trim_end_matches('/')
+                .ends_with("/userdata/attachments")
+        })
+        .as_deref()
         .map(PathBuf::from)
 }
 
@@ -419,6 +585,7 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     )
     .with_context(|| format!("Failed to open {}", path.display()))?;
     connection.busy_timeout(std::time::Duration::from_secs(2))?;
+    connection.pragma_update(None, "query_only", true)?;
     Ok(connection)
 }
 
@@ -448,7 +615,7 @@ mod tests {
                 .execute_batch(
                     "CREATE VIRTUAL TABLE conversations_fts USING fts5(
                         conversation_id UNINDEXED, chunk_index UNINDEXED, title, user_body, agent_body);
-                     CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);",
+                     CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT);",
                 )
                 .unwrap();
         }
@@ -458,7 +625,19 @@ mod tests {
     fn connector_for(home: &Path) -> AntigravityConnector {
         AntigravityConnector {
             home_dir: Some(home.to_path_buf()),
+            s2code_home: None,
+            sources: Mutex::default(),
         }
+    }
+
+    fn insert_summary(db: &Connection, id: &str) {
+        db.execute(
+            "INSERT INTO conversation_summaries
+             (conversation_id, title, last_modified_time, workspace_uris, last_user_input_time)
+             VALUES (?1, 'Summary title', '', '[]', '')",
+            [id],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -512,19 +691,23 @@ mod tests {
         let db = summary_db(&root, true);
         db.execute_batch(
             r#"INSERT INTO conversation_summaries VALUES
-              ('c1','Network test','hello',2,'2026-11-15 08:01:37+00:00','[]','', '2026-11-15 08:00:00+00:00');
-              INSERT INTO conversations_fts (conversation_id, chunk_index, title, user_body, agent_body) VALUES
-              ('c1','-1','Network test','',''),
-              ('c1','1','','second question','second answer'),
-              ('c1','0','','first question','first answer');
-              INSERT INTO conversation_parents VALUES ('c1','root-conv');"#,
+              ('c1','Network test','hello',2,'2026-11-15 08:01:37+00:00','[]',' c1 ', '2026-11-15 08:00:00+00:00'),
+              ('c2','Another session','',1,'2026-11-15 08:01:37+00:00','[]','', '2026-11-15 08:00:00+00:00'),
+              ('c3','Self parent','',1,'2026-11-15 08:01:37+00:00','[]','', '2026-11-15 08:00:00+00:00');
+               INSERT INTO conversations_fts (conversation_id, chunk_index, title, user_body, agent_body) VALUES
+               (NULL,'0','','invalid',''), ('','0','','invalid',''),
+               ('c1','-1','Network test','',''),
+               ('c1','1','','second question','second answer'),
+               ('c1','0','','first question','first answer');
+               INSERT INTO conversation_parents VALUES
+               ('c1',' root-conv '), ('c2','   '), ('c3','c3'), ('orphan',NULL), (NULL,'invalid'), ('','invalid');"#,
         )
         .unwrap();
         drop(db);
 
         let connector = connector_for(home.path());
         let conversations = connector.scan(&[root], None).unwrap().conversations;
-        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations.len(), 3);
         let texts: Vec<_> = conversations[0]
             .messages
             .iter()
@@ -543,6 +726,117 @@ mod tests {
             conversations[0].metadata.parent_external_id.as_deref(),
             Some("root-conv")
         );
+        for conversation in &conversations[1..] {
+            assert_eq!(
+                conversation.metadata.logical_session_id,
+                conversation.external_id
+            );
+            assert_eq!(
+                conversation.metadata.record_kind.as_deref(),
+                Some("top_level")
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_decodes_local_file_uris_and_skips_attachments() {
+        for (uris, expected) in [
+            (
+                r#"["file://localhost/repo/My%20Project/caf%C3%A9"]"#,
+                Some("/repo/My Project/café"),
+            ),
+            (
+                r#"["file:///s2/userdata/attachments/", "file:///a+b"]"#,
+                Some("/a+b"),
+            ),
+            (r#"["file:///s2/userdata/%61ttachments//"]"#, None),
+            (
+                r#"["file://elsewhere/repo","file:///%FF","file:///"]"#,
+                Some("/"),
+            ),
+        ] {
+            assert_eq!(workspace(uris), expected.map(PathBuf::from));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_profile_is_uncertain_beside_a_healthy_profile() {
+        let home = TempDir::new().unwrap();
+        let healthy = home.path().join(".gemini/antigravity");
+        let unreadable = home.path().join(".gemini/antigravity-ide");
+        insert_summary(&summary_db(&healthy, false), "healthy");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        // ELOOP is a metadata failure even when tests run as root.
+        std::os::unix::fs::symlink(SUMMARY_DB, unreadable.join(SUMMARY_DB)).unwrap();
+
+        let connector = connector_for(home.path());
+        let scan = connector.scan(&connector.default_roots(), None).unwrap();
+        assert!(!scan.complete);
+        assert_eq!(scan.len(), 1);
+        let path = database_source_path(&unreadable, Agent::Antigravity, "uncertain");
+        assert!(connector.source_exists(&path).is_err());
+        assert!(connector.source_exists(&scan[0].source_path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_aliases_and_summary_ties_keep_the_first_root() {
+        let home = TempDir::new().unwrap();
+        let first = home.path().join("first");
+        let second = home.path().join("second");
+        let alias = home.path().join("alias");
+        insert_summary(&summary_db(&first, false), "shared");
+        insert_summary(&summary_db(&second, false), "shared");
+        std::fs::create_dir_all(&alias).unwrap();
+        std::os::unix::fs::symlink(first.join(SUMMARY_DB), alias.join(SUMMARY_DB)).unwrap();
+
+        let connector = connector_for(home.path());
+        let scan = connector
+            .scan(&[first.clone(), second, alias.clone()], None)
+            .unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.len(), 1);
+        assert_eq!(
+            scan[0].source_path,
+            database_source_path(&first, Agent::Antigravity, "shared")
+        );
+        assert!(
+            !connector
+                .source_exists(&database_source_path(&alias, Agent::Antigravity, "shared"))
+                .unwrap()
+        );
+        assert_eq!(connector.sources.lock().unwrap().ids.len(), 2);
+    }
+
+    #[test]
+    fn incremental_scan_skips_old_database_until_its_wal_changes() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let db = summary_db(&root, false);
+        let database = root.join(SUMMARY_DB);
+        let old_time =
+            FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        let since = Some(20_000);
+        File::open(&database).unwrap().set_times(old_time).unwrap();
+
+        let connector = connector_for(home.path());
+        let roots = [root];
+        assert!(!sidecar(&database, "-wal").exists());
+        let scan = connector.scan(&roots, since).unwrap();
+        assert!(scan.complete);
+        assert!(scan.is_empty());
+
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        insert_summary(&db, "wal");
+        File::open(&database).unwrap().set_times(old_time).unwrap();
+        let scan = connector.scan(&roots, since).unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].external_id.as_deref(), Some("wal"));
     }
 
     #[test]
