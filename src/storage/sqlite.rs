@@ -1829,7 +1829,7 @@ mod tests {
         let id = storage.upsert_conversation(&conv).unwrap().conversation_id;
         assert_eq!(
             storage.get_conversation(id).unwrap().unwrap().links,
-            [old.clone()]
+            std::slice::from_ref(&old)
         );
 
         storage
