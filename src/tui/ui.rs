@@ -300,6 +300,10 @@ fn draw_detail_pane(f: &mut Frame, app: &App, area: Rect) {
             ])]);
         }
 
+        if let Some(label) = result.match_label() {
+            text.extend([Line::from(Span::styled(label, Style::default().fg(C_META)))]);
+        }
+
         if let Some(ref workspace) = result.workspace {
             // Truncate long workspace paths
             let display_workspace = if workspace.len() > 55 {

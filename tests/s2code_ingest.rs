@@ -313,6 +313,115 @@ fn shared_fixture_indexes_redacted_into_sqlite_tantivy_and_view() {
 }
 
 #[test]
+fn provider_matches_use_the_thread_title_and_keep_the_provider_view_id() {
+    let fixture = Fixture::new();
+    let native_id = "019a0000-0000-7000-8000-0000000000c3";
+    let mut header: Value =
+        serde_json::from_str(&valid_header("thread-r5", "Thread title")).unwrap();
+    header["providerThreads"] = serde_json::json!([{
+        "providerThreadId": "provider-ref",
+        "driver": "codex",
+        "nativeId": native_id
+    }]);
+    write_zstd(
+        &fixture.transcripts.join("thread.jsonl.zst"),
+        &[&header.to_string(), &message("thread only")],
+    );
+
+    let codex_home = fixture.home.join(".codex");
+    let sessions = codex_home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"{native_id}","cwd":"/fixture/project"}}}}
+{{"type":"event_msg","timestamp":"2026-01-05T10:00:01.000Z","payload":{{"type":"user_message","message":"providerneedle unique body"}}}}
+"#
+    );
+    std::fs::write(sessions.join("rollout-2026-01-05.jsonl"), rollout).unwrap();
+    let output = fixture
+        .command()
+        .env("CODEX_HOME", codex_home)
+        .args(["index", "--full"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let search = |flags: &[&str]| {
+        let output = fixture
+            .command()
+            .args(["--no-auto-index", "search", "providerneedle", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let connection = fixture.connection();
+    let lookup_id = |external_id: &str| {
+        connection
+            .query_row(
+                "SELECT id FROM conversations WHERE external_id = ?",
+                [external_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let grouped = search(&[]);
+    assert_eq!(grouped["total_hits"], 1);
+    let hit = &grouped["hits"][0];
+    assert_eq!(hit["title"], "Thread title");
+    assert_eq!(hit["id"], lookup_id(native_id));
+    assert_eq!(
+        hit["snippet"],
+        "[user] <mark>providerneedle</mark> unique body"
+    );
+    assert_eq!(hit["matched_agent"], "codex");
+    assert_eq!(hit["matched_external_id"], native_id);
+    assert_eq!(hit["s2code_thread_id"], "thread-r5");
+    assert_eq!(hit["s2code_conversation_id"], lookup_id("thread-r5"));
+    assert_eq!(
+        hit["provider_links"],
+        serde_json::json!([{"agent": "codex", "external_id": native_id}])
+    );
+
+    let raw = search(&["--no-group"]);
+    assert_eq!(raw["total_hits"], 1);
+    assert_ne!(raw["hits"][0]["title"], "Thread title");
+    let agent_filtered = search(&["--agent", "codex"]);
+    for output in [&raw, &agent_filtered] {
+        let hit = &output["hits"][0];
+        assert_eq!(hit["id"], lookup_id(native_id));
+        assert_eq!(hit["title"], raw["hits"][0]["title"]);
+        for key in [
+            "matched_agent",
+            "matched_external_id",
+            "s2code_thread_id",
+            "s2code_conversation_id",
+            "provider_links",
+        ] {
+            assert!(hit.get(key).is_none(), "{key}");
+        }
+    }
+
+    let output = fixture
+        .command()
+        .args(["--no-auto-index", "search", "providerneedle"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("matched in codex {native_id}"))
+    );
+}
+
+#[test]
 fn invalid_replacements_keep_the_last_good_indexed_row() {
     let fixture = Fixture::new();
     let path = fixture.transcripts.join("thread.jsonl.zst");

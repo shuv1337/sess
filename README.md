@@ -49,6 +49,12 @@ Use the command help for the complete, generated interface:
 `search` accepts agent, workspace, date, pagination, and ranking filters. Use
 `--semantic` on a search to combine keyword results with embeddings when they
 are available. `view` accepts either a conversation ID or its source path.
+Search groups unambiguous links between s2code threads and provider transcripts
+before applying `--offset` and `--limit`. A provider match shows the thread title
+when the thread is in scope, while the result ID still opens the matching
+transcript. `--agent` and `--no-group` disable grouping. The JSON `total_hits`
+is the ungrouped Tantivy keyword count, including in hybrid mode.
+
 `sources` lists every transcript file and SQLite store each connector would
 read (with size, mtime and, for SQLite, the `-wal` mtime) without parsing
 anything or touching the index; it is the input for archive transfer lists.

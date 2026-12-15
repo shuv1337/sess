@@ -12,8 +12,8 @@ use rusqlite::{
 use rusqlite::types::Value as SqliteValue;
 
 use crate::model::{
-    Agent, Conversation, ConversationLink, ConversationMetadata, Message, Role, SourceFile,
-    UsageGrain, UsageMetadata, UsageRecord,
+    Agent, Conversation, ConversationLink, ConversationMetadata, Message, Role,
+    S2CODE_PROVIDER_LINK_KIND, SourceFile, UsageGrain, UsageMetadata, UsageRecord,
 };
 use crate::usage::{SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
@@ -280,6 +280,16 @@ pub struct StoredUsageTextUpdate {
     pub id: i64,
     pub task: Option<String>,
     pub billing_base_url: Option<String>,
+}
+
+pub struct LinkedSearchOwner {
+    pub conversation_id: i64,
+    pub thread_id: Option<String>,
+    pub title: Option<String>,
+    pub workspace: Option<String>,
+    pub started_at: Option<i64>,
+    pub provider_external_id: String,
+    pub provider_links: Vec<ConversationLink>,
 }
 
 /// SQLite storage backend
@@ -762,6 +772,73 @@ impl Storage {
             matches.entry(key).or_default().push(id);
         }
         Ok(matches)
+    }
+
+    /// Resolve hit IDs to unique s2code owners and load their outgoing links.
+    /// Combine the claimant, provider-ID and outgoing-link lookups in one
+    /// statement so each window sees a single snapshot, including duplicates
+    /// outside the hit window or query scope.
+    pub fn linked_search_owners(&self, hit_ids: &[i64]) -> Result<HashMap<i64, LinkedSearchOwner>> {
+        let mut owners = HashMap::new();
+        if hit_ids.is_empty() || !self.has_conversation_links {
+            return Ok(owners);
+        }
+
+        // Start from the small hit window. SQLite otherwise may start from
+        // link_kind and scan every provider link before checking the hit IDs.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH matched AS MATERIALIZED (
+                SELECT provider.id, provider.external_id, owner.id AS owner_id,
+                       owner.external_id AS thread_id, owner.title, owner.workspace, owner.started_at
+                FROM json_each(?1) AS hit
+                CROSS JOIN conversations AS provider ON provider.id = hit.value
+                CROSS JOIN conversation_links AS claim
+                  ON claim.link_kind = ?2
+                 AND claim.agent = provider.agent
+                 AND claim.external_id = provider.external_id
+                CROSS JOIN conversations AS owner ON owner.id = claim.conversation_id
+                WHERE provider.agent != 's2code' AND owner.agent = 's2code'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversations AS duplicate
+                      WHERE duplicate.agent = provider.agent
+                        AND duplicate.external_id = provider.external_id
+                        AND duplicate.id != provider.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_links AS rival
+                      JOIN conversations AS claimant ON claimant.id = rival.conversation_id
+                      WHERE rival.link_kind = claim.link_kind AND rival.agent = claim.agent
+                        AND rival.external_id = claim.external_id AND claimant.agent = 's2code'
+                        AND claimant.id != owner.id
+                  )
+             )
+             SELECT matched.id, link.link_kind, link.agent, link.external_id,
+                    matched.owner_id, matched.thread_id, matched.title, matched.workspace,
+                    matched.started_at, matched.external_id
+             FROM matched
+             CROSS JOIN conversation_links AS link ON link.conversation_id = matched.owner_id
+                                                  AND link.link_kind = ?2
+             ORDER BY link.agent, link.external_id",
+        )?;
+        let ids = serde_json::to_string(hit_ids)?;
+        let mut rows = stmt.query(rusqlite::params![ids, S2CODE_PROVIDER_LINK_KIND])?;
+        while let Some(row) = rows.next()? {
+            use std::collections::hash_map::Entry;
+            let owner = match owners.entry(row.get(0)?) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(LinkedSearchOwner {
+                    conversation_id: row.get(4)?,
+                    thread_id: row.get(5)?,
+                    title: row.get(6)?,
+                    workspace: row.get(7)?,
+                    started_at: row.get(8)?,
+                    provider_external_id: row.get(9)?,
+                    provider_links: Vec::new(),
+                }),
+            };
+            owner.provider_links.push(read_conversation_link(row)?);
+        }
+        Ok(owners)
     }
 
     /// Get all conversations (for rebuilding Tantivy index)

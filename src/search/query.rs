@@ -1,16 +1,19 @@
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::time::Instant;
 
 use anyhow::Result;
 use tantivy::{
-    Order, Term,
+    Order, Searcher, Term,
     collector::{Count, TopDocs},
     query::{AllQuery, BooleanQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery},
     schema::{IndexRecordOption, Value as TantivyValue},
 };
 
-use crate::model::Agent;
+use crate::model::{Agent, ConversationLink};
+use crate::scope::path_is_within;
 use crate::search::index::TantivyIndex;
+use crate::storage::{Storage, sqlite::LinkedSearchOwner};
 
 /// Ranking mode for search results
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,18 +106,56 @@ pub struct SearchResult {
     pub created_at: Option<i64>,
     pub score: f32,
     pub snippet: Option<String>,
+    pub linked_thread: Option<LinkedThread>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkedThread {
+    pub conversation_id: i64,
+    pub thread_id: Option<String>,
+    pub matched_external_id: Option<String>,
+    pub provider_links: Vec<ConversationLink>,
+}
+
+impl SearchResult {
+    pub fn matched_provider(&self) -> Option<(Agent, &str)> {
+        Some((
+            self.agent,
+            self.linked_thread
+                .as_ref()?
+                .matched_external_id
+                .as_deref()?,
+        ))
+    }
+
+    pub fn match_label(&self) -> Option<String> {
+        let (agent, id) = self.matched_provider()?;
+        Some(format!("matched in {} {id}", agent.slug()))
+    }
 }
 
 /// Search results
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     pub hits: Vec<SearchResult>,
+    /// Ungrouped Tantivy match count, including for hybrid search.
     pub total_hits: usize,
     pub query_time_ms: u64,
 }
 
-/// Execute a search query
+/// Execute a keyword search without linked transcript metadata.
 pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResults> {
+    execute_ranked(query, index, None, &[])
+}
+
+/// Rank keyword matches, optionally apply semantic boosts, and group linked hits
+/// when storage is available and the query spans agents.
+pub fn execute_ranked(
+    query: &SearchQuery,
+    index: &TantivyIndex,
+    storage: Option<&Storage>,
+    semantic_results: &[(i64, f32)],
+) -> Result<SearchResults> {
     let start = Instant::now();
     let searcher = index.reader().searcher();
 
@@ -124,10 +165,6 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_content = schema.get_field("content")?;
-    let field_preview = schema.get_field("preview")?;
-    let field_created_at = schema.get_field("created_at")?;
-    let field_conv_db_id = schema.get_field("conv_db_id")?;
-    let field_source_path = schema.get_field("source_path")?;
 
     let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
 
@@ -174,8 +211,67 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
         Box::new(BooleanQuery::new(subqueries))
     };
 
-    // Execute search
     let total_hits = searcher.search(&final_query, &Count)?;
+    let grouping_storage = storage.filter(|_| query.agent_filter.is_none());
+    let page_end = query.offset.saturating_add(query.limit);
+    let (initial_window, max_window) = if grouping_storage.is_some() {
+        (
+            page_end.saturating_mul(3).max(60),
+            page_end.saturating_mul(10).max(2000),
+        )
+    } else {
+        (page_end, page_end)
+    };
+    let max_window = max_window.min(total_hits);
+    let mut window = initial_window.min(max_window);
+    let mut hits = Vec::new();
+
+    if query.limit > 0 && window > 0 {
+        loop {
+            hits = collect_hits(query, &searcher, final_query.as_ref(), window)?;
+            if !semantic_results.is_empty() {
+                hits = rrf_fusion(&hits, semantic_results, query.rrf_k, window);
+            }
+            if let Some(storage) = grouping_storage {
+                hits = group_hits(query, storage, hits)?;
+            }
+            if hits.len() >= page_end || window == max_window {
+                break;
+            }
+            window = window.saturating_mul(2).min(max_window);
+        }
+    }
+
+    let hits = hits
+        .into_iter()
+        .skip(query.offset)
+        .take(query.limit)
+        .map(|mut hit| {
+            hit.snippet = generate_snippet(&hit.preview, &query.text);
+            hit
+        })
+        .collect();
+    Ok(SearchResults {
+        hits,
+        total_hits,
+        query_time_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn collect_hits(
+    query: &SearchQuery,
+    searcher: &Searcher,
+    final_query: &dyn Query,
+    window: usize,
+) -> Result<Vec<SearchResult>> {
+    let schema = searcher.schema();
+    let field_agent = schema.get_field("agent")?;
+    let field_workspace = schema.get_field("workspace")?;
+    let field_title = schema.get_field("title")?;
+    let field_preview = schema.get_field("preview")?;
+    let field_created_at = schema.get_field("created_at")?;
+    let field_conv_db_id = schema.get_field("conv_db_id")?;
+    let field_source_path = schema.get_field("source_path")?;
 
     // When the user has no free-text query, BM25 scores carry no useful signal
     // (AllQuery / pure filter queries return uniform scores), so TopDocs picks
@@ -200,12 +296,12 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
     let mut score_sorted_docs: Vec<(f32, tantivy::DocAddress)> = Vec::new();
 
     if sort_by_date {
-        let collector = TopDocs::with_limit(query.limit + query.offset)
+        let collector = TopDocs::with_limit(window)
             .order_by_fast_field::<i64>("created_at", date_order.clone());
-        date_sorted_docs = searcher.search(&final_query, &collector)?;
+        date_sorted_docs = searcher.search(final_query, &collector)?;
     } else {
-        let collector = TopDocs::with_limit(query.limit + query.offset);
-        score_sorted_docs = searcher.search(&final_query, &collector)?;
+        let collector = TopDocs::with_limit(window);
+        score_sorted_docs = searcher.search(final_query, &collector)?;
     }
 
     let mut hits = Vec::new();
@@ -221,7 +317,7 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
         Box::new(score_sorted_docs.into_iter())
     };
 
-    for (score, doc_address) in doc_iter.skip(query.offset) {
+    for (score, doc_address) in doc_iter {
         let doc: tantivy::TantivyDocument = searcher.doc(doc_address)?;
 
         let conv_id: i64 = doc
@@ -279,9 +375,6 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
         let recency = calculate_recency_score(created_at.unwrap_or(0));
         let blended_score = query.ranking.blend_scores(bm25_score, recency);
 
-        // Generate snippet
-        let snippet = generate_snippet(&preview, &query.text);
-
         hits.push(SearchResult {
             conversation_id: conv_id,
             agent,
@@ -291,7 +384,8 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
             preview,
             created_at,
             score: blended_score,
-            snippet,
+            snippet: None,
+            linked_thread: None,
         });
     }
 
@@ -307,13 +401,64 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
     }
 
-    let query_time_ms = start.elapsed().as_millis() as u64;
+    Ok(hits)
+}
 
-    Ok(SearchResults {
-        hits,
-        total_hits,
-        query_time_ms,
-    })
+fn group_hits(
+    query: &SearchQuery,
+    storage: &Storage,
+    hits: Vec<SearchResult>,
+) -> Result<Vec<SearchResult>> {
+    let hit_ids = hits
+        .iter()
+        .filter(|hit| hit.agent != Agent::S2Code)
+        .map(|hit| hit.conversation_id)
+        .collect::<Vec<_>>();
+    let mut owners = storage.linked_search_owners(&hit_ids)?;
+    owners.retain(|_, owner| owner_in_scope(query, owner));
+    let threads: HashMap<_, _> = owners
+        .values()
+        .map(|owner| (owner.conversation_id, owner))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut grouped = Vec::new();
+    // The hits are already ranked. The first hit for an owner supplies the
+    // score, view ID and preview whether it came from the thread or a provider.
+    for mut hit in hits {
+        let provider_owner = owners.get(&hit.conversation_id);
+        if let Some(owner) = provider_owner.or_else(|| threads.get(&hit.conversation_id).copied()) {
+            if !seen.insert(owner.conversation_id) {
+                continue;
+            }
+            let matched_external_id = provider_owner.map(|owner| {
+                hit.title.clone_from(&owner.title);
+                owner.provider_external_id.clone()
+            });
+            hit.linked_thread = Some(LinkedThread {
+                conversation_id: owner.conversation_id,
+                thread_id: owner.thread_id.clone(),
+                matched_external_id,
+                provider_links: owner.provider_links.clone(),
+            });
+        }
+        grouped.push(hit);
+    }
+    Ok(grouped)
+}
+
+fn owner_in_scope(query: &SearchQuery, owner: &LinkedSearchOwner) -> bool {
+    // Use the same empty-workspace and timestamp sentinel as Tantivy.
+    let workspace = owner.workspace.as_deref().unwrap_or("");
+    let created_at = owner.started_at.unwrap_or(0);
+    query
+        .workspace_filter
+        .as_deref()
+        .is_none_or(|exact| exact == workspace)
+        && query.scope_roots.as_ref().is_none_or(|roots| {
+            workspace.is_empty() || roots.iter().any(|root| path_is_within(workspace, root))
+        })
+        && query.since.is_none_or(|since| created_at >= since)
+        && query.until.is_none_or(|until| created_at <= until)
 }
 
 /// Build the project-scope filter: OR over every root's exact term and
@@ -346,10 +491,10 @@ fn scope_filter_query(
                 IndexRecordOption::Basic,
             )),
         ));
-        // Subtree prefix: ["<root>/", "<root>/\u{10FFFF}") — component
-        // boundary is enforced by the trailing slash.
+        // '/' immediately precedes '0' in byte order, so this range matches
+        // the full subtree prefix, including any valid Unicode suffix.
         let lower = Term::from_field_text(field_workspace, &format!("{root}/"));
-        let upper = Term::from_field_text(field_workspace, &format!("{root}/\u{10FFFF}"));
+        let upper = Term::from_field_text(field_workspace, &format!("{root}0"));
         clauses.push((
             Occur::Should,
             Box::new(RangeQuery::new_term_bounds(
@@ -490,8 +635,6 @@ pub fn rrf_fusion(
     k: u32,
     limit: usize,
 ) -> Vec<SearchResult> {
-    use std::collections::HashMap;
-
     let mut scores: HashMap<i64, f32> = HashMap::new();
     let mut result_map: HashMap<i64, SearchResult> = HashMap::new();
 
@@ -510,18 +653,18 @@ pub fn rrf_fusion(
 
     // Sort by RRF score
     let mut sorted: Vec<(i64, f32)> = scores.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // Build results
     sorted
         .into_iter()
-        .take(limit)
         .filter_map(|(conv_id, score)| {
             result_map.get_mut(&conv_id).map(|result| {
                 result.score = score;
                 result.clone()
             })
         })
+        .take(limit)
         .collect()
 }
 
@@ -543,6 +686,7 @@ mod tests {
             created_at: Some(1705312800000 + id * 1000),
             score,
             snippet: None,
+            linked_thread: None,
         }
     }
 
