@@ -553,9 +553,8 @@ pub const S2CODE_PROVIDER_LINK_KIND: &str = "s2code_provider";
 /// Resolve an s2code native ref to the exact ID used for provider lookup.
 #[allow(dead_code, reason = "Consumed by the s2code connector")]
 pub fn normalize_native_id(driver: &str, native_id: Option<&str>) -> Option<ConversationLink> {
-    let native_id = native_id?;
-    let trimmed = native_id.trim();
-    if trimmed.is_empty() || trimmed.starts_with("pending:") {
+    let native_id = native_id?.trim();
+    if native_id.is_empty() || native_id.starts_with("pending:") {
         return None;
     }
 
@@ -572,10 +571,9 @@ pub fn normalize_native_id(driver: &str, native_id: Option<&str>) -> Option<Conv
         "antigravity" => (Agent::Antigravity, uuid_ref(native_id)?),
         "pi" => {
             let file_name = native_id.rsplit(['/', '\\']).next()?;
-            (
-                Agent::PiAgent,
-                pi_session_id_from_path(Path::new(file_name))?,
-            )
+            let stem = Path::new(file_name).file_stem()?.to_str()?;
+            let (_, id) = stem.rsplit_once('_')?;
+            (Agent::PiAgent, uuid_ref(id)?)
         }
         "cursor" => (Agent::Cursor, cursor_chat_id(native_id)),
         _ => return None,
@@ -966,6 +964,8 @@ mod tests {
             assert_eq!(link.link_kind, S2CODE_PROVIDER_LINK_KIND);
             assert_eq!(link.agent, agent);
             assert_eq!(link.external_id, external_id);
+            let padded = format!(" {native_id} ");
+            assert_eq!(normalize_native_id(driver, Some(&padded)), Some(link));
         }
     }
 
@@ -980,8 +980,10 @@ mod tests {
             ("cursor", Some("pending:123")),
             ("cursor", Some(" \tpending:123")),
             ("cursor", Some("agent-")),
+            ("cursor", Some("agent-chat 123")),
             ("opencode", Some("not-session")),
             ("opencode", Some("ses_")),
+            ("opencode", Some("ses_Ab C")),
             ("codex", Some("not-a-uuid")),
             ("claudeAgent", Some("not-a-uuid")),
             ("antigravity", Some("not-a-uuid")),
@@ -989,9 +991,18 @@ mod tests {
                 "pi",
                 Some("/sessions/2026-01-01T00-00-00Z_not-a-uuid.jsonl"),
             ),
+            ("pi", Some("/sessions/plain.jsonl")),
         ] {
             assert_eq!(normalize_native_id(driver, native_id), None);
         }
+    }
+
+    #[test]
+    fn s2code_pi_ref_requires_a_delimiter_but_connector_accepts_a_bare_uuid() {
+        let uuid = "019B766D-D800-7000-8000-123456789ABC";
+        let bare = format!("/sessions/{uuid}.jsonl");
+        assert_eq!(normalize_native_id("pi", Some(&bare)), None);
+        assert_eq!(pi_session_id_from_path(Path::new(&bare)), Some(uuid));
     }
 
     fn make_conv(messages: Vec<Message>) -> Conversation {
