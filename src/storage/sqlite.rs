@@ -224,6 +224,33 @@ pub struct UpsertOutcome {
     pub inserted: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredMessageText {
+    pub id: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredConversationText {
+    pub id: i64,
+    pub title: Option<String>,
+    pub messages: Vec<StoredMessageText>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredMessageTextUpdate {
+    pub id: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredConversationTextUpdate {
+    pub id: i64,
+    pub title: Option<String>,
+    pub title_changed: bool,
+    pub messages: Vec<StoredMessageTextUpdate>,
+}
+
 /// SQLite storage backend
 pub struct Storage {
     conn: Connection,
@@ -671,6 +698,79 @@ impl Storage {
         }
 
         Ok(results)
+    }
+
+    /// Read one stable ID-ordered batch of stored free text for redaction.
+    pub fn stored_text_batch_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredConversationText>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title FROM conversations WHERE id > ? ORDER BY id LIMIT ?")?;
+        let rows = stmt
+            .query_map(rusqlite::params![after_id, limit as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut conversations = Vec::with_capacity(rows.len());
+        for (id, title) in rows {
+            let mut messages_stmt = self.conn.prepare(
+                "SELECT id, content FROM messages WHERE conversation_id = ? ORDER BY idx, id",
+            )?;
+            let messages = messages_stmt
+                .query_map([id], |row| {
+                    Ok(StoredMessageText {
+                        id: row.get(0)?,
+                        content: row.get(1)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            conversations.push(StoredConversationText {
+                id,
+                title,
+                messages,
+            });
+        }
+        Ok(conversations)
+    }
+
+    /// Apply one redaction batch atomically and invalidate derived embeddings.
+    pub fn apply_stored_text_updates(
+        &mut self,
+        updates: &[StoredConversationTextUpdate],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.transaction()?;
+        for update in updates {
+            if update.title_changed {
+                tx.execute(
+                    "UPDATE conversations SET title = ? WHERE id = ?",
+                    rusqlite::params![update.title.as_deref(), update.id],
+                )?;
+            }
+            for message in &update.messages {
+                let content_hash = blake3::hash(message.content.as_bytes())
+                    .to_hex()
+                    .to_string();
+                tx.execute(
+                    "UPDATE messages SET content = ?, content_hash = ? WHERE id = ? AND conversation_id = ?",
+                    rusqlite::params![message.content, content_hash, message.id, update.id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM embeddings WHERE conversation_id = ?",
+                [update.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Get normalized provider usage for a conversation.
