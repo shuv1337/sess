@@ -20,7 +20,7 @@ use crate::model::{
     UsageMetadata, UsageRecord, source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "7";
+const PARSER_REVISION: &str = "8";
 const RECOVER_ORPHANS_ENV: &str = "SESS_OPENCODE_RECOVER_ORPHANS";
 const OPENCODE_EVENT_TOKEN_SEMANTICS: &str = "opencode.non-overlapping-components.v1";
 const OPENCODE_SESSION_TOKEN_SEMANTICS: &str = "opencode.session-aggregate.v1";
@@ -2253,12 +2253,7 @@ fn derive_title(messages: &[Message]) -> Option<String> {
     messages
         .iter()
         .find(|message| message.role == Role::User)
-        .map(|message| {
-            crate::model::truncate_title(
-                message.content.lines().next().unwrap_or(&message.content),
-                100,
-            )
-        })
+        .map(|message| message.content.clone())
 }
 
 fn database_fingerprint(

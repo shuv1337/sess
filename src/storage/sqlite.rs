@@ -127,6 +127,10 @@ fn migration_table_exists(conn: &Connection) -> Result<bool> {
 }
 
 fn ensure_supported_schema_version(conn: &Connection) -> Result<()> {
+    ensure_supported_schema_version_max(conn, latest_supported_schema_version())
+}
+
+fn ensure_supported_schema_version_max(conn: &Connection, max_supported: u32) -> Result<()> {
     if !migration_table_exists(conn)? {
         return Ok(());
     }
@@ -136,7 +140,7 @@ fn ensure_supported_schema_version(conn: &Connection) -> Result<()> {
             row.get(0)
         })?;
     if let Some(version) = version {
-        let supported = i64::from(latest_supported_schema_version());
+        let supported = i64::from(max_supported);
         if version > supported {
             anyhow::bail!(
                 "Database schema version {version} is newer than this sess build supports ({supported})"
@@ -198,6 +202,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "usage_provenance",
         sql: include_str!("migrations/004_usage_provenance.sql"),
     },
+    Migration {
+        version: 5,
+        name: "redaction_compatibility_fence",
+        sql: include_str!("migrations/005_redaction_fence.sql"),
+    },
 ];
 
 /// Storage statistics
@@ -235,6 +244,14 @@ pub struct StoredConversationText {
     pub id: i64,
     pub title: Option<String>,
     pub messages: Vec<StoredMessageText>,
+    pub usage: Vec<StoredUsageText>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredUsageText {
+    pub id: i64,
+    pub task: Option<String>,
+    pub billing_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +266,14 @@ pub struct StoredConversationTextUpdate {
     pub title: Option<String>,
     pub title_changed: bool,
     pub messages: Vec<StoredMessageTextUpdate>,
+    pub usage: Vec<StoredUsageTextUpdate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredUsageTextUpdate {
+    pub id: i64,
+    pub task: Option<String>,
+    pub billing_base_url: Option<String>,
 }
 
 /// SQLite storage backend
@@ -507,6 +532,7 @@ impl Storage {
                 // Delete old messages
                 tx.execute("DELETE FROM messages WHERE conversation_id = ?", [id])?;
                 tx.execute("DELETE FROM usage_events WHERE conversation_id = ?", [id])?;
+                tx.execute("DELETE FROM embeddings WHERE conversation_id = ?", [id])?;
 
                 // Insert new messages
                 insert_messages(&tx, id, &conv.messages)?;
@@ -729,10 +755,24 @@ impl Storage {
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut usage_stmt = self.conn.prepare(
+                "SELECT id, task, billing_base_url FROM usage_events
+                 WHERE conversation_id = ? ORDER BY idx, id",
+            )?;
+            let usage = usage_stmt
+                .query_map([id], |row| {
+                    Ok(StoredUsageText {
+                        id: row.get(0)?,
+                        task: row.get(1)?,
+                        billing_base_url: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             conversations.push(StoredConversationText {
                 id,
                 title,
                 messages,
+                usage,
             });
         }
         Ok(conversations)
@@ -764,6 +804,18 @@ impl Storage {
                     rusqlite::params![message.content, content_hash, message.id, update.id],
                 )?;
             }
+            for usage in &update.usage {
+                tx.execute(
+                    "UPDATE usage_events SET task = ?, billing_base_url = ?
+                     WHERE id = ? AND conversation_id = ?",
+                    rusqlite::params![
+                        usage.task.as_deref(),
+                        usage.billing_base_url.as_deref(),
+                        usage.id,
+                        update.id,
+                    ],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM embeddings WHERE conversation_id = ?",
                 [update.id],
@@ -771,6 +823,10 @@ impl Storage {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn delete_all_embeddings(&mut self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM embeddings", [])?)
     }
 
     /// Get normalized provider usage for a conversation.
@@ -1780,7 +1836,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 4);
+        assert_eq!(latest, 5);
     }
 
     #[test]
@@ -1854,7 +1910,7 @@ mod tests {
         let connection = create_v3_database(temp_file.path());
         connection
             .execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, 0)",
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, 0)",
                 [],
             )
             .unwrap();
@@ -1864,12 +1920,12 @@ mod tests {
             Ok(_) => panic!("future schema must be rejected"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("schema version 5 is newer"));
+        assert!(format!("{error:#}").contains("schema version 6 is newer"));
         let read_only_error = match Storage::open_read_only(temp_file.path()) {
             Ok(_) => panic!("future schema must be rejected read-only"),
             Err(error) => error,
         };
-        assert!(format!("{read_only_error:#}").contains("schema version 5 is newer"));
+        assert!(format!("{read_only_error:#}").contains("schema version 6 is newer"));
 
         let connection = Connection::open_with_flags(
             temp_file.path(),
@@ -1885,6 +1941,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v4_columns, 0);
+    }
+
+    #[test]
+    fn v4_reader_rejects_database_with_redaction_fence() {
+        let temp_file = NamedTempFile::new().unwrap();
+        drop(Storage::new(temp_file.path()).unwrap());
+        let connection = Connection::open(temp_file.path()).unwrap();
+        let error = ensure_supported_schema_version_max(&connection, 4).unwrap_err();
+        assert!(format!("{error:#}").contains("schema version 5 is newer"));
     }
 
     #[test]
@@ -1970,15 +2035,15 @@ mod tests {
         }
 
         let storage = Storage::new(&path).unwrap();
-        let v4_markers: i64 = storage
+        let v5_markers: i64 = storage
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 4",
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(v4_markers, 1);
+        assert_eq!(v5_markers, 1);
     }
 
     #[test]
@@ -2018,6 +2083,26 @@ mod tests {
         let retrieved = storage.get_embedding(outcome.conversation_id).unwrap();
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap(), embedding);
+    }
+
+    #[test]
+    fn changed_fingerprint_invalidates_embedding() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut conversation = create_test_conversation();
+        let outcome = storage.upsert_conversation(&conversation).unwrap();
+        storage
+            .store_embedding(outcome.conversation_id, &[0.1, 0.2])
+            .unwrap();
+
+        conversation.source_fingerprint = "changed".to_string();
+        storage.upsert_conversation(&conversation).unwrap();
+        assert!(
+            storage
+                .get_embedding(outcome.conversation_id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::model::{
     source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "3";
+const PARSER_REVISION: &str = "4";
 
 pub struct ClaudeCodeConnector {
     home_dir: Option<PathBuf>,
@@ -372,11 +372,10 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
     // Sort messages by index (they should already be in order)
     messages.sort_by_key(|m| m.idx);
 
-    // Derive title from first user message
-    let title = messages.iter().find(|m| m.role == Role::User).map(|m| {
-        let first_line = m.content.lines().next().unwrap_or(&m.content);
-        crate::model::truncate_title(first_line, 100)
-    });
+    let title = messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone());
 
     let started_at = timestamps.iter().min().copied();
     let ended_at = timestamps.iter().max().copied();
@@ -570,7 +569,10 @@ mod tests {
         temp_file.write_all(content.as_bytes()).unwrap();
 
         let conv = parse_claude_session(temp_file.path()).unwrap().unwrap();
-        assert_eq!(conv.title.as_deref(), Some("Fix the login bug"));
+        assert_eq!(
+            conv.title.as_deref(),
+            Some("Fix the login bug\nMore details here")
+        );
     }
 
     #[test]

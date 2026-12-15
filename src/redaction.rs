@@ -11,15 +11,15 @@ use serde::{Deserialize, Serialize};
 use crate::model::Conversation;
 
 /// Bump whenever the built-in redaction behavior changes.
-pub const REDACTOR_VERSION: u32 = 1;
+pub const REDACTOR_VERSION: u32 = 2;
 pub const EXTRA_PATTERNS_FILE: &str = "redaction-patterns.txt";
 
 #[derive(Debug, Clone)]
 enum Replacement {
     Whole,
     PreservePrefix,
-    Assignment,
     SecretAssignment,
+    UrlPassword,
 }
 
 #[derive(Debug, Clone)]
@@ -181,9 +181,16 @@ impl Redactor {
 
         if let Some(title) = conversation.title.as_mut() {
             let redacted = self.redact(title);
-            result.title_changed = redacted.text != *title;
+            let normalized = redacted
+                .text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
+                .to_string();
+            result.title_changed = normalized != *title;
             result.counts.merge(&redacted.counts);
-            *title = redacted.text;
+            *title = normalized;
         }
 
         for message in &mut conversation.messages {
@@ -195,6 +202,19 @@ impl Redactor {
             message.content = redacted.text;
         }
 
+        for usage in &mut conversation.usage {
+            for value in [
+                &mut usage.metadata.task,
+                &mut usage.metadata.billing_base_url,
+            ] {
+                if let Some(text) = value.as_mut() {
+                    let redacted = self.redact(text);
+                    result.counts.merge(&redacted.counts);
+                    *text = redacted.text;
+                }
+            }
+        }
+
         conversation.source_fingerprint = self.source_fingerprint(&conversation.source_fingerprint);
         result
     }
@@ -204,12 +224,65 @@ fn builtin_rules() -> Result<Vec<Rule>> {
     let definitions = [
         (
             "private_key",
-            r"(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+            r"(?m)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:\r?\n|\\n)(?:(?:(?:Proc-Type|DEK-Info):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{1,80}(?:\r?\n|\\n))|(?:(?:\r?\n|\\n)))*-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+            Replacement::Whole,
+        ),
+        (
+            "private_key",
+            r"(?m)-----BEGIN PGP PRIVATE KEY BLOCK-----(?:\r?\n|\\n)(?:(?:(?:Version|Comment):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{1,80}(?:\r?\n|\\n))|(?:(?:\r?\n|\\n)))*-----END PGP PRIVATE KEY BLOCK-----",
+            Replacement::Whole,
+        ),
+        (
+            "private_key",
+            r"(?m)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:\r?\n|\\n)(?:(?:(?:Proc-Type|DEK-Info):[^\r\n]*(?:\r?\n|\\n))|(?:[A-Za-z0-9+/=]{16,80}(?:(?:\r?\n|\\n)|$))){1,}",
+            Replacement::Whole,
+        ),
+        // Legacy fallback titles were truncated to their first line before the
+        // redaction boundary, leaving only the BEGIN header. Replace that
+        // precise header without consuming any surrounding prose.
+        (
+            "private_key",
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----",
             Replacement::Whole,
         ),
         (
             "bearer_token",
-            r"(?i)(?P<prefix>Authorization[ \t]*:[ \t]*Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}",
+            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"#,
+            Replacement::PreservePrefix,
+        ),
+        (
+            "basic_auth",
+            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Basic[ \t]+)[A-Za-z0-9+/=]{8,}"#,
+            Replacement::PreservePrefix,
+        ),
+        (
+            "anthropic_api_key",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "stripe_key",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9]{16,}",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "slack_token",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "google_api_key",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "npm_token",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "gitlab_token",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}",
             Replacement::PreservePrefix,
         ),
         (
@@ -224,13 +297,8 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         ),
         (
             "aws_secret_access_key",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?["']?aws_secret_access_key["']?[ \t]*=[ \t]*)(?:(?P<dq>"[^"\r\n]+")|(?P<sq>'[^'\r\n]+')|(?P<bare>[^\s,;}\]"']+))"#,
-            Replacement::Assignment,
-        ),
-        (
-            "aws_secret_access_key",
-            r#"(?im)(?P<prefix>(?:^|[,{][ \t]*)(?:export[ \t]+)?["']?aws_secret_access_key["']?[ \t]*:[ \t]*)(?:(?P<dq>"[^"\r\n]+")|(?P<sq>'[^'\r\n]+')|(?P<bare>[^\s,;}\]"']+))"#,
-            Replacement::Assignment,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
+            Replacement::SecretAssignment,
         ),
         (
             "aws_access_key_id",
@@ -243,13 +311,23 @@ fn builtin_rules() -> Result<Vec<Rule>> {
             Replacement::PreservePrefix,
         ),
         (
+            "jwt",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{0,15})?",
+            Replacement::PreservePrefix,
+        ),
+        (
+            "url_password",
+            r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)(?P<secret>[^@\s/]+)(?P<suffix>@)",
+            Replacement::UrlPassword,
+        ),
+        (
             "credential",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?(?P<key>["']?[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*["']?)[ \t]*=[ \t]*)(?:(?P<dq>"[^"\r\n]+")|(?P<sq>'[^'\r\n]+')|(?P<bare>[^\s,;}\]"']+))"#,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
             Replacement::SecretAssignment,
         ),
         (
             "credential",
-            r#"(?im)(?P<prefix>(?:^|[,{][ \t]*)(?:export[ \t]+)?(?P<key>["']?[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*["']?)[ \t]*:[ \t]*)(?:(?P<dq>"[^"\r\n]+")|(?P<sq>'[^'\r\n]+')|(?P<bare>[^\s,;}\]"']+))"#,
+            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"[^\r\n]*?\\\")|(?P<dq>\"[^\"\r\n]*\")|(?P<sq>'[^'\r\n]*')|(?P<bare>[^\s,;}\]"'&]+))"#,
             Replacement::SecretAssignment,
         ),
     ];
@@ -275,8 +353,8 @@ fn parse_extra_rules(contents: &str, path: Option<&Path>) -> Result<Vec<Rule>> {
 
     for (index, raw_line) in contents.lines().enumerate() {
         let line_number = index + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
         let (kind, pattern) = line.split_once('\t').ok_or_else(|| {
@@ -299,6 +377,11 @@ fn parse_extra_rules(contents: &str, path: Option<&Path>) -> Result<Vec<Rule>> {
         let regex = Regex::new(pattern).with_context(|| {
             format!("Invalid regex in extra redaction pattern at {display}:{line_number}")
         })?;
+        if regex.is_match("") {
+            anyhow::bail!(
+                "Invalid regex in extra redaction pattern at {display}:{line_number}: pattern must not match the empty string"
+            );
+        }
         rules.push(Rule {
             kind: kind.to_string(),
             regex,
@@ -352,13 +435,14 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
                 let prefix = captures.name("prefix").map_or("", |value| value.as_str());
                 Cow::Owned(format!("{prefix}{replacement}"))
             }
-            Replacement::Assignment => {
-                count += 1;
-                Cow::Owned(redacted_assignment(captures, &replacement))
-            }
             Replacement::SecretAssignment => {
                 let key = captures.name("key").map_or("", |value| value.as_str());
-                if is_non_secret_token_metric(key) {
+                let operator = captures.name("op").map_or("=", |value| value.as_str());
+                let (value, quoted) = captured_value(captures);
+                if !matches!(operator, "=" | ":")
+                    || is_non_secret_key(key)
+                    || is_non_secret_value(key, value, quoted)
+                {
                     Cow::Owned(
                         captures
                             .get(0)
@@ -371,13 +455,21 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
                     Cow::Owned(redacted_assignment(captures, &replacement))
                 }
             }
+            Replacement::UrlPassword => {
+                count += 1;
+                let prefix = captures.name("prefix").map_or("", |value| value.as_str());
+                let suffix = captures.name("suffix").map_or("", |value| value.as_str());
+                Cow::Owned(format!("{prefix}{replacement}{suffix}"))
+            }
         });
     (output.into_owned(), count)
 }
 
 fn redacted_assignment(captures: &Captures<'_>, replacement: &str) -> String {
     let prefix = captures.name("prefix").map_or("", |value| value.as_str());
-    let value = if captures.name("dq").is_some() {
+    let value = if captures.name("edq").is_some() {
+        format!(r#"\"{replacement}\""#)
+    } else if captures.name("dq").is_some() {
         format!("\"{replacement}\"")
     } else if captures.name("sq").is_some() {
         format!("'{replacement}'")
@@ -387,29 +479,110 @@ fn redacted_assignment(captures: &Captures<'_>, replacement: &str) -> String {
     format!("{prefix}{value}")
 }
 
-fn is_non_secret_token_metric(key: &str) -> bool {
-    let key = key
-        .trim_matches(['\'', '"'])
-        .to_ascii_lowercase()
-        .replace('-', "_");
+fn captured_value<'a>(captures: &'a Captures<'_>) -> (&'a str, bool) {
+    if let Some(value) = captures.name("edq") {
+        let value = value.as_str();
+        return (&value[2..value.len() - 2], true);
+    }
+    if let Some(value) = captures.name("dq").or_else(|| captures.name("sq")) {
+        let value = value.as_str();
+        return (&value[1..value.len() - 1], true);
+    }
+    (
+        captures.name("bare").map_or("", |value| value.as_str()),
+        false,
+    )
+}
+
+fn normalized_key(key: &str) -> String {
+    let mut normalized = String::with_capacity(key.len());
+    let mut previous = None;
+    for character in key.chars() {
+        if character.is_ascii_uppercase()
+            && previous.is_some_and(|previous: char| {
+                previous.is_ascii_lowercase() || previous.is_ascii_digit()
+            })
+        {
+            normalized.push('_');
+        }
+        normalized.push(if character == '-' {
+            '_'
+        } else {
+            character.to_ascii_lowercase()
+        });
+        previous = Some(character);
+    }
+    normalized
+}
+
+fn is_non_secret_key(key: &str) -> bool {
+    let key = normalized_key(key);
+    let leaf = key.rsplit('.').next().unwrap_or(&key);
+    let leaf_is_secret_name = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "private_key",
+        "credential",
+    ]
+    .iter()
+    .any(|part| leaf.contains(part));
+    if !leaf_is_secret_name {
+        return true;
+    }
     let compact: String = key
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .collect();
-    key.contains("tokenizer")
-        || key.contains("tokens")
+    [
+        "has_", "is_", "use_", "max_", "min_", "num_", "pad_", "eos_", "bos_", "cancel_",
+        "remove_", "delete_", "import_", "mask_", "old_",
+    ]
+    .iter()
+    .any(|prefix| leaf.starts_with(prefix))
         || [
-            "token_count",
-            "token_usage",
-            "token_budget",
-            "token_limit",
-            "token_length",
-            "token_estimate",
-            "token_index",
-            "token_type",
+            "_name",
+            "_path",
+            "_file",
+            "_dir",
+            "_env",
+            "_var",
+            "_header",
+            "_field",
+            "_url",
+            "_id",
+            "_ids",
+            "_len",
+            "_count",
+            "_type",
+            "_kind",
+            "_limit",
+            "_budget",
+            "_usage",
+            "_index",
+            "_ttl",
+            "_expiry",
+            "_format",
+            "_hash",
+            "_endpoint",
+            "_module",
+            "_options",
+            "_runtime",
+            "_source",
+            "_payload",
+            "_writeback",
+            "_expires_at",
+            "_autocomplete_value",
+            "_auth",
         ]
         .iter()
-        .any(|metric| key.contains(metric))
+        .any(|suffix| leaf.ends_with(suffix))
+        || key.contains("tokenizer")
+        || key.contains("tiktoken")
+        || key.contains("tokens")
         || [
             "tokencount",
             "tokenusage",
@@ -422,6 +595,54 @@ fn is_non_secret_token_metric(key: &str) -> bool {
         ]
         .iter()
         .any(|metric| compact.contains(metric))
+}
+
+fn is_non_secret_value(key: &str, value: &str, quoted: bool) -> bool {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    let normalized_key = normalized_key(key);
+    let key_leaf = normalized_key.rsplit('.').next().unwrap_or(&normalized_key);
+    if value.len() < 6
+        || matches!(
+            lower.as_str(),
+            "null"
+                | "none"
+                | "true"
+                | "false"
+                | "undefined"
+                | "string"
+                | "str"
+                | "&str"
+                | "changeme"
+                | "change_me"
+                | "example"
+                | "your_api_key"
+                | "redacted"
+                | "<redacted>"
+        )
+        || lower == normalized_key
+        || lower == key_leaf
+        || lower.chars().all(|character| character.is_ascii_digit())
+        || (lower.len() >= 2
+            && lower
+                .chars()
+                .all(|character| character == lower.chars().next().unwrap()))
+        || lower.starts_with('$')
+        || lower.starts_with("{{")
+        || (lower.starts_with('<') && lower.ends_with('>'))
+        || lower.starts_with("process.env.")
+        || lower.starts_with("os.environ")
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+    {
+        return true;
+    }
+    !quoted
+        && (["(", ")", "::", "->", "=>"]
+            .iter()
+            .any(|part| value.contains(part))
+            || value.contains('.'))
 }
 
 #[cfg(test)]
@@ -549,6 +770,142 @@ mod tests {
     }
 
     #[test]
+    fn leaves_non_secret_assignment_probes_unchanged() {
+        let probes = [
+            "token = tokenizer.next()",
+            "let token = self.parse_token()?;",
+            "password: string",
+            "fn login(user: &str, password: &str, token: Option<String>)",
+            "self.password = password;",
+            "has_password=false",
+            r#"{"password": null}"#,
+            r#"secret_name="my-k8s-secret""#,
+            r#"secret_path="/etc/service/secret""#,
+            r#"api_key_env="OPENAI_API_KEY""#,
+            "--token-file=/run/token",
+            "cancel_token=ctx.x",
+            "pad_token_id=0",
+            "max_token=4096",
+            "API_KEY=${OPENAI_API_KEY}",
+            "TOKEN=$GITHUB_TOKEN",
+            r#"password="xxx""#,
+            r#"api_key="<redacted>""#,
+            "PASSWORD=changeme",
+            r#"if api_key == "fixture-value""#,
+            r#"if api_key === "fixture-value""#,
+            r#"if api_key != "fixture-value""#,
+            r#"api_key := "fixture-value""#,
+        ];
+        for probe in probes {
+            assert_eq!(redactor().redact(probe).text, probe, "probe: {probe}");
+        }
+    }
+
+    #[test]
+    fn redacts_assignment_cli_header_and_url_forms() {
+        let probes = [
+            r#"  "api_key": "fixture-secret-value-123""#,
+            "  password: fixture-secret-value-123",
+            r#"{\"api_key\": \"fixture-secret-value-123\"}"#,
+            r#"API_KEY=\"fixture-secret-value-123\""#,
+            r#"curl -H "X-Api-Key: fixture-secret-value-123" example.invalid"#,
+            "--token fixture-secret-value-123",
+            "--password=fixture-secret-value-123",
+            "--api-key fixture-secret-value-123",
+            "--secret fixture-secret-value-123",
+            "Authorization: Basic Zml4dHVyZS11c2VyOmZpeHR1cmUtcGFzcw==",
+            r#"{"Authorization": "Bearer fixture-bearer-token-123"}"#,
+            "https://fixture-user:fixture-password-123@example.invalid/path",
+        ];
+        for probe in probes {
+            let output = redactor().redact(probe).text;
+            assert!(output.contains("***REDACTED:"), "probe: {probe}");
+            assert!(
+                !output.contains("fixture-secret-value-123"),
+                "probe: {probe}"
+            );
+            assert!(!output.contains("fixture-password-123"), "probe: {probe}");
+        }
+    }
+
+    #[test]
+    fn redacts_vendor_token_families_before_generic_rules() {
+        let probes = [
+            ("slack_token", "xoxb-1234567890abcdefghijklmnop".to_string()),
+            (
+                "stripe_key",
+                ["sk_", "live_1234567890abcdefghijklmnop"].concat(),
+            ),
+            (
+                "stripe_key",
+                ["rk_", "live_1234567890abcdefghijklmnop"].concat(),
+            ),
+            (
+                "google_api_key",
+                "AIza1234567890abcdefghijklmnop".to_string(),
+            ),
+            ("npm_token", "npm_1234567890abcdefghijklmnop".to_string()),
+            (
+                "gitlab_token",
+                "glpat-1234567890abcdefghijklmnop".to_string(),
+            ),
+            (
+                "anthropic_api_key",
+                "sk-ant-1234567890abcdefghijklmnop".to_string(),
+            ),
+        ];
+        for (kind, probe) in probes {
+            let output = redactor().redact(&probe);
+            assert_eq!(output.counts.by_type.get(kind), Some(&1), "probe: {probe}");
+            assert_eq!(output.text, marker(kind));
+        }
+    }
+
+    #[test]
+    fn private_key_rules_are_bounded_and_cover_truncated_blocks() {
+        let complete = concat!(
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "Version: fixture\n\n",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+            "-----END PGP PRIVATE KEY BLOCK-----",
+        );
+        assert_eq!(redactor().redact(complete).text, marker("private_key"));
+
+        let truncated = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n",
+        );
+        assert_eq!(redactor().redact(truncated).text, marker("private_key"));
+
+        let prose = concat!(
+            "Mention -----BEGIN PRIVATE KEY----- in prose; punctuation stays.\n",
+            "Much later mention -----END PRIVATE KEY----- too.",
+        );
+        assert_eq!(
+            redactor().redact(prose).text,
+            concat!(
+                "Mention ***REDACTED:private_key*** in prose; punctuation stays.\n",
+                "Much later mention -----END PRIVATE KEY----- too.",
+            )
+        );
+        assert_eq!(
+            redactor().redact("-----BEGIN PRIVATE KEY-----").text,
+            marker("private_key")
+        );
+    }
+
+    #[test]
+    fn new_rules_remain_idempotent() {
+        let input = concat!(
+            "--password fixture-secret-value-123\n",
+            "https://user:fixture-password-123@example.invalid\n",
+            "xoxb-1234567890abcdefghijklmnop",
+        );
+        let once = redactor().redact(input).text;
+        assert_eq!(redactor().redact(&once).text, once);
+    }
+
+    #[test]
     fn redaction_is_idempotent() {
         let once = redactor()
             .redact("API_TOKEN=abcdefghijklmnopqrstuvwxyz and sk-abcdefghijklmnopqrstuvwxyz012345");
@@ -594,5 +951,17 @@ mod tests {
         fs::write(&path, "missing-tab\ninvalid\t([\n").unwrap();
         let error = Redactor::from_optional_file(Some(&path)).unwrap_err();
         assert!(error.to_string().contains("expected TYPE<TAB>REGEX"));
+    }
+
+    #[test]
+    fn rejects_extra_pattern_that_matches_empty_string() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("redaction-patterns.txt");
+        fs::write(&path, "empty\t.*\n").unwrap();
+        let error = Redactor::from_optional_file(Some(&path)).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(path.to_string_lossy().as_ref()));
+        assert!(message.contains(":1"));
+        assert!(message.contains("must not match the empty string"));
     }
 }

@@ -195,6 +195,8 @@ The complete regex match is replaced and `TYPE` may contain letters, numbers,
 `_`, or `-`. Invalid UTF-8, malformed lines, or invalid regular expressions are
 fatal startup errors rather than silently skipped rules. The exact file bytes
 are hashed into the redactor and source fingerprints.
+Removing or weakening an extra rule re-indexes source-backed rows under the
+new weaker policy; source-less rows retain prior redaction markers.
 
 ### Supported sources
 

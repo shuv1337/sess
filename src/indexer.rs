@@ -479,8 +479,16 @@ impl Indexer {
     /// Redact stored rows that can no longer be reconstructed from source,
     /// then rebuild every derived search document before recording completion.
     pub fn migrate_redaction(&mut self) -> Result<RedactionMigrationReport> {
-        use crate::storage::sqlite::{StoredConversationTextUpdate, StoredMessageTextUpdate};
+        use crate::storage::sqlite::{
+            StoredConversationTextUpdate, StoredMessageTextUpdate, StoredUsageTextUpdate,
+        };
 
+        // Tantivy's writer lock serializes this command with every index/rebuild
+        // writer before SQLite text can change.
+        self.tantivy.start_writer()?;
+        if !self.redaction_migration_is_current()? {
+            self.storage.delete_all_embeddings()?;
+        }
         let mut report = RedactionMigrationReport::default();
         let mut after_id = 0;
 
@@ -520,16 +528,44 @@ impl Indexer {
                     }
                 }
 
+                let mut usage_updates = Vec::new();
+                for usage in conversation.usage {
+                    let redacted_task = usage
+                        .task
+                        .as_deref()
+                        .map(|value| self.redactor.redact(value));
+                    let redacted_url = usage
+                        .billing_base_url
+                        .as_deref()
+                        .map(|value| self.redactor.redact(value));
+                    if let Some(redacted) = &redacted_task {
+                        report.counts.merge(&redacted.counts);
+                    }
+                    if let Some(redacted) = &redacted_url {
+                        report.counts.merge(&redacted.counts);
+                    }
+                    let task = redacted_task.map(|value| value.text);
+                    let billing_base_url = redacted_url.map(|value| value.text);
+                    if task != usage.task || billing_base_url != usage.billing_base_url {
+                        usage_updates.push(StoredUsageTextUpdate {
+                            id: usage.id,
+                            task,
+                            billing_base_url,
+                        });
+                    }
+                }
+
                 if title_changed {
                     report.titles_changed += 1;
                 }
-                if title_changed || !message_updates.is_empty() {
+                if title_changed || !message_updates.is_empty() || !usage_updates.is_empty() {
                     report.conversations_changed += 1;
                     updates.push(StoredConversationTextUpdate {
                         id: conversation.id,
                         title: redacted_title.map(|redacted| redacted.text),
                         title_changed,
                         messages: message_updates,
+                        usage: usage_updates,
                     });
                 }
             }
@@ -994,6 +1030,15 @@ pub fn redaction_dry_run_from(data_dir: &Path) -> Result<RedactionMigrationRepor
                     changed = true;
                 }
             }
+            for usage in conversation.usage {
+                for value in [usage.task, usage.billing_base_url].into_iter().flatten() {
+                    let redacted = redactor.redact(&value);
+                    report.counts.merge(&redacted.counts);
+                    if redacted.text != value {
+                        changed = true;
+                    }
+                }
+            }
             if changed {
                 report.conversations_changed += 1;
             }
@@ -1280,13 +1325,22 @@ mod tests {
                 timestamp: None,
                 model: None,
             }],
-            usage: Vec::new(),
+            usage: vec![crate::model::UsageRecord {
+                metadata: crate::model::UsageMetadata {
+                    task: Some("--token fixture-task-secret-123".to_string()),
+                    billing_base_url: Some(
+                        "https://user:fixture-url-secret-123@example.invalid".to_string(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
             metadata: Default::default(),
         };
 
         let (prepared, redaction) = indexer.prepare_conversation(conversation);
         assert_eq!(redaction.counts.by_type.get("openai_api_key"), Some(&1));
-        assert_eq!(redaction.counts.by_type.get("credential"), Some(&1));
+        assert_eq!(redaction.counts.by_type.get("credential"), Some(&2));
         assert_eq!(
             prepared.title.as_deref(),
             Some("Use ***REDACTED:openai_api_key***")
@@ -1294,6 +1348,14 @@ mod tests {
         assert_eq!(
             prepared.messages[0].content,
             "PASSWORD=***REDACTED:credential***"
+        );
+        assert_eq!(
+            prepared.usage[0].metadata.task.as_deref(),
+            Some("--token ***REDACTED:credential***")
+        );
+        assert_eq!(
+            prepared.usage[0].metadata.billing_base_url.as_deref(),
+            Some("https://user:***REDACTED:url_password***@example.invalid")
         );
         assert_ne!(prepared.source_fingerprint, original_fingerprint);
         assert_eq!(

@@ -234,14 +234,9 @@ impl TantivyIndex {
         &mut self,
         conversations: &[(ConversationRow, String)], // (row, full_text)
     ) -> Result<()> {
-        // Clear existing index
-        if let Some(ref mut writer) = self.writer {
-            writer.delete_all_documents()?;
-        } else {
-            self.start_writer()?;
-        }
-
-        let writer = self.writer.as_mut().unwrap();
+        self.start_writer()?;
+        let writer = self.writer.as_mut().context("Writer not started")?;
+        writer.delete_all_documents()?;
 
         for (row, full_text) in conversations {
             let mut doc = Document::default();
@@ -496,6 +491,14 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let mut index = TantivyIndex::open_or_create(temp_dir.path()).unwrap();
         index.start_writer().unwrap();
+        index
+            .add_conversation(&create_test_conversation(), 99)
+            .unwrap();
+        index.commit().unwrap();
+        drop(index);
+        // Reopen without a writer: rebuild must acquire one and clear the
+        // stale document rather than appending to it.
+        let mut index = TantivyIndex::open_or_create(temp_dir.path()).unwrap();
 
         let rows = vec![
             (
