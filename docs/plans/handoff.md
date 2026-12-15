@@ -20,6 +20,13 @@ steps; the plan is the spec.
 >   blocked by NoNewPrivs in agent shells); never while
 >   `borg-backup.service` is active (timer ~00:46 PST). Archives: monthly
 >   06-30 → 11-30, weeklies 11-14 → 11-29, dailies 12-06 → 12-14.
+>   **Extraction done 2026-12-14 22:22 PST:** 19,907 transcripts gone from
+>   disk (12,389 `.pi`, 6,897 `.claude`, 486 `.omp`, 135 OpenCode legacy;
+>   5.3 GB) staged at `~/.cache/agent-ws/recovered/staging/<archive>/home/shuv/…`
+>   from the newest archive holding each; all size-checked, sha256 in
+>   `~/.cache/agent-ws/recovered/recovery.jsonl` (copy to NAS
+>   `state/recovery.jsonl` with the files in B5). Scripts:
+>   `diff-archives.py`, `extract.sh`, `record.py` there.
 > - **Track B step 1 (coverage) done in `96ac97d`:** Codex
 >   `task_complete`/`item_completed` fallback (parser rev 9), s2code Claude
 >   homes (`~/.claude2`) via `src/connectors/s2code_homes.rs`, new Antigravity
