@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::Conversation;
 
 /// Bump whenever the built-in redaction behavior changes.
-pub const REDACTOR_VERSION: u32 = 3;
+pub const REDACTOR_VERSION: u32 = 4;
 pub const EXTRA_PATTERNS_FILE: &str = "redaction-patterns.txt";
 
 #[derive(Debug, Clone)]
@@ -292,7 +292,7 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         ),
         (
             "aws_secret_access_key",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>(?:\$\{[^}\s,;}\]"'&]+\}|\{\{[^}\s,;}\]"'&]+\}\}|[^\s,;}\]"'&])+))"#,
             Replacement::SecretAssignment,
         ),
         (
@@ -317,12 +317,12 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         ),
         (
             "credential",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>(?:\$\{[^}\s,;}\]"'&]+\}|\{\{[^}\s,;}\]"'&]+\}\}|[^\s,;}\]"'&])+))"#,
             Replacement::SecretAssignment,
         ),
         (
             "credential",
-            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<template>\$\{[^}\r\n]+\}|\{\{[^\r\n]+\}\}|<[^>\r\n]+>)|(?P<bare>[^\s,;}\]"'&]+))"#,
+            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>(?:\$\{[^}\s,;}\]"'&]+\}|\{\{[^}\s,;}\]"'&]+\}\}|[^\s,;}\]"'&])+))"#,
             Replacement::SecretAssignment,
         ),
     ];
@@ -525,6 +525,7 @@ fn normalized_key(key: &str) -> String {
 fn is_non_secret_key(key: &str) -> bool {
     let key = normalized_key(key);
     let leaf = key.rsplit('.').next().unwrap_or(&key);
+    let compact_leaf = leaf.replace('_', "");
     let leaf_is_secret_name = [
         "token",
         "secret",
@@ -536,7 +537,7 @@ fn is_non_secret_key(key: &str) -> bool {
         "credential",
     ]
     .iter()
-    .any(|part| leaf.contains(part));
+    .any(|part| compact_leaf.contains(&part.replace('_', "")));
     if !leaf_is_secret_name {
         return true;
     }
@@ -591,7 +592,7 @@ fn is_non_secret_key(key: &str) -> bool {
         ]
         .iter()
         .any(|suffix| leaf.ends_with(suffix) && !(*suffix == "_id" && leaf.ends_with("secret_id")))
-        || matches!(leaf, "1password" | "persist_credentials")
+        || matches!(leaf, "1password" | "1_password" | "persist_credentials")
         || key.contains("tokenizer")
         || key.contains("tiktoken")
         || key.contains("tokens")
@@ -657,23 +658,37 @@ fn is_non_secret_value(key: &str, value: &str, quoted: bool) -> bool {
                     .iter()
                     .any(|part| key_leaf.contains(part)))
             || is_code_shape(value)
-            || (key_leaf != "aws_secret_access_key" && is_filesystem_path(value)))
+            || (!key_leaf.ends_with("aws_secret_access_key") && is_filesystem_path(value)))
 }
 
 fn is_env_reference(value: &str) -> bool {
     let identifier = |text: &str| {
-        !text.is_empty()
+        text.chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
             && text
                 .chars()
+                .skip(1)
                 .all(|character| character.is_ascii_alphanumeric() || character == '_')
     };
     value.strip_prefix('$').is_some_and(identifier)
         || value
             .strip_prefix("${")
             .and_then(|value| value.strip_suffix('}'))
-            .is_some_and(|value| !value.is_empty())
-        || value.starts_with("{{") && value.ends_with("}}") && value.len() > 4
-        || value.starts_with('<') && value.ends_with('>') && value.len() > 2
+            .is_some_and(|value| {
+                !value.is_empty()
+                    && !value
+                        .chars()
+                        .any(|c| c.is_whitespace() || "{}=".contains(c))
+            })
+        || value
+            .strip_prefix("{{")
+            .and_then(|v| v.strip_suffix("}}"))
+            .is_some_and(|v| !v.is_empty() && !v.contains(['{', '}', '=']))
+        || value
+            .strip_prefix('<')
+            .and_then(|v| v.strip_suffix('>'))
+            .is_some_and(|v| !v.is_empty() && !v.contains(['<', '>', '=']))
 }
 
 fn is_identifier_path(value: &str) -> bool {
@@ -873,6 +888,8 @@ mod tests {
             "TOKEN=$GITHUB_TOKEN",
             r#"password="xxx""#,
             r#"api_key="<redacted>""#,
+            r#"password="{{ vault_password }}""#,
+            "token: {{ secrets.GITHUB_TOKEN }}",
             "PASSWORD=changeme",
             r#"if api_key == "abcdefgh12345678""#,
             r#"if api_key === "fixture-value""#,
@@ -885,6 +902,11 @@ mod tests {
             r#"credential_ref="vault-item-7""#,
             r#"password_policy="min-12-chars""#,
             "1Password: use the CLI",
+            "1Password: authenticate with the desktop app",
+            "maxTokens=4096",
+            "padTokenId=0",
+            r#"secretName="my-k8s-secret""#,
+            "hasPassword=false",
         ];
         for probe in probes {
             assert_eq!(redactor().redact(probe).text, probe, "probe: {probe}");
@@ -931,6 +953,21 @@ mod tests {
             r#"token_url="https://api.example.invalid/oauth?client_secret=real-secret-value-123""#
                 .to_string(),
             r#"token_payload='{\"access_token\": \"real-secret-value-123\"}'"#.to_string(),
+            ["password=$", "{PREFIX}RealSecret123456"].concat(),
+            "password={{PREFIX}}RealSecret123456".to_string(),
+            "password=<PREFIX>RealSecret123456".to_string(),
+            "token={{ vars.a }} password=RealSecret123456 end={{ vars.b }}".to_string(),
+            "token=<foo password=RealSecret123456>".to_string(),
+            ["token=$", "{foo password=RealSecret123456}"].concat(),
+            ["password=\"$", "{A}RealSecret123456$", "{B}\""].concat(),
+            r#"password="{{A}}RealSecret123456{{B}}""#.to_string(),
+            r#"password="<A>RealSecret123456<B>""#.to_string(),
+            r#"password="$12345678""#.to_string(),
+            r#"PaSsWoRd="SyntheticSecret123!""#.to_string(),
+            r#"--ToKeN="v4.local.SyntheticSecret123456""#.to_string(),
+            "APIKEY=SyntheticSecret123456".to_string(),
+            r#"ApiKey: "SyntheticSecret123456""#.to_string(),
+            "prod_aws_secret_access_key=/wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
         ];
         for probe in probes {
             let once = redactor().redact(&probe).text;
@@ -942,11 +979,26 @@ mod tests {
                 "long-secret-value",
                 "defghijkl123",
                 "real-secret-value-123",
+                "RealSecret123456",
+                "SyntheticSecret123",
+                "$12345678",
             ] {
                 assert!(!once.contains(leaked_tail), "probe: {probe}");
             }
             assert_eq!(redactor().redact(&once).text, once, "probe: {probe}");
         }
+    }
+
+    #[test]
+    fn incomplete_template_matches_stay_linear() {
+        let input = "token={{a ".repeat(50_000);
+        let started = std::time::Instant::now();
+        let output = redactor().redact(&input);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "500 KB incomplete-template probe exceeded five seconds"
+        );
+        assert_eq!(output.text, input);
     }
 
     #[test]
