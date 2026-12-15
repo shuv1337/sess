@@ -7,6 +7,10 @@ local-index switch designed (3.12). v6: second Astra review applied
 (section 9); Cursor connector built.
 Base: `shuv1337/sess` `master` @ `cb8e631`
 
+Companion (2026-12-14): `docs/plans/s2code-offload.md` widens the goal to
+s2code (connector, all-history search tool in s2code, statev2 eviction) and
+reorders the build order below; its section 3 supersedes section 10 here.
+
 ## 1. Goal
 
 Every coding-agent transcript written on `shuvdev`, `shuvbot` and `shuvmbp`
