@@ -3,7 +3,7 @@
 > Search coding-agent transcripts from one local index.
 
 `sess` is a local-first Rust CLI and terminal UI for people who work across
-Claude Code, Codex CLI, Cursor, Factory Droid, Hermes Agent, Oh My Pi, OpenCode, Pi Agent,
+Antigravity, Claude Code, Codex CLI, Cursor, Factory Droid, Hermes Agent, Oh My Pi, OpenCode, Pi Agent,
 Prime Agent, and shuvlr sessions. It normalizes local
 transcripts into SQLite, derives a Tantivy keyword index, and can add optional
 FastEmbed-powered semantic ranking.

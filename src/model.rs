@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Which agent produced this conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Agent {
+    Antigravity,
     ClaudeCode,
     Codex,
     Cursor,
@@ -22,6 +23,7 @@ pub enum Agent {
 impl Agent {
     pub fn slug(&self) -> &'static str {
         match self {
+            Agent::Antigravity => "antigravity",
             Agent::ClaudeCode => "claude_code",
             Agent::Codex => "codex",
             Agent::Cursor => "cursor",
@@ -37,6 +39,7 @@ impl Agent {
 
     pub fn display_name(&self) -> &'static str {
         match self {
+            Agent::Antigravity => "Antigravity",
             Agent::ClaudeCode => "Claude Code",
             Agent::Codex => "Codex",
             Agent::Cursor => "Cursor",
@@ -52,6 +55,7 @@ impl Agent {
 
     pub fn icon(&self) -> &'static str {
         match self {
+            Agent::Antigravity => "✦",
             Agent::ClaudeCode => "●",
             Agent::Codex => "◆",
             Agent::Cursor => "⬢",
@@ -67,6 +71,7 @@ impl Agent {
 
     pub fn color_code(&self) -> (u8, u8, u8) {
         match self {
+            Agent::Antigravity => (66, 133, 244), // Google blue
             Agent::ClaudeCode => (147, 112, 219), // Purple
             Agent::Codex => (50, 205, 50),        // Green
             Agent::Cursor => (226, 232, 240),     // Slate white
@@ -92,6 +97,7 @@ impl std::str::FromStr for Agent {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
+            "antigravity" | "agy" | "gemini" => Ok(Agent::Antigravity),
             "claude_code" | "claude" | "claudecode" => Ok(Agent::ClaudeCode),
             "codex" => Ok(Agent::Codex),
             "cursor" | "cursor_agent" | "cursor-agent" => Ok(Agent::Cursor),
@@ -762,6 +768,7 @@ mod tests {
     fn test_agent_icon_and_color() {
         // Ensure each agent has a unique icon
         let icons: Vec<&str> = [
+            Agent::Antigravity,
             Agent::ClaudeCode,
             Agent::Codex,
             Agent::Cursor,
@@ -776,7 +783,7 @@ mod tests {
         .iter()
         .map(|a| a.icon())
         .collect();
-        assert_eq!(icons.len(), 10);
+        assert_eq!(icons.len(), 11);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
@@ -785,6 +792,7 @@ mod tests {
 
         // Each agent also has a distinct RGB color.
         let colors: Vec<(u8, u8, u8)> = [
+            Agent::Antigravity,
             Agent::ClaudeCode,
             Agent::Codex,
             Agent::Cursor,

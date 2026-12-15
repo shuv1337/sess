@@ -77,6 +77,7 @@ fn escape_like(s: &str) -> String {
 
 fn agent_from_slug(slug: &str, column: usize) -> rusqlite::Result<Agent> {
     match slug {
+        "antigravity" => Ok(Agent::Antigravity),
         "claude_code" => Ok(Agent::ClaudeCode),
         "codex" => Ok(Agent::Codex),
         "cursor" => Ok(Agent::Cursor),

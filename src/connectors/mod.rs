@@ -340,6 +340,7 @@ pub fn parse_database_source_path(path: &Path, agent: Agent) -> Option<(PathBuf,
 /// Return all available connectors.
 pub fn all_connectors() -> Vec<Box<dyn Connector>> {
     vec![
+        Box::new(crate::connectors::antigravity::AntigravityConnector::new()),
         Box::new(crate::connectors::claude_code::ClaudeCodeConnector::new()),
         Box::new(crate::connectors::codex::CodexConnector::new()),
         Box::new(crate::connectors::cursor::CursorConnector::new()),
@@ -353,12 +354,14 @@ pub fn all_connectors() -> Vec<Box<dyn Connector>> {
     ]
 }
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod cursor;
 pub mod hermes;
 pub mod opencode;
 pub mod pi_agent;
+pub mod s2code_homes;
 
 #[cfg(test)]
 mod tests {
@@ -507,9 +510,10 @@ mod tests {
     #[test]
     fn test_all_connectors_returns_supported_agents() {
         let connectors = all_connectors();
-        assert_eq!(connectors.len(), 10);
+        assert_eq!(connectors.len(), 11);
 
         let agents: Vec<Agent> = connectors.iter().map(|c| c.agent()).collect();
+        assert!(agents.contains(&Agent::Antigravity));
         assert!(agents.contains(&Agent::ClaudeCode));
         assert!(agents.contains(&Agent::Codex));
         assert!(agents.contains(&Agent::Cursor));

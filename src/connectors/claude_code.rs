@@ -29,10 +29,22 @@ impl ClaudeCodeConnector {
         }
     }
 
-    fn projects_dir(&self) -> Option<PathBuf> {
-        self.home_dir
-            .as_ref()
-            .map(|h| h.join(".claude").join("projects"))
+    /// `~/.claude/projects`, then `$CLAUDE_CONFIG_DIR/projects`, then Claude
+    /// homes that s2code assigns to its provider instances.
+    fn projects_dirs(&self) -> Vec<PathBuf> {
+        let Some(home) = self.home_dir.as_ref() else {
+            return Vec::new();
+        };
+        let mut roots = vec![home.join(".claude").join("projects")];
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(|dir| PathBuf::from(dir).join("projects"));
+        crate::connectors::s2code_homes::merge_roots(&mut roots, config_dir);
+        crate::connectors::s2code_homes::merge_roots(
+            &mut roots,
+            crate::connectors::s2code_homes::discover(home).claude_projects,
+        );
+        roots
     }
 
     fn scan_matching(
@@ -122,11 +134,11 @@ impl Connector for ClaudeCodeConnector {
     }
 
     fn detect(&self) -> bool {
-        self.projects_dir().map(|p| p.exists()).unwrap_or(false)
+        self.projects_dirs().iter().any(|path| path.exists())
     }
 
     fn default_roots(&self) -> Vec<PathBuf> {
-        self.projects_dir().into_iter().collect()
+        self.projects_dirs()
     }
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {

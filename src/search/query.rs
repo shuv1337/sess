@@ -236,6 +236,7 @@ pub fn execute(query: &SearchQuery, index: &TantivyIndex) -> Result<SearchResult
             .map(|s| s.to_string())
             .unwrap_or_default();
         let agent = match agent_slug.as_str() {
+            "antigravity" => Agent::Antigravity,
             "claude_code" => Agent::ClaudeCode,
             "codex" => Agent::Codex,
             "cursor" => Agent::Cursor,

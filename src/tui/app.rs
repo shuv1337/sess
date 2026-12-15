@@ -361,7 +361,8 @@ impl App {
 
     fn cycle_agent_filter(&mut self) {
         self.agent_filter = match self.agent_filter {
-            None => Some(Agent::ClaudeCode),
+            None => Some(Agent::Antigravity),
+            Some(Agent::Antigravity) => Some(Agent::ClaudeCode),
             Some(Agent::ClaudeCode) => Some(Agent::Codex),
             Some(Agent::Codex) => Some(Agent::Cursor),
             Some(Agent::Cursor) => Some(Agent::Factory),

@@ -17,7 +17,88 @@ use crate::model::{
     parse_timestamp, source_fingerprint,
 };
 
-const CODEX_PARSER_REVISION: &str = "8";
+const CODEX_PARSER_REVISION: &str = "9";
+
+/// Per-turn fallback text. External-runtime rollouts (e.g. Pi reviewers driven
+/// through Codex) carry no `response_item` messages: the prompt survives only
+/// as an `item_completed` `UserMessage` and the answer only as
+/// `task_complete.last_agent_message`. Those are used only when the turn has no
+/// canonical message of the same role, so ordinary rollouts are unchanged.
+#[derive(Default)]
+struct TurnFallback {
+    start: usize,
+    user_seen: bool,
+    assistant_seen: bool,
+    users: Vec<(String, Option<i64>)>,
+    assistant: Option<(String, Option<i64>)>,
+}
+
+impl TurnFallback {
+    fn note_canonical(&mut self, role: &Role) {
+        match role {
+            Role::User => self.user_seen = true,
+            Role::Assistant => self.assistant_seen = true,
+            _ => {}
+        }
+    }
+
+    fn flush(
+        &mut self,
+        messages: &mut Vec<Message>,
+        timestamps: &mut Vec<i64>,
+        user_title_candidates: &mut Vec<String>,
+        model: Option<String>,
+    ) {
+        let start = self.start.min(messages.len());
+        if !self.user_seen {
+            let mut at = start;
+            for (content, timestamp) in self.users.drain(..) {
+                let content = content.trim();
+                if content.is_empty() {
+                    continue;
+                }
+                let role = if is_codex_context_message(content) {
+                    Role::System
+                } else {
+                    Role::User
+                };
+                if role == Role::User && user_title_candidates.is_empty() {
+                    user_title_candidates.push(content.to_string());
+                }
+                if let Some(ts) = timestamp {
+                    timestamps.push(ts);
+                }
+                messages.insert(
+                    at,
+                    Message {
+                        idx: at,
+                        role,
+                        content: content.to_string(),
+                        timestamp,
+                        model: model.clone(),
+                    },
+                );
+                at += 1;
+            }
+        }
+        if !self.assistant_seen
+            && let Some((content, timestamp)) = self.assistant.take()
+        {
+            push_message(
+                messages,
+                timestamps,
+                Role::Assistant,
+                content,
+                timestamp,
+                model,
+            );
+        }
+        *self = Self {
+            start: messages.len(),
+            ..Self::default()
+        };
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CodexUsageSignature([u64; 9]);
@@ -288,6 +369,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
     let mut usage_signatures: Vec<Option<CodexUsageSignature>> = Vec::new();
     let mut seen_cumulative_signatures: HashSet<CodexUsageSignature> = HashSet::new();
     let mut usage_forwarded_by_pi = false;
+    let mut turn = TurnFallback::default();
 
     for (line_num, line) in reader.lines().enumerate() {
         let line = line.with_context(|| {
@@ -409,6 +491,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                         continue;
                     };
 
+                    turn.note_canonical(&role);
                     push_message(
                         &mut messages,
                         &mut timestamps,
@@ -438,6 +521,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                                 {
                                     user_title_candidates.push(message.trim().to_string());
                                 }
+                                turn.note_canonical(&role);
                                 push_message(
                                     &mut messages,
                                     &mut timestamps,
@@ -450,6 +534,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                         }
                         Some("agent_message") => {
                             if let Some(message) = payload.get("message").and_then(|v| v.as_str()) {
+                                turn.note_canonical(&Role::Assistant);
                                 push_message(
                                     &mut messages,
                                     &mut timestamps,
@@ -529,6 +614,39 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                                 }
                             }
                         }
+                        Some("task_started") => {
+                            turn.flush(
+                                &mut messages,
+                                &mut timestamps,
+                                &mut user_title_candidates,
+                                current_model.clone(),
+                            );
+                        }
+                        Some("item_completed") => {
+                            if let Some(item) = payload.get("item")
+                                && item.get("type").and_then(Value::as_str) == Some("UserMessage")
+                            {
+                                let content = item
+                                    .get("content")
+                                    .map(flatten_json_content)
+                                    .unwrap_or_default();
+                                turn.users.push((content, entry_timestamp(&value, payload)));
+                            }
+                        }
+                        Some("task_complete") => {
+                            if let Some(message) =
+                                payload.get("last_agent_message").and_then(Value::as_str)
+                            {
+                                turn.assistant =
+                                    Some((message.to_string(), entry_timestamp(&value, payload)));
+                            }
+                            turn.flush(
+                                &mut messages,
+                                &mut timestamps,
+                                &mut user_title_candidates,
+                                current_model.clone(),
+                            );
+                        }
                         _ => {
                             // Skip other event types like turn_aborted.
                         }
@@ -539,6 +657,16 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                 // Unknown type, skip
             }
         }
+    }
+
+    turn.flush(
+        &mut messages,
+        &mut timestamps,
+        &mut user_title_candidates,
+        current_model.clone(),
+    );
+    for (idx, message) in messages.iter_mut().enumerate() {
+        message.idx = idx;
     }
 
     if messages.is_empty() && usage.is_empty() {
@@ -845,6 +973,69 @@ mod tests {
         assert_eq!(conv.messages[0].content, "Can you help with this code?");
         assert_eq!(conv.messages[1].role, Role::Assistant);
         assert!(conv.messages[1].content.contains("I'll help you"));
+    }
+
+    fn parse_content(content: &str) -> Option<Conversation> {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(content.as_bytes()).unwrap();
+        parse_codex_jsonl(temp_file.path()).unwrap()
+    }
+
+    #[test]
+    fn external_runtime_turns_fall_back_to_item_and_task_complete_text() {
+        let content = r#"{"type":"session_meta","payload":{"id":"ext","cwd":"/project","source":{"subagent":{"thread_spawn":{"agent_role":"pi-opus"}}}}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:00Z","payload":{"type":"task_started","turn_id":"external-ext-0"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:01Z","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item-1","content":[{"type":"text","text":"Review the packet"}]}}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:02Z","payload":{"type":"item_completed","item":{"type":"FileChange","id":"toolu_1","changes":{}}}}
+{"type":"event_msg","timestamp":"2026-07-27T01:05:00Z","payload":{"type":"task_complete","turn_id":"external-ext-0","last_agent_message":"Verdict: approve"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:05:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"last_token_usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}}
+"#;
+        let conv = parse_content(content).expect("fallback text makes the rollout indexable");
+        let roles: Vec<_> = conv.messages.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, vec![Role::User, Role::Assistant]);
+        assert_eq!(conv.messages[0].content, "Review the packet");
+        assert_eq!(conv.messages[1].content, "Verdict: approve");
+        assert_eq!(conv.messages[1].idx, 1);
+        assert_eq!(conv.title.as_deref(), Some("Review the packet"));
+    }
+
+    #[test]
+    fn task_complete_text_does_not_duplicate_canonical_messages() {
+        let content = r#"{"type":"session_meta","payload":{"id":"normal","cwd":"/project"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:00Z","payload":{"type":"task_started","turn_id":"t1"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:01Z","payload":{"type":"user_message","message":"Fix the bug"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:01Z","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item-1","content":[{"type":"text","text":"Fix the bug"}]}}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:05Z","payload":{"type":"agent_message","message":"Fixed."}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:06Z","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Fixed."}}
+{"type":"event_msg","timestamp":"2026-07-27T01:01:00Z","payload":{"type":"task_started","turn_id":"t2"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:01:01Z","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item-2","content":[{"type":"text","text":"And the test"}]}}}
+{"type":"event_msg","timestamp":"2026-07-27T01:01:05Z","payload":{"type":"agent_message","message":"Added."}}
+{"type":"event_msg","timestamp":"2026-07-27T01:01:06Z","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":"Added."}}
+"#;
+        let conv = parse_content(content).unwrap();
+        let texts: Vec<_> = conv
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.as_str(), m.idx))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                (Role::User, "Fix the bug", 0),
+                (Role::Assistant, "Fixed.", 1),
+                (Role::User, "And the test", 2),
+                (Role::Assistant, "Added.", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn rollout_without_any_text_is_still_skipped() {
+        let content = r#"{"type":"session_meta","payload":{"id":"empty","cwd":"/project"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:00Z","payload":{"type":"task_started","turn_id":"t1"}}
+{"type":"event_msg","timestamp":"2026-07-27T01:00:06Z","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":null}}
+"#;
+        assert!(parse_content(content).is_none());
     }
 
     #[test]
