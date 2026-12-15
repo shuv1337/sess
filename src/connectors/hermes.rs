@@ -416,6 +416,7 @@ fn scan_database(root: &Path, db_path: &Path) -> Result<Vec<Conversation>> {
             ended_at,
             messages,
             usage,
+            links: vec![],
             metadata,
         });
     }

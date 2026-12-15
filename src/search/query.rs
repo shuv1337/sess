@@ -779,6 +779,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
 
         index.add_conversation(&conv, 1).unwrap();
@@ -814,6 +815,7 @@ mod tests {
             messages: vec![],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
 
         index
@@ -899,6 +901,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         index.add_conversation(&conv1, 1).unwrap();
 
@@ -922,6 +925,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         index.add_conversation(&conv2, 2).unwrap();
         index.commit().unwrap();
@@ -962,6 +966,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         index.add_conversation(&conv, 1).unwrap();
         index.commit().unwrap();
@@ -998,6 +1003,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         index.add_conversation(&conv, 1).unwrap();
         index.commit().unwrap();
@@ -1044,6 +1050,7 @@ mod tests {
                 }],
                 usage: vec![],
                 metadata: Default::default(),
+                links: vec![],
             };
             index.add_conversation(&conv, i).unwrap();
         }

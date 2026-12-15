@@ -15,7 +15,7 @@ use crate::connectors::{
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
-    source_fingerprint,
+    pi_session_id_from_path, source_fingerprint,
 };
 
 const PARSER_REVISION: &str = "6";
@@ -668,14 +668,6 @@ fn normalize_pi_usage(
     }
 }
 
-fn pi_session_id_from_path(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
-    let candidate = stem.rsplit_once('_').map(|(_, id)| id).unwrap_or(stem);
-    uuid::Uuid::parse_str(candidate)
-        .ok()
-        .map(|_| candidate.to_string())
-}
-
 fn parent_session_id(raw_parent: &str, source_path: &Path) -> Option<String> {
     let parent = PathBuf::from(raw_parent);
     let parent = if parent.is_absolute() {
@@ -683,19 +675,21 @@ fn parent_session_id(raw_parent: &str, source_path: &Path) -> Option<String> {
     } else {
         source_path.parent().unwrap_or(Path::new(".")).join(parent)
     };
-    pi_session_id_from_path(&parent).or_else(|| {
-        let file = File::open(parent).ok()?;
-        BufReader::new(file)
-            .lines()
-            .map_while(std::result::Result::ok)
-            .filter(|line| !line.trim().is_empty())
-            .find_map(|line| {
-                let value: Value = serde_json::from_str(&line).ok()?;
-                (value.get("type").and_then(Value::as_str) == Some("session"))
-                    .then(|| value.get("id").and_then(Value::as_str).map(str::to_owned))
-                    .flatten()
-            })
-    })
+    pi_session_id_from_path(&parent)
+        .map(str::to_owned)
+        .or_else(|| {
+            let file = File::open(parent).ok()?;
+            BufReader::new(file)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .filter(|line| !line.trim().is_empty())
+                .find_map(|line| {
+                    let value: Value = serde_json::from_str(&line).ok()?;
+                    (value.get("type").and_then(Value::as_str) == Some("session"))
+                        .then(|| value.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .flatten()
+                })
+        })
 }
 
 fn is_temporary_workspace(workspace: Option<&Path>) -> bool {
@@ -976,6 +970,7 @@ fn parse_pi_family_session(path: &Path, agent: Agent) -> Result<Option<Conversat
         ended_at,
         messages,
         usage,
+        links: vec![],
         metadata: ConversationMetadata {
             logical_session_id,
             parent_external_id,

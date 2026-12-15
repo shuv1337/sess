@@ -728,6 +728,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
         ended_at,
         messages,
         usage,
+        links: vec![],
         metadata: ConversationMetadata {
             logical_session_id,
             parent_external_id,
@@ -932,6 +933,7 @@ fn parse_codex_json(path: &Path) -> Result<Option<Conversation>> {
         ended_at,
         messages,
         usage: Vec::new(),
+        links: vec![],
         metadata: ConversationMetadata {
             record_kind: Some("top_level".to_string()),
             ..ConversationMetadata::default()

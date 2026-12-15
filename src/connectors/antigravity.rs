@@ -485,6 +485,7 @@ fn build_conversation(
         ended_at,
         messages,
         usage: Vec::new(),
+        links: vec![],
         metadata: ConversationMetadata {
             logical_session_id: Some(parent.clone().unwrap_or_else(|| row.id.clone())),
             record_kind: Some(

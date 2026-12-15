@@ -656,6 +656,7 @@ mod tests {
             ],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
 
         let upsert = storage.upsert_conversation(&conv).unwrap();

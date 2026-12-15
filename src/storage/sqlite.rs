@@ -12,8 +12,8 @@ use rusqlite::{
 use rusqlite::types::Value as SqliteValue;
 
 use crate::model::{
-    Agent, Conversation, ConversationMetadata, Message, Role, SourceFile, UsageGrain,
-    UsageMetadata, UsageRecord,
+    Agent, Conversation, ConversationLink, ConversationMetadata, Message, Role, SourceFile,
+    UsageGrain, UsageMetadata, UsageRecord,
 };
 use crate::usage::{SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
@@ -207,6 +207,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "redaction_compatibility_fence",
         sql: include_str!("migrations/005_redaction_fence.sql"),
     },
+    Migration {
+        version: 6,
+        name: "conversation_links",
+        sql: include_str!("migrations/006_conversation_links.sql"),
+    },
 ];
 
 /// Storage statistics
@@ -280,6 +285,7 @@ pub struct StoredUsageTextUpdate {
 pub struct Storage {
     conn: Connection,
     path: PathBuf,
+    has_conversation_links: bool,
 }
 
 impl Storage {
@@ -305,6 +311,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             path: path.to_path_buf(),
+            has_conversation_links: true,
         };
 
         storage.run_migrations()?;
@@ -335,10 +342,18 @@ impl Storage {
         )
         .context("Failed to configure read-only database connection")?;
         ensure_supported_schema_version(&conn)?;
+        let has_conversation_links = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_links'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
 
         Ok(Some(Self {
             conn,
             path: path.to_path_buf(),
+            has_conversation_links,
         }))
     }
 
@@ -595,6 +610,29 @@ impl Storage {
             (id, true, true)
         };
 
+        // Links follow the same fingerprint contract as messages and usage.
+        if changed && !inserted {
+            tx.execute(
+                "DELETE FROM conversation_links WHERE conversation_id = ?",
+                [conv_id],
+            )?;
+        }
+        if changed && !conv.links.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO conversation_links (conversation_id, link_kind, agent, external_id)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (conversation_id, link_kind, agent, external_id) DO NOTHING",
+            )?;
+            for link in &conv.links {
+                stmt.execute(rusqlite::params![
+                    conv_id,
+                    link.link_kind,
+                    link.agent.slug(),
+                    link.external_id,
+                ])?;
+            }
+        }
+
         tx.commit()?;
 
         Ok(UpsertOutcome {
@@ -602,6 +640,96 @@ impl Storage {
             changed,
             inserted,
         })
+    }
+
+    /// All outgoing links for the supplied IDs. Owners without links are omitted.
+    pub fn conversation_links(
+        &self,
+        conversation_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<ConversationLink>>> {
+        let mut links = HashMap::<_, Vec<_>>::new();
+        if conversation_ids.is_empty() || !self.has_conversation_links {
+            return Ok(links);
+        }
+        // One JSON parameter keeps search windows below SQLite's bind-variable limit.
+        let ids = serde_json::to_string(conversation_ids)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT conversation_id, link_kind, agent, external_id
+             FROM conversation_links
+             WHERE conversation_id IN (SELECT value FROM json_each(?))
+             ORDER BY link_kind, agent, external_id",
+        )?;
+        for row in stmt.query_map([ids], |row| Ok((row.get(0)?, read_conversation_link(row)?)))? {
+            let (id, link) = row?;
+            links.entry(id).or_default().push(link);
+        }
+        Ok(links)
+    }
+
+    /// Every owner claiming each requested link, including ambiguous claims.
+    #[allow(dead_code, reason = "Consumed by grouped search")]
+    pub fn conversation_link_claimants(
+        &self,
+        links: &[ConversationLink],
+    ) -> Result<HashMap<ConversationLink, Vec<i64>>> {
+        let mut claimants = HashMap::<_, Vec<_>>::new();
+        if links.is_empty() || !self.has_conversation_links {
+            return Ok(claimants);
+        }
+        let keys: Vec<_> = links
+            .iter()
+            .map(|link| (&link.link_kind, link.agent.slug(), &link.external_id))
+            .collect();
+        let keys = serde_json::to_string(&keys)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT l.conversation_id, l.link_kind, l.agent, l.external_id
+             FROM json_each(?) AS target
+             JOIN conversation_links AS l
+               ON l.link_kind = (target.value ->> 0)
+              AND l.agent = (target.value ->> 1)
+              AND l.external_id = (target.value ->> 2)
+             ORDER BY l.conversation_id",
+        )?;
+        for row in stmt.query_map([keys], |row| {
+            Ok((read_conversation_link(row)?, row.get(0)?))
+        })? {
+            let (link, id) = row?;
+            claimants.entry(link).or_default().push(id);
+        }
+        Ok(claimants)
+    }
+
+    /// Every conversation matching each provider key, including duplicate sources.
+    #[allow(dead_code, reason = "Consumed by grouped search")]
+    pub fn provider_conversation_ids(
+        &self,
+        providers: &[(Agent, &str)],
+    ) -> Result<HashMap<(Agent, String), Vec<i64>>> {
+        let mut matches = HashMap::<_, Vec<_>>::new();
+        if providers.is_empty() {
+            return Ok(matches);
+        }
+        let keys: Vec<_> = providers
+            .iter()
+            .map(|(agent, id)| (agent.slug(), id))
+            .collect();
+        let keys = serde_json::to_string(&keys)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT c.id, c.agent, c.external_id
+             FROM json_each(?) AS target
+             JOIN conversations AS c
+               ON c.agent = (target.value ->> 0)
+              AND c.external_id = (target.value ->> 1)
+             ORDER BY c.id",
+        )?;
+        for row in stmt.query_map([keys], |row| {
+            let agent = agent_from_slug(&row.get::<_, String>(1)?, 1)?;
+            Ok(((agent, row.get(2)?), row.get(0)?))
+        })? {
+            let (key, id) = row?;
+            matches.entry(key).or_default().push(id);
+        }
+        Ok(matches)
     }
 
     /// Get all conversations (for rebuilding Tantivy index)
@@ -684,6 +812,10 @@ impl Storage {
         // Get messages
         let messages = self.get_messages(row.id)?;
         let usage = self.get_usage(row.id)?;
+        let links = self
+            .conversation_links(&[id])?
+            .remove(&id)
+            .unwrap_or_default();
 
         // Reconstruct source_files from the fingerprint (simplified)
         let source_file = SourceFile {
@@ -710,6 +842,7 @@ impl Storage {
                 record_kind: Some(row.record_kind),
                 is_synthetic: row.is_synthetic,
             },
+            links,
         }))
     }
 
@@ -1566,6 +1699,14 @@ fn sqlite_counter(value: u64) -> i64 {
     value.min(i64::MAX as u64) as i64
 }
 
+fn read_conversation_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationLink> {
+    Ok(ConversationLink {
+        link_kind: row.get(1)?,
+        agent: agent_from_slug(&row.get::<_, String>(2)?, 2)?,
+        external_id: row.get(3)?,
+    })
+}
+
 fn nonnegative_i64(value: i64) -> u64 {
     value.max(0) as u64
 }
@@ -1573,9 +1714,11 @@ fn nonnegative_i64(value: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indexer::REDACTION_MIGRATION_STATE_KEY;
+    use crate::model::S2CODE_PROVIDER_LINK_KIND;
     use tempfile::NamedTempFile;
 
-    fn create_v3_database(path: &Path) -> Connection {
+    fn create_database_at_version(path: &Path, version: u32) -> Connection {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
@@ -1585,7 +1728,10 @@ mod tests {
                 );",
             )
             .unwrap();
-        for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 3) {
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= version)
+        {
             connection.execute_batch(migration.sql).unwrap();
             connection
                 .execute(
@@ -1630,6 +1776,7 @@ mod tests {
             ],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         }
     }
 
@@ -1661,6 +1808,184 @@ mod tests {
         let stats = storage.stats().unwrap();
         assert_eq!(stats.total_conversations, 1);
         assert_eq!(stats.total_messages, 2);
+    }
+
+    fn provider_link(external_id: &str) -> ConversationLink {
+        ConversationLink {
+            link_kind: S2CODE_PROVIDER_LINK_KIND.into(),
+            agent: Agent::OpenCode,
+            external_id: external_id.into(),
+        }
+    }
+
+    #[test]
+    fn upsert_replaces_links_atomically_and_deduplicates() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut conv = create_test_conversation();
+        let old = provider_link("ses_old");
+        let new = provider_link("ses_new");
+        conv.links = vec![old.clone(), old.clone()];
+        let id = storage.upsert_conversation(&conv).unwrap().conversation_id;
+        assert_eq!(
+            storage.get_conversation(id).unwrap().unwrap().links,
+            [old.clone()]
+        );
+
+        storage
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_test_link BEFORE INSERT ON conversation_links
+             WHEN NEW.external_id = 'ses_reject'
+             BEGIN SELECT RAISE(ABORT, 'test link rejected'); END;",
+            )
+            .unwrap();
+        conv.links = vec![new.clone(), provider_link("ses_reject")];
+        conv.source_fingerprint = "changed".into();
+        conv.messages[0].content = "Updated message".into();
+        assert!(storage.upsert_conversation(&conv).is_err());
+        let stored = storage.get_conversation(id).unwrap().unwrap();
+        assert_eq!(stored.links, [old]);
+        assert_eq!(stored.messages[0].content, "Hello");
+        assert_eq!(stored.source_fingerprint, "abc123");
+
+        conv.links = vec![new.clone()];
+        let outcome = storage.upsert_conversation(&conv).unwrap();
+        assert!(outcome.changed && !outcome.inserted);
+        assert_eq!(outcome.conversation_id, id);
+        assert_eq!(storage.get_conversation(id).unwrap().unwrap().links, [new]);
+
+        conv.links.clear();
+        conv.source_fingerprint = "links-cleared".into();
+        storage.upsert_conversation(&conv).unwrap();
+        assert!(storage.conversation_links(&[id]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn link_lookups_return_all_claimants_and_provider_matches() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut conv = create_test_conversation();
+        let shared = provider_link("ses_shared");
+        let other = provider_link("ses_other");
+        conv.links = vec![shared.clone(), other.clone()];
+        let first = storage.upsert_conversation(&conv).unwrap().conversation_id;
+        conv.links = vec![shared.clone()];
+        conv.source_path = "/test/second.jsonl".into();
+        let second = storage.upsert_conversation(&conv).unwrap().conversation_id;
+
+        conv.links.clear();
+        conv.agent = Agent::OpenCode;
+        conv.external_id = Some(shared.external_id.clone());
+        conv.source_path = "/test/provider.jsonl".into();
+        let provider = storage.upsert_conversation(&conv).unwrap().conversation_id;
+        conv.source_path = "/test/provider-copy.jsonl".into();
+        let copy = storage.upsert_conversation(&conv).unwrap().conversation_id;
+
+        let reader = Storage::open_read_only(temp_file.path()).unwrap().unwrap();
+        let links = reader
+            .conversation_links(&[second, first, second, provider])
+            .unwrap();
+        assert_eq!(
+            links,
+            HashMap::from([
+                (first, vec![other.clone(), shared.clone()]),
+                (second, vec![shared.clone()]),
+            ])
+        );
+        let another_kind = ConversationLink {
+            link_kind: "other_kind".into(),
+            ..shared.clone()
+        };
+        let claims = reader
+            .conversation_link_claimants(&[
+                shared.clone(),
+                other.clone(),
+                shared.clone(),
+                another_kind,
+            ])
+            .unwrap();
+        assert_eq!(
+            claims,
+            HashMap::from([(shared.clone(), vec![first, second]), (other, vec![first])])
+        );
+
+        let key = (Agent::OpenCode, shared.external_id.as_str());
+        let providers = reader
+            .provider_conversation_ids(&[key, key, (Agent::Codex, key.1)])
+            .unwrap();
+        assert_eq!(
+            providers,
+            HashMap::from([((Agent::OpenCode, shared.external_id), vec![provider, copy])])
+        );
+    }
+
+    #[test]
+    fn deleting_a_conversation_cascades_to_links() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut conv = create_test_conversation();
+        let link = provider_link("ses_linked");
+        conv.links = vec![link.clone()];
+        let id = storage.upsert_conversation(&conv).unwrap().conversation_id;
+        let summary = storage
+            .delete_missing_sources_with(&HashSet::from([conv.agent]), |_, _| Ok(false))
+            .unwrap();
+        assert_eq!(summary.deleted_ids, [id]);
+        assert!(
+            storage
+                .conversation_link_claimants(&[link])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn migration_006_preserves_v5_data_and_redaction_state() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let connection = create_database_at_version(temp_file.path(), 5);
+        let state = r#"{"version":1,"fingerprint":"redacted","completed_at":123}"#;
+        connection.execute_batch(
+            "INSERT INTO conversations
+                 (agent, external_id, title, source_path, indexed_at, source_mtime_max, source_fingerprint)
+             VALUES ('opencode', 'ses_legacy', 'Legacy', '/legacy/session', 0, 0, 'redacted-fp');
+             INSERT INTO messages (conversation_id, idx, role, content, content_hash)
+             VALUES (1, 0, 'user', 'Password: [REDACTED]', 'hash');",
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                [REDACTION_MIGRATION_STATE_KEY, state],
+            )
+            .unwrap();
+        drop(connection);
+
+        let legacy = Storage::open_read_only(temp_file.path()).unwrap().unwrap();
+        assert!(
+            legacy
+                .get_conversation(1)
+                .unwrap()
+                .unwrap()
+                .links
+                .is_empty()
+        );
+        drop(legacy);
+
+        let storage = Storage::new(temp_file.path()).unwrap();
+        let legacy = storage.get_conversation(1).unwrap().unwrap();
+        assert_eq!(legacy.title.as_deref(), Some("Legacy"));
+        assert_eq!(legacy.source_fingerprint, "redacted-fp");
+        assert_eq!(legacy.messages[0].content, "Password: [REDACTED]");
+        assert_eq!(
+            storage
+                .get_meta(REDACTION_MIGRATION_STATE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(state)
+        );
+        assert!(legacy.links.is_empty());
+        let v5_error = ensure_supported_schema_version_max(&storage.conn, 5).unwrap_err();
+        assert!(format!("{v5_error:#}").contains("schema version 6 is newer"));
     }
 
     #[test]
@@ -1755,7 +2080,7 @@ mod tests {
     #[test]
     fn migration_004_preserves_raw_dimensions_and_backfills_only_known_provenance() {
         let temp_file = NamedTempFile::new().unwrap();
-        let connection = create_v3_database(temp_file.path());
+        let connection = create_database_at_version(temp_file.path(), 3);
         connection
             .execute(
                 "INSERT INTO conversations
@@ -1853,7 +2178,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 5);
+        assert_eq!(latest, latest_supported_schema_version());
     }
 
     #[test]
@@ -1924,11 +2249,12 @@ mod tests {
     #[test]
     fn future_schema_versions_are_rejected_without_applying_missing_migrations() {
         let temp_file = NamedTempFile::new().unwrap();
-        let connection = create_v3_database(temp_file.path());
+        let connection = create_database_at_version(temp_file.path(), 3);
+        let future_version = latest_supported_schema_version() + 1;
         connection
             .execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, 0)",
-                [],
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, 0)",
+                [future_version],
             )
             .unwrap();
         drop(connection);
@@ -1937,12 +2263,13 @@ mod tests {
             Ok(_) => panic!("future schema must be rejected"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("schema version 6 is newer"));
+        let expected = format!("schema version {future_version} is newer");
+        assert!(format!("{error:#}").contains(&expected));
         let read_only_error = match Storage::open_read_only(temp_file.path()) {
             Ok(_) => panic!("future schema must be rejected read-only"),
             Err(error) => error,
         };
-        assert!(format!("{read_only_error:#}").contains("schema version 6 is newer"));
+        assert!(format!("{read_only_error:#}").contains(&expected));
 
         let connection = Connection::open_with_flags(
             temp_file.path(),
@@ -1963,8 +2290,7 @@ mod tests {
     #[test]
     fn v4_reader_rejects_database_with_redaction_fence() {
         let temp_file = NamedTempFile::new().unwrap();
-        drop(Storage::new(temp_file.path()).unwrap());
-        let connection = Connection::open(temp_file.path()).unwrap();
+        let connection = create_database_at_version(temp_file.path(), 5);
         let error = ensure_supported_schema_version_max(&connection, 4).unwrap_err();
         assert!(format!("{error:#}").contains("schema version 5 is newer"));
     }
@@ -2034,7 +2360,7 @@ mod tests {
     #[test]
     fn concurrent_openers_serialize_and_recheck_migrations() {
         let temp_file = NamedTempFile::new().unwrap();
-        drop(create_v3_database(temp_file.path()));
+        drop(create_database_at_version(temp_file.path(), 3));
         let path = temp_file.path().to_path_buf();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let handles = (0..2)
@@ -2052,15 +2378,15 @@ mod tests {
         }
 
         let storage = Storage::new(&path).unwrap();
-        let v5_markers: i64 = storage
+        let current_markers: i64 = storage
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
-                [],
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = ?",
+                [latest_supported_schema_version()],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(v5_markers, 1);
+        assert_eq!(current_markers, 1);
     }
 
     #[test]

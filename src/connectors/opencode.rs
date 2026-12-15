@@ -1129,6 +1129,7 @@ fn scan_legacy_storage(
                         ended_at,
                         messages,
                         usage,
+                        links: vec![],
                         metadata: ConversationMetadata {
                             logical_session_id: logical_session_ids
                                 .get(&session_id)
@@ -1548,6 +1549,7 @@ fn scan_opencode_database_matching(
             ended_at,
             messages,
             usage,
+            links: vec![],
             metadata: ConversationMetadata {
                 logical_session_id: logical_session_ids
                     .get(&session.id)

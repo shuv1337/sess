@@ -1044,6 +1044,7 @@ mod tests {
                 }],
                 usage: vec![],
                 metadata: Default::default(),
+                links: vec![],
             }
         }
     }
@@ -1489,6 +1490,7 @@ mod tests {
                 ..Default::default()
             }],
             metadata: Default::default(),
+            links: vec![],
         };
 
         let mut prepared = conversation;
@@ -1553,6 +1555,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
         index_conversation(&mut indexer, &conv, &mut IndexStats::default()).unwrap();
         indexer.tantivy.commit().unwrap();
@@ -1600,6 +1603,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
 
         let mut stats = IndexStats::default();
@@ -1649,6 +1653,7 @@ mod tests {
             }],
             usage: vec![],
             metadata: Default::default(),
+            links: vec![],
         };
 
         // Index twice with same fingerprint

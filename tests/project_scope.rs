@@ -46,6 +46,7 @@ fn make_conversation(
         }],
         usage: vec![],
         metadata: Default::default(),
+        links: vec![],
     }
 }
 
