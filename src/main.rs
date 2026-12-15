@@ -470,9 +470,12 @@ fn run() -> Result<()> {
                 bucket: bucket.into(),
             };
             let dataset = indexer.storage().usage_dataset()?;
-            let report = usage::build_report(&dataset, &filters);
+            let mut report = usage::build_report(&dataset, &filters);
 
             if json {
+                // Offender rankings can list every session in the corpus;
+                // their full cardinality stays in `total_offending_*`.
+                report.cache_health.truncate_offenders(top);
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if let Some(path) = html {
                 let document = usage::render_html(&report, top);

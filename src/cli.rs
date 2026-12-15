@@ -189,7 +189,9 @@ pub enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         bucket: UsageBucketArg,
 
-        /// Top attributed rows per breakdown (Unknown stays visible; JSON stays complete)
+        /// Top attributed rows per breakdown (Unknown stays visible). JSON keeps
+        /// every breakdown and trend row complete; only the cache-offender
+        /// rankings are bounded, with their full counts reported
         #[arg(long, default_value = "10")]
         top: usize,
 
