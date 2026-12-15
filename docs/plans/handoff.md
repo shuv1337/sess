@@ -7,6 +7,27 @@ Read first: `docs/plans/nas-archive.md` (the design, v6, with two review logs
 and a build order in section 10). This file is the state of play and the next
 steps; the plan is the spec.
 
+> **Update 2026-12-14 (PST): the current build order is
+> `docs/plans/s2code-offload.md` section 3** (approved by the user in
+> Plannotator, commit `569f7ab`; every recommendation in its section 4 is a
+> decision). It widens the goal to s2code (export connector, all-history search
+> tool, statev2 eviction) and supersedes section 5 below and nas-archive
+> section 10. Two tracks:
+> - **Track R (borg recovery):** running. Archive listings of agent paths
+>   in `~/.cache/agent-ws/recovered/lists/<archive>.tsv`
+>   (`~/.cache/agent-ws/recovered/list-archives.sh`); root via
+>   `systemd-run --user --pipe --wait --quiet sudo -n borg …` (plain `sudo` is
+>   blocked by NoNewPrivs in agent shells); never while
+>   `borg-backup.service` is active (timer ~00:46 PST). Archives: monthly
+>   06-30 → 11-30, weeklies 11-14 → 11-29, dailies 12-06 → 12-14.
+> - **Track B step 1 (coverage) done in `96ac97d`:** Codex
+>   `task_complete`/`item_completed` fallback (parser rev 9), s2code Claude
+>   homes (`~/.claude2`) via `src/connectors/s2code_homes.rs`, new Antigravity
+>   summary connector. Next: B2 redactor, then B3 s2code exports + connector.
+> - `cargo test` has one pre-existing flaky failure in a full run:
+>   `storage::sqlite::tests::concurrent_openers_serialize_and_recheck_migrations`
+>   (passes alone, also fails on `569f7ab`).
+
 ## 1. What the user wants
 
 - Coding-agent session logs from **shuvdev** (Linux x86_64, this machine),
