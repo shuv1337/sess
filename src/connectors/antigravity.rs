@@ -26,7 +26,7 @@ use crate::connectors::{
 };
 use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, parse_timestamp};
 
-const PARSER_REVISION: &str = "2";
+const PARSER_REVISION: &str = "3";
 const SUMMARY_DB: &str = "conversation_summaries.db";
 /// s2code's ACP profiles store its injected instructions as the preview.
 const HARNESS_PREVIEW_PREFIX: &str = "<t3_code_instructions>";
@@ -437,7 +437,7 @@ fn build_conversation(
 ) -> Option<(bool, Conversation)> {
     let title = Some(row.title.trim())
         .filter(|title| !title.is_empty())
-        .map(|title| crate::model::truncate_title(title, 100));
+        .map(str::to_owned);
     let preview = row.preview.trim();
     let preview =
         (!preview.is_empty() && !preview.starts_with(HARNESS_PREVIEW_PREFIX)).then_some(preview);
@@ -459,11 +459,8 @@ fn build_conversation(
         return None;
     }
 
-    let title = title.or_else(|| {
-        preview.map(|preview| {
-            crate::model::truncate_title(preview.lines().next().unwrap_or(preview), 100)
-        })
-    });
+    let title = title.or_else(|| preview.map(str::to_owned));
+
     let ended_at = summary_time(&row.last_modified);
     let started_at = [summary_time(&row.last_user_input), ended_at]
         .into_iter()

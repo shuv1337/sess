@@ -674,6 +674,93 @@ fn incremental_index_recovers_preserved_mtime_archive_move() {
 }
 
 #[test]
+fn codex_index_redacts_every_store_without_churn_and_safe_fallback_title() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let sessions = home_dir.join(".codex/sessions/2026/12/14");
+    std::fs::create_dir_all(&sessions).expect("sessions");
+
+    let jwt = format!(
+        "eyJ{}.{}.{}",
+        "A".repeat(48),
+        "B".repeat(64),
+        "C".repeat(64)
+    );
+    let secret = "fixture-index-secret-123";
+    let rollout = [
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "redaction-e2e", "cwd": "/fixture/project"}
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-14T12:00:00Z",
+            "payload": {"type": "user_message", "message": format!("{jwt} API_KEY={secret}")}
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-14T12:00:01Z",
+            "payload": {"type": "agent_message", "message": "safe searchable answer"}
+        }),
+    ]
+    .into_iter()
+    .map(|value| value.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(sessions.join("rollout-redaction.jsonl"), rollout).expect("rollout");
+
+    isolated_index_command(&data_dir, &home_dir)
+        .arg("--full")
+        .assert()
+        .success();
+    let second = isolated_index_command(&data_dir, &home_dir)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(
+        String::from_utf8(second)
+            .unwrap()
+            .contains("(0 new, 0 updated)")
+    );
+
+    let storage = Storage::new(&data_dir.join("sess.db")).expect("storage");
+    let row = storage.get_all_conversations().unwrap().pop().unwrap();
+    let conversation = storage.get_conversation(row.id).unwrap().unwrap();
+    let stored = serde_json::to_string(&conversation).unwrap();
+    assert!(!stored.contains(&jwt));
+    assert!(!stored.contains(secret));
+    assert!(conversation.derive_title().contains("***REDACTED:jwt***"));
+    drop(storage);
+
+    let run_json = |args: &[&str]| {
+        let mut command = Command::cargo_bin("sess").unwrap();
+        command
+            .env("HOME", &home_dir)
+            .env("CODEX_HOME", home_dir.join(".codex"))
+            .env("XDG_DATA_HOME", home_dir.join(".local/share"))
+            .env_remove("S2CODE_HOME")
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--no-semantic")
+            .arg("--no-auto-index")
+            .arg("--all")
+            .args(args);
+        let output = command.assert().success().get_output().stdout.clone();
+        serde_json::from_slice::<Value>(&output).unwrap()
+    };
+    let search = run_json(&["search", "safe searchable answer", "--json"]);
+    let view = run_json(&["view", &row.id.to_string(), "--json"]);
+    for output in [search, view] {
+        let output = serde_json::to_string(&output).unwrap();
+        assert!(!output.contains(&jwt));
+        assert!(!output.contains(secret));
+    }
+}
+
+#[test]
 fn incremental_index_retires_existing_antigravity_copies_with_default_cleanup() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");

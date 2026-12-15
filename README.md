@@ -159,6 +159,45 @@ running migrations, or mutating SQLite, Tantivy, or embeddings. Use `index
 files. Full and rebuild are distinct modes, and rebuild and dry-run are
 intentionally mutually exclusive.
 
+### Redaction
+
+Every connector result passes through the same deterministic redactor before
+SQLite, Tantivy, or semantic embeddings receive it. Titles and message text are
+covered, so derived search content and previews are covered too. Built-in rules
+recognize bearer tokens, OpenAI- and GitHub-style tokens, AWS access keys and
+secret-key assignments, PEM private keys, JWTs, and assignments whose key name
+looks secret-bearing. Matches become `***REDACTED:<type>***`; source transcripts
+on disk are never modified.
+
+After installing a version with new redaction rules, migrate retained rows whose
+source no longer exists and rebuild Tantivy in one command:
+
+```bash
+# Read-only counts by redaction type
+./target/release/sess --no-semantic redact --migrate --dry-run
+
+# Transactional SQLite batches, embedding invalidation, Tantivy rebuild,
+# and persisted migration completion state
+./target/release/sess --no-semantic redact --migrate
+```
+
+`sess stats --json` reports `redaction.current`, the active version and
+fingerprint, and the last completed migration timestamp. A changed built-in
+version or extra-pattern file makes `current` false until the migration runs;
+it also forces one unbounded connector scan and changes every connector source
+fingerprint.
+
+Optional site-specific rules live at
+`$XDG_CONFIG_HOME/sess/redaction-patterns.txt` (normally
+`~/.config/sess/redaction-patterns.txt`). The UTF-8 file contains one rule per
+line as `TYPE<TAB>REGEX`; blank lines and lines beginning with `#` are ignored.
+The complete regex match is replaced and `TYPE` may contain letters, numbers,
+`_`, or `-`. Invalid UTF-8, malformed lines, or invalid regular expressions are
+fatal startup errors rather than silently skipped rules. The exact file bytes
+are hashed into the redactor and source fingerprints.
+Removing or weakening an extra rule re-indexes source-backed rows under the
+new weaker policy; source-less rows retain prior redaction markers.
+
 ### Supported sources
 
 | Source | Default location | Override |

@@ -18,7 +18,7 @@ use crate::model::{
     source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "5";
+const PARSER_REVISION: &str = "6";
 
 const PI_STANDARD_TOKEN_SEMANTICS: &str = "pi.reported-total-with-additive-components.v1";
 const PI_CURSOR_TOKEN_SEMANTICS: &str = "pi.cursor-sdk.cumulative-reported-total.v1";
@@ -913,10 +913,10 @@ fn parse_pi_family_session(path: &Path, agent: Agent) -> Result<Option<Conversat
             .and_then(decode_safe_path)
     });
 
-    let title = messages.iter().find(|m| m.role == Role::User).map(|m| {
-        let first_line = m.content.lines().next().unwrap_or(&m.content);
-        crate::model::truncate_title(first_line, 100)
-    });
+    let title = messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone());
 
     let started_at = timestamps.iter().min().copied();
     let ended_at = timestamps.iter().max().copied();

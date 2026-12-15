@@ -17,7 +17,7 @@ use crate::model::{
     parse_timestamp, source_fingerprint,
 };
 
-const CODEX_PARSER_REVISION: &str = "10";
+const CODEX_PARSER_REVISION: &str = "11";
 
 /// Per-turn fallback text. External-runtime rollouts (e.g. Pi reviewers driven
 /// through Codex) carry no `response_item` messages: the prompt survives only
@@ -683,22 +683,18 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
         }
     }
 
-    let title = user_title_candidates
-        .first()
-        .map(String::as_str)
+    // Keep fallback text untruncated so the shared redaction boundary sees a
+    // complete secret before Conversation::derive_title truncates it.
+    let title = session_title
+        .or_else(|| user_title_candidates.first().cloned())
         .or_else(|| {
             messages
                 .iter()
                 .find(|message| {
                     message.role == Role::User && !is_codex_context_message(&message.content)
                 })
-                .map(|message| message.content.as_str())
-        })
-        .map(|content| {
-            let first_line = content.lines().next().unwrap_or(content);
-            crate::model::truncate_title(first_line, 100)
-        })
-        .or(session_title);
+                .map(|message| message.content.clone())
+        });
 
     let started_at = timestamps.iter().min().copied();
     let ended_at = timestamps.iter().max().copied();
@@ -910,10 +906,10 @@ fn parse_codex_json(path: &Path) -> Result<Option<Conversation>> {
         return Ok(None);
     }
 
-    let title = messages.iter().find(|m| m.role == Role::User).map(|m| {
-        let first_line = m.content.lines().next().unwrap_or(&m.content);
-        crate::model::truncate_title(first_line, 100)
-    });
+    let title = messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone());
 
     let started_at = timestamps.iter().min().copied();
     let ended_at = timestamps.iter().max().copied();

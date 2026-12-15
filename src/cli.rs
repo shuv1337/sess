@@ -121,6 +121,17 @@ pub enum Commands {
         dry_run: bool,
     },
 
+    /// Redact secrets already stored in the index
+    Redact {
+        /// Rewrite SQLite and rebuild derived search data
+        #[arg(long, required = true)]
+        migrate: bool,
+
+        /// Report matches by type without writing anything
+        #[arg(long, requires = "migrate")]
+        dry_run: bool,
+    },
+
     /// Show index statistics
     Stats {
         /// Output as JSON
@@ -365,6 +376,15 @@ pub struct StatsOutput {
     pub total_messages: usize,
     pub index_size_bytes: u64,
     pub last_indexed_at: Option<String>,
+    pub redaction: RedactionStatusOutput,
+}
+
+#[derive(Serialize)]
+pub struct RedactionStatusOutput {
+    pub current: bool,
+    pub version: u32,
+    pub fingerprint: String,
+    pub completed_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -441,6 +461,12 @@ impl StatsOutput {
                     .map(|dt| dt.to_rfc3339())
                     .unwrap_or_default()
             }),
+            redaction: RedactionStatusOutput {
+                current: false,
+                version: crate::redaction::REDACTOR_VERSION,
+                fingerprint: String::new(),
+                completed_at: None,
+            },
         }
     }
 }
@@ -531,6 +557,19 @@ mod tests {
     #[test]
     fn cli_rejects_full_rebuild() {
         assert!(Cli::try_parse_from(["sess", "index", "--full", "--rebuild"]).is_err());
+    }
+
+    #[test]
+    fn cli_requires_explicit_redaction_migration() {
+        assert!(Cli::try_parse_from(["sess", "redact"]).is_err());
+        let cli = Cli::try_parse_from(["sess", "redact", "--migrate", "--dry-run"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Redact {
+                migrate: true,
+                dry_run: true
+            })
+        ));
     }
 
     #[test]

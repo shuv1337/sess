@@ -2,13 +2,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::connectors::{Connector, all_connectors};
 use crate::model::{Agent, Conversation};
+use crate::redaction::{
+    ConversationRedaction, REDACTOR_VERSION, RedactionCounts, RedactionMigrationReport,
+    RedactionMigrationState, Redactor,
+};
 use crate::search::{SemanticIndex, TantivyIndex};
 use crate::storage::sqlite::{MissingSource, StaleDeletionSummary};
 use crate::storage::{Storage, UpsertOutcome};
+
+pub const REDACTION_MIGRATION_STATE_KEY: &str = "redaction_migration_state";
+const REDACTION_MIGRATION_BATCH_SIZE: usize = 250;
 
 /// Index progress information
 #[derive(Debug, Clone)]
@@ -28,6 +35,7 @@ pub struct IndexStats {
     pub messages_indexed: usize,
     pub files_scanned: usize,
     pub time_ms: u64,
+    pub redactions: RedactionCounts,
 }
 
 /// Version of the Tantivy document format written by this binary.
@@ -50,11 +58,21 @@ pub struct Indexer {
     tantivy: TantivyIndex,
     semantic: Option<SemanticIndex>,
     data_dir: PathBuf,
+    redactor: Redactor,
 }
 
 impl Indexer {
     /// Create a new indexer
     pub fn new(data_dir: &PathBuf, enable_semantic: bool) -> Result<Self> {
+        let redactor = Redactor::load_default()?;
+        Self::new_with_redactor(data_dir.as_path(), enable_semantic, redactor)
+    }
+
+    pub fn new_with_redactor(
+        data_dir: &Path,
+        enable_semantic: bool,
+        redactor: Redactor,
+    ) -> Result<Self> {
         let db_path = data_dir.join("sess.db");
         let tantivy_path = data_dir.join("tantivy");
 
@@ -85,7 +103,8 @@ impl Indexer {
             storage,
             tantivy,
             semantic,
-            data_dir: data_dir.clone(),
+            data_dir: data_dir.to_path_buf(),
+            redactor,
         })
     }
 
@@ -132,6 +151,8 @@ impl Indexer {
             stats.files_scanned += scan.len();
 
             for conv in scan {
+                let (conv, redaction) = self.prepare_conversation(conv);
+                stats.redactions.merge(&redaction.counts);
                 self.index_conversation(&conv, &mut stats)?;
             }
         }
@@ -146,6 +167,7 @@ impl Indexer {
         for connector in &connectors {
             if completed_agents.contains(&connector.agent()) {
                 self.record_connector_parser_revision(connector.as_ref())?;
+                self.record_connector_redactor_fingerprint(connector.as_ref())?;
                 self.record_connector_root_fingerprint(
                     connector.as_ref(),
                     observed_root_fingerprints
@@ -253,6 +275,8 @@ impl Indexer {
             stats.files_scanned += conversations.len();
 
             for conv in conversations {
+                let (conv, redaction) = self.prepare_conversation(conv);
+                stats.redactions.merge(&redaction.counts);
                 // Check if we need to reindex
                 if !self
                     .storage
@@ -282,6 +306,7 @@ impl Indexer {
         for connector in &connectors {
             if completed_agents.contains(&connector.agent()) {
                 self.record_connector_parser_revision(connector.as_ref())?;
+                self.record_connector_redactor_fingerprint(connector.as_ref())?;
                 self.record_connector_root_fingerprint(
                     connector.as_ref(),
                     observed_root_fingerprints
@@ -389,6 +414,14 @@ impl Indexer {
         Ok(())
     }
 
+    fn prepare_conversation(
+        &self,
+        mut conversation: Conversation,
+    ) -> (Conversation, ConversationRedaction) {
+        let redaction = self.redactor.redact_conversation(&mut conversation);
+        (conversation, redaction)
+    }
+
     /// Index embeddings for all conversations
     fn index_embeddings(&mut self) -> Result<()> {
         if let Some(ref semantic) = self.semantic {
@@ -437,6 +470,137 @@ impl Indexer {
     /// Get semantic index reference
     pub fn semantic(&self) -> Option<&SemanticIndex> {
         self.semantic.as_ref()
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    /// Redact stored rows that can no longer be reconstructed from source,
+    /// then rebuild every derived search document before recording completion.
+    pub fn migrate_redaction(&mut self) -> Result<RedactionMigrationReport> {
+        use crate::storage::sqlite::{
+            StoredConversationTextUpdate, StoredMessageTextUpdate, StoredUsageTextUpdate,
+        };
+
+        // Tantivy's writer lock serializes this command with every index/rebuild
+        // writer before SQLite text can change.
+        self.tantivy.start_writer()?;
+        if !self.redaction_migration_is_current()? {
+            self.storage.delete_all_embeddings()?;
+        }
+        let mut report = RedactionMigrationReport::default();
+        let mut after_id = 0;
+
+        loop {
+            let batch = self
+                .storage
+                .stored_text_batch_after(after_id, REDACTION_MIGRATION_BATCH_SIZE)?;
+            if batch.is_empty() {
+                break;
+            }
+            after_id = batch.last().expect("non-empty batch").id;
+            let mut updates = Vec::new();
+
+            for conversation in batch {
+                report.conversations_scanned += 1;
+                let redacted_title = conversation
+                    .title
+                    .as_deref()
+                    .map(|title| self.redactor.redact(title));
+                if let Some(redacted) = &redacted_title {
+                    report.counts.merge(&redacted.counts);
+                }
+                let title_changed = redacted_title.as_ref().is_some_and(|redacted| {
+                    Some(redacted.text.as_str()) != conversation.title.as_deref()
+                });
+
+                let mut message_updates = Vec::new();
+                for message in conversation.messages {
+                    let redacted = self.redactor.redact(&message.content);
+                    report.counts.merge(&redacted.counts);
+                    if redacted.text != message.content {
+                        report.messages_changed += 1;
+                        message_updates.push(StoredMessageTextUpdate {
+                            id: message.id,
+                            content: redacted.text,
+                        });
+                    }
+                }
+
+                let mut usage_updates = Vec::new();
+                for usage in conversation.usage {
+                    let redacted_task = usage
+                        .task
+                        .as_deref()
+                        .map(|value| self.redactor.redact(value));
+                    let redacted_url = usage
+                        .billing_base_url
+                        .as_deref()
+                        .map(|value| self.redactor.redact(value));
+                    if let Some(redacted) = &redacted_task {
+                        report.counts.merge(&redacted.counts);
+                    }
+                    if let Some(redacted) = &redacted_url {
+                        report.counts.merge(&redacted.counts);
+                    }
+                    let task = redacted_task.map(|value| value.text);
+                    let billing_base_url = redacted_url.map(|value| value.text);
+                    if task != usage.task || billing_base_url != usage.billing_base_url {
+                        usage_updates.push(StoredUsageTextUpdate {
+                            id: usage.id,
+                            task,
+                            billing_base_url,
+                        });
+                    }
+                }
+
+                if title_changed {
+                    report.titles_changed += 1;
+                }
+                if title_changed || !message_updates.is_empty() || !usage_updates.is_empty() {
+                    report.conversations_changed += 1;
+                    updates.push(StoredConversationTextUpdate {
+                        id: conversation.id,
+                        title: redacted_title.map(|redacted| redacted.text),
+                        title_changed,
+                        messages: message_updates,
+                        usage: usage_updates,
+                    });
+                }
+            }
+
+            self.storage.apply_stored_text_updates(&updates)?;
+        }
+
+        self.rebuild()?;
+        report.rebuilt_tantivy = true;
+        let state = RedactionMigrationState {
+            version: REDACTOR_VERSION,
+            fingerprint: self.redactor.fingerprint().to_string(),
+            completed_at: chrono::Utc::now().timestamp_millis(),
+        };
+        self.storage.set_meta(
+            REDACTION_MIGRATION_STATE_KEY,
+            &serde_json::to_string(&state)?,
+        )?;
+
+        Ok(report)
+    }
+
+    pub fn redaction_migration_state(&self) -> Result<Option<RedactionMigrationState>> {
+        self.storage
+            .get_meta(REDACTION_MIGRATION_STATE_KEY)?
+            .map(|value| {
+                serde_json::from_str(&value).context("Invalid persisted redaction migration state")
+            })
+            .transpose()
+    }
+
+    pub fn redaction_migration_is_current(&self) -> Result<bool> {
+        Ok(self.redaction_migration_state()?.is_some_and(|state| {
+            state.version == REDACTOR_VERSION && state.fingerprint == self.redactor.fingerprint()
+        }))
     }
 
     /// Check if we need to auto-index on startup
@@ -520,6 +684,7 @@ impl Indexer {
         full: bool,
     ) -> Result<IndexDryRunReport> {
         let mut report = IndexDryRunReport::default();
+        let redactor = Redactor::load_default()?;
 
         let since_ts = Self::dry_run_since_ts_from(storage, full)?;
 
@@ -539,8 +704,14 @@ impl Indexer {
             let scan_since_ts = if full {
                 None
             } else {
-                Self::connector_scan_plan_from(storage, connector.as_ref(), &roots, since_ts)?
-                    .since_ts
+                Self::connector_scan_plan_from(
+                    storage,
+                    connector.as_ref(),
+                    &roots,
+                    since_ts,
+                    redactor.fingerprint(),
+                )?
+                .since_ts
             };
             let scan = connector.scan(&roots, scan_since_ts)?;
             let mut scan_complete = scan.complete;
@@ -561,6 +732,9 @@ impl Indexer {
             let agent = connector.agent();
             *report.would_scan_by_agent.entry(agent).or_insert(0) += conversations.len();
             for conv in conversations {
+                let mut conv = conv;
+                let redaction = redactor.redact_conversation(&mut conv);
+                report.redactions.merge(&redaction.counts);
                 let exists_in_db = storage.map_or(Ok(true), |storage| {
                     storage.needs_reindex(&conv.source_path, &conv.source_fingerprint)
                 })?;
@@ -618,7 +792,13 @@ impl Indexer {
         roots: &[PathBuf],
         since_ts: Option<i64>,
     ) -> Result<ConnectorScanPlan> {
-        Self::connector_scan_plan_from(Some(&self.storage), connector, roots, since_ts)
+        Self::connector_scan_plan_from(
+            Some(&self.storage),
+            connector,
+            roots,
+            since_ts,
+            self.redactor.fingerprint(),
+        )
     }
 
     fn connector_scan_plan_from(
@@ -626,6 +806,7 @@ impl Indexer {
         connector: &dyn Connector,
         roots: &[PathBuf],
         since_ts: Option<i64>,
+        redactor_fingerprint: &str,
     ) -> Result<ConnectorScanPlan> {
         let mut requires_unbounded_scan = false;
 
@@ -644,6 +825,25 @@ impl Indexer {
                 );
                 requires_unbounded_scan = true;
             }
+        }
+
+        let key = format!(
+            "connector_redactor_fingerprint_{}",
+            connector.agent().slug()
+        );
+        let indexed_redactor_fingerprint = storage
+            .map(|storage| storage.get_meta(&key))
+            .transpose()?
+            .flatten();
+        if indexed_redactor_fingerprint.as_deref() != Some(redactor_fingerprint) {
+            tracing::info!(
+                agent = connector.agent().slug(),
+                redactor_fingerprint,
+                previous_redactor_fingerprint =
+                    indexed_redactor_fingerprint.as_deref().unwrap_or("none"),
+                "Redactor changed; performing full source rescan"
+            );
+            requires_unbounded_scan = true;
         }
 
         let root_fingerprint = Self::discovered_root_fingerprint(roots);
@@ -679,6 +879,14 @@ impl Indexer {
 
         let key = format!("connector_parser_revision_{}", connector.agent().slug());
         self.storage.set_meta(&key, revision)
+    }
+
+    fn record_connector_redactor_fingerprint(&self, connector: &dyn Connector) -> Result<()> {
+        let key = format!(
+            "connector_redactor_fingerprint_{}",
+            connector.agent().slug()
+        );
+        self.storage.set_meta(&key, self.redactor.fingerprint())
     }
 
     fn discovered_root_fingerprint(roots: &[PathBuf]) -> String {
@@ -775,6 +983,7 @@ pub struct IndexDryRunReport {
     pub would_delete: Vec<MissingSource>,
     pub uncertain_paths: Vec<(i64, PathBuf, String)>,
     pub stale_cleanup_enabled: bool,
+    pub redactions: RedactionCounts,
 }
 
 /// Data-dir setting: delete indexed conversations whose source file or row
@@ -785,6 +994,58 @@ pub const STALE_CLEANUP_KEY: &str = "stale_cleanup";
 
 pub fn stale_cleanup_enabled(storage: &Storage) -> Result<bool> {
     Ok(storage.get_meta(STALE_CLEANUP_KEY)?.as_deref() == Some("on"))
+}
+
+/// Read-only preview for `sess redact --migrate --dry-run`.
+pub fn redaction_dry_run_from(data_dir: &Path) -> Result<RedactionMigrationReport> {
+    let redactor = Redactor::load_default()?;
+    let Some(storage) = Storage::open_read_only(&data_dir.join("sess.db"))? else {
+        return Ok(RedactionMigrationReport::default());
+    };
+    let mut report = RedactionMigrationReport::default();
+    let mut after_id = 0;
+
+    loop {
+        let batch = storage.stored_text_batch_after(after_id, REDACTION_MIGRATION_BATCH_SIZE)?;
+        if batch.is_empty() {
+            break;
+        }
+        after_id = batch.last().expect("non-empty batch").id;
+        for conversation in batch {
+            report.conversations_scanned += 1;
+            let mut changed = false;
+            if let Some(title) = conversation.title {
+                let redacted = redactor.redact(&title);
+                report.counts.merge(&redacted.counts);
+                if redacted.text != title {
+                    report.titles_changed += 1;
+                    changed = true;
+                }
+            }
+            for message in conversation.messages {
+                let redacted = redactor.redact(&message.content);
+                report.counts.merge(&redacted.counts);
+                if redacted.text != message.content {
+                    report.messages_changed += 1;
+                    changed = true;
+                }
+            }
+            for usage in conversation.usage {
+                for value in [usage.task, usage.billing_base_url].into_iter().flatten() {
+                    let redacted = redactor.redact(&value);
+                    report.counts.merge(&redacted.counts);
+                    if redacted.text != value {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                report.conversations_changed += 1;
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -830,6 +1091,9 @@ mod tests {
 
         indexer
             .record_connector_parser_revision(&connector)
+            .unwrap();
+        indexer
+            .record_connector_redactor_fingerprint(&connector)
             .unwrap();
         assert_eq!(
             indexer
@@ -879,6 +1143,9 @@ mod tests {
         indexer
             .record_connector_parser_revision(&connector)
             .unwrap();
+        indexer
+            .record_connector_redactor_fingerprint(&connector)
+            .unwrap();
 
         let unchanged_plan = indexer
             .connector_scan_plan(&connector, &roots, Some(1234))
@@ -900,6 +1167,9 @@ mod tests {
             .unwrap();
         indexer
             .record_connector_parser_revision(&connector)
+            .unwrap();
+        indexer
+            .record_connector_redactor_fingerprint(&connector)
             .unwrap();
 
         assert_eq!(
@@ -939,6 +1209,49 @@ mod tests {
             .unwrap();
         assert_eq!(changed_plan.since_ts, None);
         assert_ne!(changed_plan.root_fingerprint, initial_fingerprint);
+    }
+
+    #[test]
+    fn changed_extra_patterns_force_unbounded_connector_rescan() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        let patterns = temp_dir.path().join("redaction-patterns.txt");
+        std::fs::write(&patterns, "internal_id\tACME-[0-9]{6}\n").unwrap();
+        let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+        let roots = vec![temp_dir.path().join("pi-agent")];
+        std::fs::create_dir_all(&roots[0]).unwrap();
+
+        let first_redactor = Redactor::from_optional_file(Some(&patterns)).unwrap();
+        let first_fingerprint = first_redactor.fingerprint().to_string();
+        let first = Indexer::new_with_redactor(&data_dir, false, first_redactor).unwrap();
+        let root_fingerprint = Indexer::discovered_root_fingerprint(&roots);
+        first
+            .record_connector_root_fingerprint(&connector, &root_fingerprint)
+            .unwrap();
+        first.record_connector_parser_revision(&connector).unwrap();
+        first
+            .record_connector_redactor_fingerprint(&connector)
+            .unwrap();
+        assert_eq!(
+            first
+                .connector_scan_plan(&connector, &roots, Some(1234))
+                .unwrap()
+                .since_ts,
+            Some(1234)
+        );
+        drop(first);
+
+        std::fs::write(&patterns, "internal_id\tACME-[0-9]{7}\n").unwrap();
+        let second_redactor = Redactor::from_optional_file(Some(&patterns)).unwrap();
+        assert_ne!(second_redactor.fingerprint(), first_fingerprint);
+        let second = Indexer::new_with_redactor(&data_dir, false, second_redactor).unwrap();
+        assert_eq!(
+            second
+                .connector_scan_plan(&connector, &roots, Some(1234))
+                .unwrap()
+                .since_ts,
+            None
+        );
     }
 
     #[test]
@@ -988,6 +1301,67 @@ mod tests {
 
         let count = indexer.tantivy().doc_count().unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn indexer_prepares_redacted_title_messages_and_fingerprint() {
+        let temp_dir = TempDir::new().unwrap();
+        let indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
+        let original_fingerprint = "raw-source-fingerprint";
+        let conversation = crate::model::Conversation {
+            agent: Agent::Codex,
+            external_id: Some("redaction-boundary".to_string()),
+            title: Some("Use sk-proj-abcdefghijklmnopqrstuvwxyz012345".to_string()),
+            workspace: None,
+            source_path: temp_dir.path().join("fixture.jsonl"),
+            source_files: Vec::new(),
+            source_fingerprint: original_fingerprint.to_string(),
+            started_at: None,
+            ended_at: None,
+            messages: vec![crate::model::Message {
+                idx: 0,
+                role: crate::model::Role::User,
+                content: "PASSWORD=correct-horse-battery-staple".to_string(),
+                timestamp: None,
+                model: None,
+            }],
+            usage: vec![crate::model::UsageRecord {
+                metadata: crate::model::UsageMetadata {
+                    task: Some("--token fixture-task-secret-123".to_string()),
+                    billing_base_url: Some(
+                        "https://user:fixture-url-secret-123@example.invalid".to_string(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            metadata: Default::default(),
+        };
+
+        let (prepared, redaction) = indexer.prepare_conversation(conversation);
+        assert_eq!(redaction.counts.by_type.get("openai_api_key"), Some(&1));
+        assert_eq!(redaction.counts.by_type.get("credential"), Some(&2));
+        assert_eq!(
+            prepared.title.as_deref(),
+            Some("Use ***REDACTED:openai_api_key***")
+        );
+        assert_eq!(
+            prepared.messages[0].content,
+            "PASSWORD=***REDACTED:credential***"
+        );
+        assert_eq!(
+            prepared.usage[0].metadata.task.as_deref(),
+            Some("--token ***REDACTED:credential***")
+        );
+        assert_eq!(
+            prepared.usage[0].metadata.billing_base_url.as_deref(),
+            Some("https://user:***REDACTED:url_password***@example.invalid")
+        );
+        assert_ne!(prepared.source_fingerprint, original_fingerprint);
+        assert_eq!(
+            prepared.source_fingerprint,
+            indexer.redactor.source_fingerprint(original_fingerprint)
+        );
     }
 
     #[test]

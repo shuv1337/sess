@@ -8,6 +8,7 @@ mod cli;
 mod connectors;
 mod indexer;
 mod model;
+mod redaction;
 mod scope;
 mod search;
 mod sources;
@@ -112,7 +113,11 @@ fn run() -> Result<()> {
     // behavior for the sess data directory.
     if !matches!(
         &cli.command,
-        Some(Commands::Index { dry_run: true, .. } | Commands::Sources { .. })
+        Some(
+            Commands::Index { dry_run: true, .. }
+                | Commands::Redact { dry_run: true, .. }
+                | Commands::Sources { .. }
+        )
     ) {
         std::fs::create_dir_all(&data_dir)?;
     }
@@ -263,6 +268,7 @@ fn run() -> Result<()> {
                 for (agent, count) in &report.would_scan_by_agent {
                     println!("  {}: {}", agent.display_name(), count);
                 }
+                print_redaction_counts(&report.redactions);
                 println!("Would insert: {}", report.would_insert);
                 println!("Would update: {}", report.would_update);
                 if report.stale_cleanup_enabled {
@@ -314,6 +320,41 @@ fn run() -> Result<()> {
                 stats.messages_indexed,
                 stats.time_ms
             );
+            print_redaction_counts(&stats.redactions);
+        }
+        Some(Commands::Redact {
+            migrate: _,
+            dry_run,
+        }) => {
+            let report = if dry_run {
+                indexer::redaction_dry_run_from(&data_dir)?
+            } else {
+                let mut indexer = Indexer::new(&data_dir, !flags.no_semantic)?;
+                indexer.migrate_redaction()?
+            };
+            if dry_run {
+                println!(
+                    "Scanned {} conversations; {} conversations, {} titles, and {} messages would change",
+                    report.conversations_scanned,
+                    report.conversations_changed,
+                    report.titles_changed,
+                    report.messages_changed,
+                );
+            } else {
+                println!(
+                    "Migrated {} conversations; changed {} conversations, {} titles, and {} messages",
+                    report.conversations_scanned,
+                    report.conversations_changed,
+                    report.titles_changed,
+                    report.messages_changed,
+                );
+            }
+            print_redaction_counts(&report.counts);
+            if report.rebuilt_tantivy {
+                println!("Rebuilt Tantivy from redacted SQLite data.");
+            } else if dry_run {
+                println!("Dry run: no SQLite, Tantivy, embedding, or migration-state writes.");
+            }
         }
         Some(Commands::Stats { json }) => {
             let _ = &flags;
@@ -325,6 +366,16 @@ fn run() -> Result<()> {
             if json {
                 let mut output = StatsOutput::from_storage_stats(stats);
                 output.scope = project_scope.as_ref().map(|s| s.describe());
+                let state = indexer.redaction_migration_state()?;
+                output.redaction = cli::RedactionStatusOutput {
+                    current: indexer.redaction_migration_is_current()?,
+                    version: redaction::REDACTOR_VERSION,
+                    fingerprint: indexer.redactor().fingerprint().to_string(),
+                    completed_at: state.and_then(|state| {
+                        chrono::DateTime::from_timestamp_millis(state.completed_at)
+                            .map(|date| date.with_timezone(&chrono::Local).to_rfc3339())
+                    }),
+                };
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
                 println!("Storage Statistics");
@@ -342,6 +393,24 @@ fn run() -> Result<()> {
                         .map(|dt| dt.to_rfc3339())
                         .unwrap_or_default();
                     println!("Last Indexed: {}", date);
+                }
+                let state = indexer.redaction_migration_state()?;
+                println!(
+                    "Redaction Migration: {}",
+                    if indexer.redaction_migration_is_current()? {
+                        "current"
+                    } else {
+                        "required"
+                    }
+                );
+                if let Some(state) = state
+                    && let Some(date) = chrono::DateTime::from_timestamp_millis(state.completed_at)
+                {
+                    println!(
+                        "Redaction Completed: {}",
+                        date.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S %Z")
+                    );
                 }
                 println!();
                 println!("By Agent:");
@@ -558,4 +627,15 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_redaction_counts(counts: &redaction::RedactionCounts) {
+    println!("Redactions by type:");
+    if counts.by_type.is_empty() {
+        println!("  none: 0");
+    } else {
+        for (kind, count) in &counts.by_type {
+            println!("  {kind}: {count}");
+        }
+    }
 }

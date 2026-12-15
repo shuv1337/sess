@@ -22,7 +22,7 @@ use crate::connectors::{
 };
 use crate::model::{Agent, Conversation, ConversationMetadata, Message, Role, source_fingerprint};
 
-const PARSER_REVISION: &str = "1";
+const PARSER_REVISION: &str = "2";
 const COMPACTION_DIR: &str = "compaction";
 const TRANSCRIPTS_DIR: &str = "agent-transcripts";
 const MAX_TOOL_INPUT_CHARS: usize = 2_000;
@@ -367,15 +367,9 @@ fn parse_cursor_transcript(
                 .and_then(|name| decode_project_dir(&name.to_string_lossy()))
         });
 
-    let title = first_user.map(|content| {
-        let prompt = request_text(content);
-        let first_line = prompt
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !is_wrapper_tag_line(line))
-            .unwrap_or("");
-        crate::model::truncate_title(first_line, 100)
-    });
+    let title = first_user
+        .map(request_text)
+        .map(|title| title.trim().to_string());
 
     let ended_at = meta.updated_at.unwrap_or(source.mtime).max(source.mtime);
     let started_at = meta
@@ -544,32 +538,6 @@ fn bridge_cwd(content: &str) -> Option<PathBuf> {
         .find_map(|line| line.strip_prefix("Current working directory: "))
         .map(|dir| PathBuf::from(dir.trim()))
         .filter(|dir| dir.is_absolute())
-}
-
-/// Cursor wraps prompts in lines like `<user_query>` or
-/// `<timestamp>…</timestamp>`; they make poor titles.
-fn is_wrapper_tag_line(line: &str) -> bool {
-    let is_tag = |tag: &str| {
-        tag.strip_prefix('<')
-            .and_then(|tag| tag.strip_suffix('>'))
-            .is_some_and(|name| {
-                let name = name.strip_prefix('/').unwrap_or(name);
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-    };
-    if is_tag(line) {
-        return true;
-    }
-    let Some(open_end) = line.find('>') else {
-        return false;
-    };
-    let Some(close_start) = line.rfind("</") else {
-        return false;
-    };
-    close_start > open_end
-        && is_tag(&line[..=open_end])
-        && is_tag(&line[close_start..])
-        && line[1..open_end] == line[close_start + 2..line.len() - 1]
 }
 
 /// Cursor names project directories after the workspace path with `/` (and
