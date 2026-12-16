@@ -16,7 +16,7 @@ use crate::model::{
     source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "4";
+const PARSER_REVISION: &str = "5";
 
 pub struct ClaudeCodeConnector {
     home_dir: Option<PathBuf>,
@@ -212,7 +212,9 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
     let mut external_id: Option<String> = None;
     let mut timestamps: Vec<i64> = Vec::new();
     let mut current_model: Option<String> = None;
-    let mut usage_by_message: HashMap<String, UsageRecord> = HashMap::new();
+    // Keyed by source event; the ordinal is the entry's first-seen line so
+    // equal-timestamp turns keep transcript order after deduplication.
+    let mut usage_by_message: HashMap<String, (usize, UsageRecord)> = HashMap::new();
 
     for (line_num, line) in reader.lines().enumerate() {
         let line = line.with_context(|| {
@@ -356,14 +358,14 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
                         let key = source_event_id.unwrap_or_else(|| format!("line-{line_num}"));
                         usage_by_message
                             .entry(key)
-                            .and_modify(|existing| {
+                            .and_modify(|(_, existing)| {
                                 if (record.total_tokens, record.timestamp)
                                     > (existing.total_tokens, existing.timestamp)
                                 {
                                     *existing = record.clone();
                                 }
                             })
-                            .or_insert(record);
+                            .or_insert((line_num, record));
                     }
                 }
             }
@@ -384,6 +386,8 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
     }
 
     let mut usage: Vec<_> = usage_by_message.into_values().collect();
+    usage.sort_by_key(|(ordinal, record)| (record.timestamp, *ordinal));
+    let usage: Vec<UsageRecord> = usage.into_iter().map(|(_, record)| record).collect();
     if messages.is_empty() && usage.is_empty() {
         return Ok(None);
     }
@@ -404,16 +408,6 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
         "claude-v{PARSER_REVISION}:{}",
         source_fingerprint(&source_files)
     );
-    usage.sort_by(|left, right| {
-        left.timestamp
-            .cmp(&right.timestamp)
-            .then_with(|| left.provider.cmp(&right.provider))
-            .then_with(|| left.model.cmp(&right.model))
-            .then_with(|| left.total_tokens.cmp(&right.total_tokens))
-            .then_with(|| left.input_tokens.cmp(&right.input_tokens))
-            .then_with(|| left.output_tokens.cmp(&right.output_tokens))
-    });
-
     let is_child = path
         .components()
         .any(|component| component.as_os_str() == "subagents");
@@ -501,6 +495,75 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 30);
         assert_eq!(usage.cache_write_tokens, 40);
         assert_eq!(usage.total_tokens, 100);
+    }
+
+    /// Two distinct turns logged in the same millisecond: a large cached read
+    /// followed by a small fresh turn, plus a later richer copy of the first.
+    const SAME_MILLISECOND_TURNS: &str = r#"{"type":"user","sessionId":"same-ms","cwd":"/test","message":{"role":"user","content":"Hello"},"timestamp":"2024-01-15T10:00:00.000Z"}
+{"type":"assistant","sessionId":"same-ms","message":{"id":"msg-cached","role":"assistant","content":"cached","model":"claude-test","usage":{"input_tokens":10,"output_tokens":50,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0}},"timestamp":"2024-01-15T10:00:05.123Z"}
+{"type":"assistant","sessionId":"same-ms","message":{"id":"msg-fresh","role":"assistant","content":"fresh","model":"claude-test","usage":{"input_tokens":90,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"timestamp":"2024-01-15T10:00:05.123Z"}
+{"type":"assistant","sessionId":"same-ms","message":{"id":"msg-cached","role":"assistant","content":"cached more","model":"claude-test","usage":{"input_tokens":10,"output_tokens":60,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0}},"timestamp":"2024-01-15T10:00:05.123Z"}
+"#;
+
+    #[test]
+    fn equal_timestamp_usage_keeps_first_seen_source_order() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(SAME_MILLISECOND_TURNS.as_bytes())
+            .unwrap();
+
+        let conversation = parse_claude_session(temp_file.path()).unwrap().unwrap();
+        let order: Vec<_> = conversation
+            .usage
+            .iter()
+            .map(|usage| (usage.source_event_id.as_deref(), usage.total_tokens))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (Some("message:msg-cached"), 100_070),
+                (Some("message:msg-fresh"), 100),
+            ],
+            "the richer duplicate wins but keeps its first-seen position"
+        );
+        assert!(
+            conversation
+                .source_fingerprint
+                .starts_with(&format!("claude-v{PARSER_REVISION}:"))
+        );
+    }
+
+    #[test]
+    fn equal_timestamp_read_drop_survives_indexing_into_usage_report() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("session.jsonl"), SAME_MILLISECOND_TURNS).unwrap();
+        let scan = connector_for(dir.path())
+            .scan(&[dir.path().to_path_buf()], None)
+            .unwrap();
+        assert_eq!(scan.len(), 1);
+
+        let db = NamedTempFile::new().unwrap();
+        let mut storage = crate::storage::Storage::new(db.path()).unwrap();
+        storage.upsert_conversation(&scan[0]).unwrap();
+
+        let dataset = storage.usage_dataset().unwrap();
+        let stored: Vec<_> = dataset
+            .events
+            .iter()
+            .map(|event| (event.idx, event.tokens.cache_read, event.tokens.total))
+            .collect();
+        assert_eq!(stored, vec![(0, 100_000, 100_070), (1, 0, 100)]);
+
+        let report = crate::usage::build_report(&dataset, &crate::usage::UsageFilters::default());
+        let attribution = &report.cache_health.attribution;
+        assert_eq!(report.cache_health.eligible_turns, 2);
+        assert_eq!(attribution.initial_turns, 1);
+        assert_eq!(attribution.mid_session_turns, 1);
+        assert_eq!(
+            attribution.read_drops, 1,
+            "the mid-session cache-read drop must not be hidden"
+        );
+        assert_eq!(attribution.cache_breaks, 1);
     }
 
     #[test]
