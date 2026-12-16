@@ -232,7 +232,9 @@ Coordinates connectors, storage upsert decisions, Tantivy updates, and embedding
 6. Delete stale conversations (see limitation below)
 7. Commit, then persist connector cursors and update last scan meta only for
    complete connector scans; partial valid rows are retained and an incomplete
-   migration is retried without a time bound on the next refresh
+   migration is retried without a time bound on the next refresh. `last_scan_ts`
+   is the run's start (less two seconds of mtime slack), not its end, so a
+   source written while the run was reading is picked up by the next one
 
 ## 6.4 `sess search`
 1. Build `SearchQuery` from CLI args

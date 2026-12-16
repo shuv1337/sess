@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -16,12 +17,15 @@ use crate::model::{
     source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "5";
+/// Revision 6: `source_path` is the transcript's canonical path.
+const PARSER_REVISION: &str = "6";
 
 pub struct ClaudeCodeConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
     claude_config_dir: Option<PathBuf>,
+    /// Canonical transcripts walked by the latest scan.
+    walked: Mutex<HashSet<PathBuf>>,
 }
 
 impl ClaudeCodeConnector {
@@ -44,6 +48,7 @@ impl ClaudeCodeConnector {
             home_dir,
             s2code_home,
             claude_config_dir,
+            walked: Mutex::default(),
         }
     }
 
@@ -69,14 +74,23 @@ impl ClaudeCodeConnector {
         roots
     }
 
+    /// Walk every root and parse matching transcripts. Each file is keyed by
+    /// its canonical path, so a transcript reachable through several root
+    /// spellings (symlinked homes, `CLAUDE_CONFIG_DIR`, s2code manifests) is
+    /// visited once and indexed under one stable `source_path`. Subagent files
+    /// are separate files and keep their own keys.
+    ///
+    /// `should_parse` receives the walked path and the canonical source path.
+    /// Returns the scan and every canonical transcript walked.
     fn scan_matching(
         &self,
         roots: &[PathBuf],
         scan_kind: &'static str,
-        should_parse: &dyn Fn(&Path) -> Result<bool>,
-    ) -> Result<ConnectorScan> {
+        should_parse: &dyn Fn(&Path, &Path) -> Result<bool>,
+    ) -> Result<(ConnectorScan, HashSet<PathBuf>)> {
         let mut conversations = Vec::new();
         let mut complete = true;
+        let mut walked = HashSet::new();
 
         for root in roots {
             if !root.exists() {
@@ -107,20 +121,36 @@ impl ClaudeCodeConnector {
                     continue;
                 }
                 let path = entry.path();
-                if !should_parse(path)? {
+                let source_path = match path.canonicalize() {
+                    Ok(source_path) => source_path,
+                    // Removed since it was listed.
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        complete = false;
+                        tracing::warn!(
+                            agent = Agent::ClaudeCode.slug(),
+                            source_path = %path.display(),
+                            scan_kind,
+                            error = %error,
+                            "Failed to resolve Claude Code session path"
+                        );
+                        continue;
+                    }
+                };
+                if !walked.insert(source_path.clone()) || !should_parse(path, &source_path)? {
                     continue;
                 }
 
-                match parse_claude_session(path) {
+                match parse_claude_session(&source_path) {
                     Ok(Some(conv)) => conversations.push(conv),
                     Ok(None) => {}
                     Err(error) => {
                         complete = false;
-                        match self.on_parse_error(path, &error) {
+                        match self.on_parse_error(&source_path, &error) {
                             crate::connectors::ErrorAction::Skip => {
                                 tracing::warn!(
                                     agent = Agent::ClaudeCode.slug(),
-                                    source_path = %path.display(),
+                                    source_path = %source_path.display(),
                                     scan_kind,
                                     error = %error,
                                     "Failed to parse Claude Code session"
@@ -132,7 +162,7 @@ impl ClaudeCodeConnector {
                                     scan_kind,
                                     "Skipping remaining Claude Code files due to error"
                                 );
-                                return Ok(ConnectorScan::new(conversations, false));
+                                return Ok((ConnectorScan::new(conversations, false), walked));
                             }
                         }
                     }
@@ -140,7 +170,13 @@ impl ClaudeCodeConnector {
             }
         }
 
-        Ok(ConnectorScan::new(conversations, complete))
+        Ok((ConnectorScan::new(conversations, complete), walked))
+    }
+
+    fn walked(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        self.walked
+            .lock()
+            .expect("Claude Code source cache poisoned")
     }
 }
 
@@ -168,9 +204,11 @@ impl Connector for ClaudeCodeConnector {
     }
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
-        self.scan_matching(roots, "mtime", &|path| {
+        let (scan, walked) = self.scan_matching(roots, "mtime", &|path, _| {
             Ok(file_modified_since(path, since_ts))
-        })
+        })?;
+        *self.walked() = walked;
+        Ok(scan)
     }
 
     fn scan_unindexed_sources(
@@ -183,20 +221,41 @@ impl Connector for ClaudeCodeConnector {
             return Ok(ConnectorScan::new(Vec::new(), true));
         };
 
-        self.scan_matching(roots, "unindexed-backstop", &|path| {
-            if file_modified_since(path, since_ts) {
-                return Ok(false);
-            }
-            Ok(!is_indexed(path)?)
-        })
+        let (scan, walked) =
+            self.scan_matching(roots, "unindexed-backstop", &|path, source_path| {
+                if file_modified_since(path, since_ts) {
+                    return Ok(false);
+                }
+                Ok(!is_indexed(source_path)?)
+            })?;
+        self.walked().extend(walked);
+        Ok(scan)
     }
 
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
     }
 
+    /// A row is live only under its canonical path. Another spelling of a
+    /// transcript the last scan walked was indexed before paths were
+    /// canonical (or through a symlinked root); reporting it missing lets the
+    /// moved-source cleanup retire the duplicate.
+    fn source_exists(&self, path: &Path) -> Result<bool> {
+        let source_path = match path.canonicalize() {
+            Ok(source_path) => source_path,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Could not resolve {}", path.display()));
+            }
+        };
+        Ok(source_path == path || !self.walked().contains(&source_path))
+    }
+
     fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
-        crate::connectors::inventory_files(|record| self.scan_matching(roots, "inventory", record))
+        crate::connectors::inventory_files(|record| {
+            self.scan_matching(roots, "inventory", &|path, _| record(path))
+                .map(|(scan, _)| scan)
+        })
     }
 }
 
@@ -718,6 +777,120 @@ mod tests {
         assert!(conversations.is_empty());
     }
 
+    /// `real/projects/-repo/{s1.jsonl, s1/subagents/agent-a.jsonl}` plus an
+    /// `alias` symlink to `real`. Returns `(real, alias)`.
+    #[cfg(unix)]
+    fn symlinked_claude_home(dir: &Path) -> (PathBuf, PathBuf) {
+        let real = dir.join("real");
+        let project = real.join("projects/-repo");
+        std::fs::create_dir_all(project.join("s1/subagents")).unwrap();
+        std::fs::write(
+            project.join("s1.jsonl"),
+            r#"{"type":"user","sessionId":"s1","cwd":"/repo","message":{"role":"user","content":"Parent"},"timestamp":"2024-01-15T10:00:00Z"}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("s1/subagents/agent-a.jsonl"),
+            r#"{"type":"user","sessionId":"s1","cwd":"/repo","message":{"role":"user","content":"Subagent"},"timestamp":"2024-01-15T10:00:01Z"}
+"#,
+        )
+        .unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        (real.canonicalize().unwrap(), alias)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_roots_share_canonical_sources_and_keep_subagents() {
+        let dir = TempDir::new().unwrap();
+        let (real, alias) = symlinked_claude_home(dir.path());
+        let parent = real.join("projects/-repo/s1.jsonl");
+        let child = real.join("projects/-repo/s1/subagents/agent-a.jsonl");
+        let connector = connector_for(dir.path());
+
+        for roots in [
+            vec![alias.join("projects")],
+            vec![real.join("projects")],
+            vec![alias.join("projects"), real.join("projects")],
+        ] {
+            let mut scan = connector.scan(&roots, None).unwrap().conversations;
+            scan.sort_by(|left, right| left.source_path.cmp(&right.source_path));
+            let paths: Vec<_> = scan.iter().map(|conv| conv.source_path.clone()).collect();
+            assert_eq!(paths, [child.clone(), parent.clone()], "roots {roots:?}");
+            assert_eq!(scan[0].source_files[0].path, child);
+            assert_eq!(scan[0].metadata.record_kind.as_deref(), Some("child_agent"));
+            assert_eq!(scan[1].metadata.record_kind.as_deref(), Some("top_level"));
+            assert_eq!(scan[0].external_id, scan[1].external_id);
+        }
+
+        let inventory = connector
+            .inventory(&[alias.join("projects"), real.join("projects")])
+            .unwrap();
+        assert_eq!(inventory.entries.len(), 2);
+        assert!(
+            inventory
+                .entries
+                .iter()
+                .all(|entry| entry.path.starts_with(alias.join("projects")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_spellings_of_walked_transcripts_are_not_live_sources() {
+        let dir = TempDir::new().unwrap();
+        let (real, alias) = symlinked_claude_home(dir.path());
+        let canonical = real.join("projects/-repo/s1.jsonl");
+        let spelled = alias.join("projects/-repo/s1.jsonl");
+
+        // Before a scan has walked the transcript, a spelling that resolves
+        // is kept.
+        let connector = connector_for(dir.path());
+        assert!(connector.source_exists(&spelled).unwrap());
+        connector.scan(&[alias.join("projects")], None).unwrap();
+        assert!(connector.source_exists(&canonical).unwrap());
+        assert!(!connector.source_exists(&spelled).unwrap());
+        assert!(
+            !connector
+                .source_exists(&real.join("projects/-repo/gone.jsonl"))
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unindexed_backstop_checks_canonical_source_paths() {
+        let dir = TempDir::new().unwrap();
+        let (real, alias) = symlinked_claude_home(dir.path());
+        let connector = connector_for(dir.path());
+        let roots = [alias.join("projects")];
+        let future = chrono::Utc::now().timestamp_millis() + 1_000_000;
+        let checked = std::cell::RefCell::new(Vec::new());
+
+        let recovered = connector
+            .scan_unindexed_sources(&roots, Some(future), &|path| {
+                checked.borrow_mut().push(path.to_path_buf());
+                Ok(path.ends_with("s1.jsonl"))
+            })
+            .unwrap();
+        let mut checked = checked.into_inner();
+        checked.sort();
+        assert_eq!(
+            checked,
+            [
+                real.join("projects/-repo/s1/subagents/agent-a.jsonl"),
+                real.join("projects/-repo/s1.jsonl"),
+            ]
+        );
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].source_path,
+            real.join("projects/-repo/s1/subagents/agent-a.jsonl")
+        );
+    }
+
     #[test]
     fn preserved_mtime_import_is_recovered_by_unknown_source_scan() {
         let dir = TempDir::new().unwrap();
@@ -746,7 +919,10 @@ mod tests {
             .scan_unindexed_sources(&roots, Some(since_ts), &|_| Ok(false))
             .unwrap();
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].source_path, session_file);
+        assert_eq!(
+            recovered[0].source_path,
+            session_file.canonicalize().unwrap()
+        );
 
         let already_indexed = connector
             .scan_unindexed_sources(&roots, Some(since_ts), &|_| Ok(true))
