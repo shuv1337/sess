@@ -130,7 +130,7 @@ impl Indexer {
 
         // The next incremental cursor is taken before any source is read, so
         // a write that lands after a connector's read is newer than it.
-        let scan_watermark = Self::scan_watermark(chrono::Utc::now().timestamp_millis());
+        let scan_started_at = chrono::Utc::now().timestamp_millis();
         let since_ts = Self::scan_since_ts_from(Some(&self.storage), full)?;
         if !full {
             tracing::info!("Incremental index since: {:?}", since_ts);
@@ -265,7 +265,7 @@ impl Indexer {
         // Update last scan timestamp
         if completed_agents.len() == detected_agents.len() {
             self.storage
-                .set_meta("last_scan_ts", &scan_watermark.to_string())?;
+                .set_meta("last_scan_ts", &scan_started_at.to_string())?;
         }
 
         stats.time_ms = start.elapsed().as_millis() as u64;
@@ -736,14 +736,6 @@ impl Indexer {
         Ok(report)
     }
 
-    /// Incremental cursor for a run that starts at `started_at`. File mtimes
-    /// come from the kernel's coarse clock and some filesystems store whole
-    /// seconds, so a write just after the start can carry an earlier mtime;
-    /// the slack re-checks those sources, and unchanged fingerprints skip them.
-    fn scan_watermark(started_at: i64) -> i64 {
-        started_at.saturating_sub(SCAN_WATERMARK_SLACK_MS)
-    }
-
     fn scan_since_ts_from(storage: Option<&Storage>, full: bool) -> Result<Option<i64>> {
         if full {
             return Ok(None);
@@ -752,7 +744,12 @@ impl Indexer {
             .map(|storage| storage.get_meta("last_scan_ts"))
             .transpose()?
             .flatten()
-            .and_then(|value| value.parse().ok()))
+            .and_then(|value| value.parse::<i64>().ok())
+            // File mtimes come from the kernel's coarse clock and some
+            // filesystems store whole seconds, so a write just after the last
+            // scan started can carry an earlier mtime. The slack re-checks
+            // those sources; unchanged fingerprints skip them.
+            .map(|started_at| started_at.saturating_sub(SCAN_WATERMARK_SLACK_MS).max(0)))
     }
 
     fn connector_scan_plan(
@@ -1302,7 +1299,8 @@ mod tests {
             .parse()
             .unwrap();
         let after = chrono::Utc::now().timestamp_millis();
-        assert!((before..=after).contains(&(cursor + SCAN_WATERMARK_SLACK_MS)));
+        assert!((before..=after).contains(&cursor));
+        assert!(!indexer.should_refresh(Duration::from_secs(2)).unwrap());
         assert_eq!(indexer.storage.stats().unwrap().total_conversations, 1);
 
         // The commit landed after the read, so it is newer than the cursor.
@@ -1441,11 +1439,16 @@ mod tests {
 
         assert_eq!(
             Indexer::scan_since_ts_from(Some(&indexer.storage), false).unwrap(),
-            Some(123456789)
+            Some(123456789 - SCAN_WATERMARK_SLACK_MS)
         );
         assert_eq!(
             Indexer::scan_since_ts_from(Some(&indexer.storage), true).unwrap(),
             None
+        );
+        indexer.storage.set_meta("last_scan_ts", "123").unwrap();
+        assert_eq!(
+            Indexer::scan_since_ts_from(Some(&indexer.storage), false).unwrap(),
+            Some(0)
         );
     }
 

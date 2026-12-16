@@ -1092,15 +1092,21 @@ fn snapshot_database(path: &Path) -> Result<tempfile::TempDir> {
     let wal = sidecar(path, "-wal");
     for _ in 0..SNAPSHOT_ATTEMPTS {
         let before = (file_state(path)?, file_state(&wal)?);
+        if before.0.is_none() {
+            anyhow::bail!("{} disappeared before it could be copied", path.display());
+        }
         let directory = tempfile::Builder::new()
             .prefix("sess-antigravity-")
             .tempdir()
             .context("Could not create an Antigravity snapshot directory")?;
         let copy = directory.path().join(SUMMARY_DB);
-        if !copy_file(path, &copy)? {
+        // The WAL goes first: a checkpoint that resets it between the two
+        // copies then leaves a newer database, never an older one paired
+        // with frames that assume a checkpoint it lacks.
+        if before.1.is_some() && !copy_file(&wal, &sidecar(&copy, "-wal"))? {
             continue;
         }
-        if before.1.is_some() && !copy_file(&wal, &sidecar(&copy, "-wal"))? {
+        if !copy_file(path, &copy)? {
             continue;
         }
         if (file_state(path)?, file_state(&wal)?) == before {
