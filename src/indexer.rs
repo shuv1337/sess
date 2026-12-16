@@ -45,6 +45,7 @@ pub struct IndexStats {
 /// an empty `workspace` term so project-scoped filters can match them).
 const TANTIVY_DOC_VERSION: &str = "2";
 const TANTIVY_DOC_VERSION_KEY: &str = "tantivy_doc_version";
+const SCAN_WATERMARK_SLACK_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectorScanPlan {
@@ -127,6 +128,9 @@ impl Indexer {
         let mut stats = IndexStats::default();
         self.tantivy.start_writer()?;
 
+        // The next incremental cursor is taken before any source is read, so
+        // a write that lands after a connector's read is newer than it.
+        let scan_started_at = chrono::Utc::now().timestamp_millis();
         let since_ts = Self::scan_since_ts_from(Some(&self.storage), full)?;
         if !full {
             tracing::info!("Incremental index since: {:?}", since_ts);
@@ -260,10 +264,8 @@ impl Indexer {
 
         // Update last scan timestamp
         if completed_agents.len() == detected_agents.len() {
-            self.storage.set_meta(
-                "last_scan_ts",
-                &chrono::Utc::now().timestamp_millis().to_string(),
-            )?;
+            self.storage
+                .set_meta("last_scan_ts", &scan_started_at.to_string())?;
         }
 
         stats.time_ms = start.elapsed().as_millis() as u64;
@@ -591,7 +593,8 @@ impl Indexer {
             .set_meta(TANTIVY_DOC_VERSION_KEY, TANTIVY_DOC_VERSION)
     }
 
-    /// Age of the last completed scan, if any.
+    /// Age of the last completed scan, if any, measured from when it started
+    /// reading sources.
     ///
     /// Returns `None` if no scan has ever been recorded. A future timestamp
     /// (clock skew) is clamped to zero duration so callers do not treat clock
@@ -741,7 +744,12 @@ impl Indexer {
             .map(|storage| storage.get_meta("last_scan_ts"))
             .transpose()?
             .flatten()
-            .and_then(|value| value.parse().ok()))
+            .and_then(|value| value.parse::<i64>().ok())
+            // File mtimes come from the kernel's coarse clock and some
+            // filesystems store whole seconds, so a write just after the last
+            // scan started can carry an earlier mtime. The slack re-checks
+            // those sources; unchanged fingerprints skip them.
+            .map(|started_at| started_at.saturating_sub(SCAN_WATERMARK_SLACK_MS).max(0)))
     }
 
     fn connector_scan_plan(
@@ -1207,6 +1215,166 @@ mod tests {
         assert_eq!(indexer.tantivy.doc_count().unwrap(), 2);
     }
 
+    /// Antigravity, plus a summary commit that lands right after each read.
+    struct CommitAfterRead {
+        inner: crate::connectors::antigravity::AntigravityConnector,
+        root: PathBuf,
+        pending: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl Connector for CommitAfterRead {
+        fn agent(&self) -> Agent {
+            self.inner.agent()
+        }
+
+        fn detect(&self) -> bool {
+            true
+        }
+
+        fn default_roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+
+        fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
+            let scan = self.inner.scan(roots, since_ts)?;
+            if let Some(id) = self.pending.lock().unwrap().pop() {
+                insert_antigravity_summary(&self.root, id);
+            }
+            Ok(scan)
+        }
+
+        fn parser_revision(&self) -> Option<&'static str> {
+            self.inner.parser_revision()
+        }
+
+        fn source_exists(&self, path: &Path) -> Result<bool> {
+            self.inner.source_exists(path)
+        }
+
+        fn inventory(&self, roots: &[PathBuf]) -> Result<SourceInventory> {
+            self.inner.inventory(roots)
+        }
+    }
+
+    fn insert_antigravity_summary(root: &Path, id: &str) {
+        let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+                preview text NOT NULL DEFAULT '', workspace_uris text NOT NULL,
+                parent_conversation_id text NOT NULL DEFAULT '',
+                last_modified_time datetime NOT NULL, last_user_input_time datetime NOT NULL)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries
+             (conversation_id, title, last_modified_time, workspace_uris, last_user_input_time)
+             VALUES (?1, ?1, '', '[]', '')",
+            [id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn writes_landing_after_a_connector_read_are_indexed_next_run() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("antigravity");
+        std::fs::create_dir_all(&root).unwrap();
+        insert_antigravity_summary(&root, "early");
+        let mut indexer = Indexer::new(&dir.path().join("data"), false).unwrap();
+        let connectors: [Box<dyn Connector>; 1] = [Box::new(CommitAfterRead {
+            inner: crate::connectors::antigravity::AntigravityConnector::with_homes(None, None),
+            root: root.clone(),
+            pending: std::sync::Mutex::new(vec!["late"]),
+        })];
+
+        let before = chrono::Utc::now().timestamp_millis();
+        indexer.index_with_connectors(&connectors, false).unwrap();
+        let cursor: i64 = indexer
+            .storage
+            .get_meta("last_scan_ts")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+        assert!((before..=after).contains(&cursor));
+        assert!(!indexer.should_refresh(Duration::from_secs(2)).unwrap());
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 1);
+
+        // The commit landed after the read, so it is newer than the cursor.
+        let stats = indexer.index_with_connectors(&connectors, false).unwrap();
+        assert_eq!(stats.conversations_inserted, 1);
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_root_spellings_keep_one_row_per_transcript() {
+        use crate::connectors::claude_code::ClaudeCodeConnector;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let real = dir.path().join("claude-real");
+        let alias = dir.path().join("claude-alias");
+        let project = real.join("projects/-repo");
+        std::fs::create_dir_all(project.join("s1/subagents")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for (path, text) in [
+            (project.join("s1.jsonl"), "parent"),
+            (project.join("s1/subagents/agent-a.jsonl"), "subagent"),
+        ] {
+            std::fs::write(
+                path,
+                format!(
+                    r#"{{"type":"user","sessionId":"s1","message":{{"role":"user","content":"{text}"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real = real.canonicalize().unwrap();
+        let mut indexer = Indexer::new(&dir.path().join("data"), false).unwrap();
+
+        // Rows from the previous parser revision used the walked spelling.
+        for mut conv in ClaudeCodeConnector::with_homes(None, None, None)
+            .scan(&[real.join("projects")], None)
+            .unwrap()
+        {
+            conv.source_path = alias.join(conv.source_path.strip_prefix(&real).unwrap());
+            indexer.storage.upsert_conversation(&conv).unwrap();
+        }
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 2);
+
+        for config_dir in [&alias, &real, &alias] {
+            let connectors: [Box<dyn Connector>; 1] = [Box::new(ClaudeCodeConnector::with_homes(
+                Some(home.clone()),
+                None,
+                Some(config_dir.clone()),
+            ))];
+            indexer.index_with_connectors(&connectors, false).unwrap();
+            let mut paths: Vec<_> = indexer
+                .storage
+                .get_all_conversations()
+                .unwrap()
+                .into_iter()
+                .map(|row| PathBuf::from(row.source_path))
+                .collect();
+            paths.sort();
+            assert_eq!(
+                paths,
+                [
+                    real.join("projects/-repo/s1/subagents/agent-a.jsonl"),
+                    real.join("projects/-repo/s1.jsonl"),
+                ],
+                "CLAUDE_CONFIG_DIR={}",
+                config_dir.display()
+            );
+        }
+        assert!(!stale_cleanup_enabled(&indexer.storage).unwrap());
+    }
+
     #[test]
     fn test_indexer_creation() {
         let temp_dir = TempDir::new().unwrap();
@@ -1271,11 +1439,16 @@ mod tests {
 
         assert_eq!(
             Indexer::scan_since_ts_from(Some(&indexer.storage), false).unwrap(),
-            Some(123456789)
+            Some(123456789 - SCAN_WATERMARK_SLACK_MS)
         );
         assert_eq!(
             Indexer::scan_since_ts_from(Some(&indexer.storage), true).unwrap(),
             None
+        );
+        indexer.storage.set_meta("last_scan_ts", "123").unwrap();
+        assert_eq!(
+            Indexer::scan_since_ts_from(Some(&indexer.storage), false).unwrap(),
+            Some(0)
         );
     }
 

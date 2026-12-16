@@ -40,6 +40,7 @@ use crate::model::{
 
 const PARSER_REVISION: &str = "4";
 const SUMMARY_DB: &str = "conversation_summaries.db";
+const CONVERSATIONS_DIR: &str = "conversations";
 const BRAIN_DIR: &str = "brain";
 const TRANSCRIPT_LOG: &str = ".system_generated/logs/transcript.jsonl";
 const PLANNER_RESPONSE: &str = "PLANNER_RESPONSE";
@@ -123,8 +124,12 @@ impl Connector for AntigravityConnector {
     fn roots_with_origin(&self) -> Vec<SourceRoot> {
         self.product_dirs()
             .into_iter()
-            // Keep roots with uncertain status so scan() can report the error.
-            .filter(|root| is_file(&root.path.join(SUMMARY_DB)).unwrap_or(true))
+            // Keep roots with uncertain status so scan() can report the error,
+            // and archive-only roots so inventory() can list their stores.
+            .filter(|root| {
+                is_file(&root.path.join(SUMMARY_DB)).unwrap_or(true)
+                    || is_dir(&root.path.join(CONVERSATIONS_DIR)).unwrap_or(true)
+            })
             .collect()
     }
 
@@ -339,7 +344,7 @@ impl Connector for AntigravityConnector {
             .ids
             .entry(database.clone())
             .or_insert_with(|| {
-                open_read_only(&database)
+                open_summary(&database)
                     .and_then(|connection| read_ids(&connection))
                     .map_err(|error| format!("{error:#}"))
             })
@@ -365,29 +370,18 @@ impl Connector for AntigravityConnector {
         for root in roots {
             let database = root.join(SUMMARY_DB);
             match is_file(&database) {
-                Ok(true) => {}
-                Ok(false) => continue,
+                Ok(true) => inventory.push(database, SourceKind::Sqlite, SourceRole::Indexable),
+                Ok(false) => {}
                 Err(error) => {
                     inventory.complete = false;
                     warn_scan_error(root, &error);
-                    continue;
                 }
             }
-            inventory.push(database, SourceKind::Sqlite, SourceRole::Indexable);
-            match std::fs::read_dir(root.join("conversations")) {
-                Ok(entries) => {
-                    let mut stores: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
-                        .collect();
-                    stores.sort();
-                    for store in stores {
-                        inventory.push(store, SourceKind::Sqlite, SourceRole::ArchiveOnly);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => inventory.complete = false,
+            // Conversation stores are archived even without a summary database.
+            let (stores, complete) = conversation_stores(root);
+            inventory.complete &= complete;
+            for store in stores {
+                inventory.push(store, SourceKind::Sqlite, SourceRole::ArchiveOnly);
             }
             match transcript_files(root) {
                 Ok(transcripts) => {
@@ -403,6 +397,53 @@ impl Connector for AntigravityConnector {
         }
         Ok(inventory)
     }
+}
+
+/// Sorted `conversations/*.db` files (symlinks to files included), and whether
+/// the directory was listed without errors. A missing directory is complete.
+fn conversation_stores(root: &Path) -> (Vec<PathBuf>, bool) {
+    let directory = root.join(CONVERSATIONS_DIR);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return (Vec::new(), true);
+        }
+        Err(error) => {
+            warn_scan_error(
+                root,
+                &format!("Could not list {}: {error}", directory.display()),
+            );
+            return (Vec::new(), false);
+        }
+    };
+    let mut complete = true;
+    let mut stores = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                complete = false;
+                warn_scan_error(
+                    root,
+                    &format!("Could not list {}: {error}", directory.display()),
+                );
+                continue;
+            }
+        };
+        if path.extension().is_none_or(|extension| extension != "db") {
+            continue;
+        }
+        match is_file(&path) {
+            Ok(true) => stores.push(path),
+            Ok(false) => {}
+            Err(error) => {
+                complete = false;
+                warn_scan_error(root, &format!("{error:#}"));
+            }
+        }
+    }
+    stores.sort();
+    (stores, complete)
 }
 
 fn is_file(path: &Path) -> Result<bool> {
@@ -471,7 +512,7 @@ fn read_summary_database(
     database: &Path,
     parse: bool,
 ) -> Result<(HashSet<String>, Vec<ParsedConversation>)> {
-    let mut connection = open_read_only(database)?;
+    let mut connection = open_summary(database)?;
     if !parse {
         return Ok((read_ids(&connection)?, Vec::new()));
     }
@@ -985,6 +1026,122 @@ fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
         .is_some())
 }
 
+/// A read-only connection to a summary database.
+///
+/// Opening a WAL-mode database, even read-only, lets SQLite create `-wal` and
+/// `-shm` files beside it, so those databases are read from a private copy
+/// instead. Fields drop in order: the connection closes before the copy's
+/// directory is removed.
+struct SummaryConnection {
+    connection: Connection,
+    _snapshot: Option<tempfile::TempDir>,
+}
+
+impl std::ops::Deref for SummaryConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+impl std::ops::DerefMut for SummaryConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+}
+
+fn open_summary(path: &Path) -> Result<SummaryConnection> {
+    if !is_wal_database(path)? {
+        return Ok(SummaryConnection {
+            connection: open_read_only(path)?,
+            _snapshot: None,
+        });
+    }
+    let snapshot = snapshot_database(path)?;
+    let connection = open_read_only(&snapshot.path().join(SUMMARY_DB))?;
+    Ok(SummaryConnection {
+        connection,
+        _snapshot: Some(snapshot),
+    })
+}
+
+/// Whether the SQLite header marks the file as WAL mode (format versions 2).
+fn is_wal_database(path: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let mut header = [0_u8; 20];
+    let mut file =
+        File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+    match file.read_exact(&mut header) {
+        Ok(()) => {
+            Ok(header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2)
+        }
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
+    }
+}
+
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// Copy the database and its WAL into a private directory. The live `-shm`
+/// is not copied: SQLite rebuilds it from the copied WAL. A checkpoint or
+/// commit during the copy changes the files' size or mtime, so the copy is
+/// retried a few times and then reported as an error.
+fn snapshot_database(path: &Path) -> Result<tempfile::TempDir> {
+    let wal = sidecar(path, "-wal");
+    for _ in 0..SNAPSHOT_ATTEMPTS {
+        let before = (file_state(path)?, file_state(&wal)?);
+        if before.0.is_none() {
+            anyhow::bail!("{} disappeared before it could be copied", path.display());
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("sess-antigravity-")
+            .tempdir()
+            .context("Could not create an Antigravity snapshot directory")?;
+        let copy = directory.path().join(SUMMARY_DB);
+        // The WAL goes first: a checkpoint that resets it between the two
+        // copies then leaves a newer database, never an older one paired
+        // with frames that assume a checkpoint it lacks.
+        if before.1.is_some() && !copy_file(&wal, &sidecar(&copy, "-wal"))? {
+            continue;
+        }
+        if !copy_file(path, &copy)? {
+            continue;
+        }
+        if (file_state(path)?, file_state(&wal)?) == before {
+            return Ok(directory);
+        }
+    }
+    anyhow::bail!("{} kept changing while it was copied", path.display())
+}
+
+/// Copy without the source's permissions; `false` when the source vanished.
+fn copy_file(from: &Path, to: &Path) -> Result<bool> {
+    let mut source = match File::open(from) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not open {}", from.display()));
+        }
+    };
+    let mut target =
+        File::create(to).with_context(|| format!("Could not create {}", to.display()))?;
+    std::io::copy(&mut source, &mut target)
+        .with_context(|| format!("Could not copy {}", from.display()))?;
+    Ok(true)
+}
+
+fn file_state(path: &Path) -> Result<Option<(u64, std::time::SystemTime)>> {
+    let Some(metadata) = metadata(path)? else {
+        return Ok(None);
+    };
+    let modified = metadata
+        .modified()
+        .with_context(|| format!("Could not inspect {}", path.display()))?;
+    Ok(Some((metadata.len(), modified)))
+}
+
 fn open_read_only(path: &Path) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
@@ -1269,6 +1426,183 @@ mod tests {
                 (transcript, SourceRole::Indexable),
             ]
         );
+    }
+
+    fn directory_listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn wal_summary_reads_create_no_source_side_files() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let db = summary_db(&root, false);
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        insert_summary(&db, "c1");
+        // Closing the last connection checkpoints and removes the sidecars,
+        // leaving a WAL-mode database alone in its directory.
+        drop(db);
+        let database = root.join(SUMMARY_DB);
+        assert!(is_wal_database(&database).unwrap());
+        let listing = directory_listing(&root);
+        assert_eq!(listing, [SUMMARY_DB]);
+        let bytes = std::fs::read(&database).unwrap();
+
+        let connector = connector_for(home.path());
+        let scan = connector.scan(std::slice::from_ref(&root), None).unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.len(), 1);
+        let fresh = connector_for(home.path());
+        assert!(fresh.source_exists(&scan[0].source_path).unwrap());
+        assert_eq!(
+            fresh
+                .inventory(std::slice::from_ref(&root))
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+
+        assert_eq!(directory_listing(&root), listing);
+        assert_eq!(std::fs::read(&database).unwrap(), bytes);
+    }
+
+    #[test]
+    fn live_wal_commits_are_read_from_a_private_copy() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let db = summary_db(&root, false);
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        insert_summary(&db, "committed-in-wal");
+        let database = root.join(SUMMARY_DB);
+        let wal = sidecar(&database, "-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let listing = directory_listing(&root);
+        let (db_bytes, wal_bytes) = (
+            std::fs::read(&database).unwrap(),
+            std::fs::read(&wal).unwrap(),
+        );
+
+        let scan = connector_for(home.path())
+            .scan(std::slice::from_ref(&root), None)
+            .unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan[0].external_id.as_deref(), Some("committed-in-wal"));
+
+        assert_eq!(directory_listing(&root), listing);
+        assert_eq!(std::fs::read(&database).unwrap(), db_bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+    }
+
+    #[test]
+    fn snapshot_is_removed_with_its_connection() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let db = summary_db(&root, false);
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        insert_summary(&db, "c1");
+
+        let connection = open_summary(&root.join(SUMMARY_DB)).unwrap();
+        let snapshot = connection._snapshot.as_ref().unwrap().path().to_path_buf();
+        assert!(!snapshot.starts_with(&root));
+        assert!(snapshot.join(SUMMARY_DB).is_file());
+        assert_eq!(read_ids(&connection).unwrap(), HashSet::from(["c1".into()]));
+        drop(connection);
+        assert!(!snapshot.exists());
+
+        // Rollback-journal databases are read in place.
+        let plain = home.path().join("plain");
+        drop(summary_db(&plain, false));
+        assert!(
+            open_summary(&plain.join(SUMMARY_DB))
+                .unwrap()
+                ._snapshot
+                .is_none()
+        );
+        assert_eq!(directory_listing(&plain), [SUMMARY_DB]);
+    }
+
+    #[test]
+    fn inventory_lists_archive_only_conversation_stores() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join(".gemini/antigravity-ide");
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        std::fs::write(root.join("conversations/a.db"), b"").unwrap();
+
+        let connector = connector_for(home.path());
+        assert_eq!(connector.default_roots(), std::slice::from_ref(&root));
+        let scan = connector.scan(&connector.default_roots(), None).unwrap();
+        assert!(scan.complete);
+        assert!(scan.is_empty());
+        let inventory = connector.inventory(std::slice::from_ref(&root)).unwrap();
+        assert!(inventory.complete);
+        let entries: Vec<_> = inventory
+            .entries
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.role))
+            .collect();
+        assert_eq!(
+            entries,
+            [(root.join("conversations/a.db"), SourceRole::ArchiveOnly)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_lists_only_files_and_marks_unreadable_entries_incomplete() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        let stores = root.join("conversations");
+        drop(summary_db(&root, false));
+        std::fs::create_dir_all(stores.join("directory.db")).unwrap();
+        std::fs::write(home.path().join("elsewhere.db"), b"").unwrap();
+        std::os::unix::fs::symlink(home.path().join("elsewhere.db"), stores.join("linked.db"))
+            .unwrap();
+        std::fs::write(stores.join("real.db"), b"").unwrap();
+        let connector = connector_for(home.path());
+
+        let inventory = connector.inventory(std::slice::from_ref(&root)).unwrap();
+        assert!(inventory.complete);
+        let paths: Vec<_> = inventory
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                root.join(SUMMARY_DB),
+                stores.join("linked.db"),
+                stores.join("real.db")
+            ]
+        );
+
+        // ELOOP is a metadata failure even when tests run as root.
+        std::os::unix::fs::symlink("looped.db", stores.join("looped.db")).unwrap();
+        let inventory = connector.inventory(std::slice::from_ref(&root)).unwrap();
+        assert!(!inventory.complete);
+        assert_eq!(inventory.entries.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_conversation_directory_marks_inventory_incomplete() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("profile");
+        drop(summary_db(&root, false));
+        std::os::unix::fs::symlink("conversations", root.join("conversations")).unwrap();
+
+        let inventory = connector_for(home.path())
+            .inventory(std::slice::from_ref(&root))
+            .unwrap();
+        assert!(!inventory.complete);
+        assert_eq!(inventory.entries.len(), 1);
     }
 
     fn write_transcript(root: &Path, id: &str, lines: &[&str]) -> PathBuf {

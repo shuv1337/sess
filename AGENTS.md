@@ -13,6 +13,8 @@
 - Preserve source paths and use source fingerprints for idempotent upserts.
 - When a parser change alters normalized output for existing files, bump its `Connector::parser_revision()` and include that revision in its source fingerprint. This triggers one unfiltered migration scan and guarantees upserts do not skip old rows.
 - Codex CLI active and archived rollouts live under `$CODEX_HOME/{sessions,archived_sessions}` (default `~/.codex`). Modern rollout timestamps are RFC 3339 strings; use `model::parse_timestamp` rather than numeric-only parsing.
+- Claude Code `source_path` is the transcript's canonical path, so symlinked or re-spelled roots (`CLAUDE_CONFIG_DIR`, `S2CODE_HOME`, s2code manifests) never index one file twice; subagent files keep their own paths.
+- Antigravity reads WAL-mode summary databases from a private temp copy so SQLite never creates `-wal`/`-shm` files beside the source. Never open a changing source database with `immutable=1`.
 - Keep connector scan telemetry structured with agent, root, discovered/parsed counts, and parse errors.
 
 ## Validation
