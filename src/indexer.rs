@@ -5,13 +5,21 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::connectors::source_home::{
+    DigestCache, Normalized, SourceHomeConfig, SourceHomeContext, apply_source_digests,
+    warn_containment,
+};
 use crate::connectors::{Connector, ScanSummary, all_connectors};
+use crate::connectors::{cursor, parse_database_source_path};
 use crate::model::{Agent, Conversation};
+use crate::receipts;
 use crate::redaction::{
     REDACTOR_VERSION, RedactionCounts, RedactionMigrationReport, RedactionMigrationState, Redactor,
 };
 use crate::search::{SemanticIndex, TantivyIndex};
-use crate::storage::sqlite::{MissingSource, StaleDeletionSummary, TANTIVY_DOC_VERSION_KEY};
+use crate::storage::sqlite::{
+    HostScanState, MissingSource, StaleDeletionSummary, TANTIVY_DOC_VERSION_KEY,
+};
 use crate::storage::{Storage, UpsertOutcome};
 
 pub const REDACTION_MIGRATION_STATE_KEY: &str = "redaction_migration_state";
@@ -62,6 +70,8 @@ pub struct Indexer {
     redactor: Redactor,
     /// Host stamped on every conversation this indexer scans locally.
     host: String,
+    /// Fault injection for crash-recovery tests.
+    receipt_crash_before_tantivy_commit: bool,
 }
 
 impl Indexer {
@@ -110,17 +120,38 @@ impl Indexer {
             data_dir: data_dir.to_path_buf(),
             redactor,
             host,
+            receipt_crash_before_tantivy_commit: false,
         })
+    }
+
+    /// Test hook: make the next receipt batch stop after its SQLite writes and
+    /// before its Tantivy commit, as a crash there would. Drop the indexer
+    /// afterwards so its uncommitted Tantivy documents are discarded.
+    #[doc(hidden)]
+    pub fn inject_receipt_crash_before_tantivy_commit(&mut self) {
+        self.receipt_crash_before_tantivy_commit = true;
     }
 
     /// Run a full index from scratch
     pub fn full_index(&mut self) -> Result<IndexStats> {
+        if self.has_source_homes()? {
+            return self.index_source_homes(true, None);
+        }
         self.index_with_connectors(&all_connectors(), true)
     }
 
     /// Run an incremental index
     pub fn incremental_index(&mut self) -> Result<IndexStats> {
+        if self.has_source_homes()? {
+            return self.index_source_homes(false, None);
+        }
         self.index_with_connectors(&all_connectors(), false)
+    }
+
+    /// Whether this data directory indexes configured source homes (other
+    /// hosts' archived homes) instead of the local home.
+    pub fn has_source_homes(&self) -> Result<bool> {
+        Ok(!self.storage.source_homes()?.is_empty())
     }
 
     fn index_with_connectors(
@@ -253,24 +284,32 @@ impl Indexer {
         // Commit changes
         self.tantivy.commit()?;
         for connector in connectors {
-            if completed_agents.contains(&connector.agent()) {
-                self.record_connector_parser_revision(connector.as_ref())?;
-                self.record_connector_redactor_fingerprint(connector.as_ref())?;
-                self.record_connector_root_fingerprint(
-                    connector.as_ref(),
-                    observed_root_fingerprints
-                        .get(&connector.agent())
-                        .expect("every connector root set is observed before commit"),
+            let agent = connector.agent();
+            let root_fingerprint = observed_root_fingerprints
+                .get(&agent)
+                .expect("every connector root set is observed before commit");
+            if completed_agents.contains(&agent) || !detected_agents.contains(&agent) {
+                if completed_agents.contains(&agent) {
+                    self.record_connector_parser_revision(connector.as_ref())?;
+                    self.record_connector_redactor_fingerprint(connector.as_ref())?;
+                }
+                self.record_connector_root_fingerprint(connector.as_ref(), root_fingerprint)?;
+                // The per-host table mirrors the local cursor so every host
+                // reports scan state the same way.
+                self.storage.record_host_scan(
+                    &self.host,
+                    agent,
+                    &HostScanState {
+                        parser_revision: connector.parser_revision().map(str::to_string),
+                        redactor_fingerprint: Some(self.redactor.fingerprint().to_string()),
+                        root_fingerprint: Some(root_fingerprint.clone()),
+                        last_scan_ts: Some(scan_started_at),
+                        complete: true,
+                    },
                 )?;
-            } else if detected_agents.contains(&connector.agent()) {
-                self.mark_connector_scan_incomplete(connector.as_ref())?;
             } else {
-                self.record_connector_root_fingerprint(
-                    connector.as_ref(),
-                    observed_root_fingerprints
-                        .get(&connector.agent())
-                        .expect("every connector root set is observed before commit"),
-                )?;
+                self.mark_connector_scan_incomplete(connector.as_ref())?;
+                self.storage.mark_host_scan_incomplete(&self.host, agent)?;
             }
         }
 
@@ -305,6 +344,532 @@ impl Indexer {
         }
 
         Ok(stats)
+    }
+
+    /// Scan the configured source homes, or only `only_host`'s. Each host's
+    /// rows, scan cursors, and stale cleanup are independent: an unavailable
+    /// host is skipped and keeps every row.
+    pub fn index_source_homes(
+        &mut self,
+        full: bool,
+        only_host: Option<&str>,
+    ) -> Result<IndexStats> {
+        let start = std::time::Instant::now();
+        let mut homes = self.storage.source_homes()?;
+        if let Some(host) = only_host
+            && !homes.iter().any(|home| home.host == host)
+        {
+            anyhow::bail!("No source home is configured for host {host}");
+        }
+        let mut stats = IndexStats::default();
+        self.tantivy.start_writer()?;
+        let scan_started_at = chrono::Utc::now().timestamp_millis();
+        let mut changed_ids = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut learned = Vec::new();
+        let mut everything_complete = only_host.is_none();
+
+        let ingest = (|| -> Result<()> {
+            for config in homes
+                .iter()
+                .filter(|home| only_host.is_none_or(|host| host == home.host))
+            {
+                let context = match SourceHomeContext::open(config) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        everything_complete = false;
+                        tracing::warn!(
+                            host = config.host,
+                            error = %format!("{error:#}"),
+                            "Could not open source home; keeping its rows"
+                        );
+                        continue;
+                    }
+                };
+                learned.push(context.to_config(config));
+                if !context.is_available() {
+                    everything_complete = false;
+                    tracing::warn!(
+                        host = context.host,
+                        view = %context.view_root.display(),
+                        "Source home is unavailable; keeping its rows"
+                    );
+                    continue;
+                }
+                let outcome =
+                    self.scan_source_home(&context, full, &mut stats, &mut changed_ids)?;
+                everything_complete &= outcome.incomplete.is_empty();
+                outcomes.push(outcome);
+            }
+            Ok(())
+        })();
+        if let Err(error) = ingest {
+            self.sync_interrupted_ingest(changed_ids)
+                .with_context(|| format!("Could not synchronize index after: {error:#}"))?;
+            return Err(error);
+        }
+
+        self.tantivy.commit()?;
+        for outcome in &outcomes {
+            for (agent, (parser_revision, root_fingerprint)) in &outcome.completed {
+                self.storage.record_host_scan(
+                    &outcome.host,
+                    *agent,
+                    &HostScanState {
+                        parser_revision: parser_revision.clone(),
+                        redactor_fingerprint: Some(self.redactor.fingerprint().to_string()),
+                        root_fingerprint: Some(root_fingerprint.clone()),
+                        last_scan_ts: Some(scan_started_at),
+                        complete: true,
+                    },
+                )?;
+            }
+            for agent in &outcome.incomplete {
+                self.storage
+                    .mark_host_scan_incomplete(&outcome.host, *agent)?;
+            }
+        }
+        let mut persist = false;
+        for update in learned {
+            if let Some(home) = homes.iter_mut().find(|home| home.host == update.host)
+                && *home != update
+            {
+                *home = update;
+                persist = true;
+            }
+        }
+        if persist {
+            self.storage.set_source_homes(&homes)?;
+        }
+
+        if self.semantic.is_some() && (full || stats.conversations_updated > 0) {
+            self.index_embeddings()?;
+        }
+        if everything_complete {
+            self.storage
+                .set_meta("last_scan_ts", &scan_started_at.to_string())?;
+        }
+        stats.time_ms = start.elapsed().as_millis() as u64;
+        tracing::info!(
+            hosts = outcomes.len(),
+            inserted = stats.conversations_inserted,
+            updated = stats.conversations_updated,
+            time_ms = stats.time_ms,
+            "Source home index complete"
+        );
+        Ok(stats)
+    }
+
+    /// Scan every connector of one available source home.
+    fn scan_source_home(
+        &mut self,
+        context: &SourceHomeContext,
+        full: bool,
+        stats: &mut IndexStats,
+        changed_ids: &mut Vec<i64>,
+    ) -> Result<HostScanOutcome> {
+        let host = context.host.clone();
+        let connectors = context.connectors();
+        let mut outcome = HostScanOutcome {
+            host: host.clone(),
+            completed: HashMap::new(),
+            incomplete: HashSet::new(),
+        };
+        let mut digests = DigestCache::default();
+        // Only agents that were present and fully scanned may lose stale rows;
+        // an agent missing from the view keeps everything it indexed.
+        let mut scanned_completely = HashSet::new();
+
+        for connector in &connectors {
+            let agent = connector.agent();
+            let roots = context.scan_roots(connector.as_ref());
+            let root_fingerprint = Self::discovered_root_fingerprint(&roots);
+            if !source_home_detects(context, connector.as_ref()) {
+                outcome.completed.insert(
+                    agent,
+                    (
+                        connector.parser_revision().map(str::to_string),
+                        Self::discovered_root_fingerprint(&[]),
+                    ),
+                );
+                continue;
+            }
+            let findings = context.audit_connector(connector.as_ref(), &roots, &roots);
+            if !findings.is_empty() {
+                for finding in &findings {
+                    warn_containment(&host, Some(agent), finding);
+                }
+                outcome.incomplete.insert(agent);
+                continue;
+            }
+
+            let since_ts =
+                self.host_scan_since(&host, connector.as_ref(), &root_fingerprint, full)?;
+            let last_id = if since_ts.is_some() {
+                self.storage.last_conversation_id()?
+            } else {
+                0
+            };
+            let mut dropped = false;
+            let storage = RefCell::new(&mut self.storage);
+            let summary = Self::scan_connector(
+                connector.as_ref(),
+                &roots,
+                since_ts,
+                &|path| match context.logical_source_key(agent, path) {
+                    Some(key) => storage
+                        .borrow()
+                        .has_source_key_at(&host, agent, &key, last_id),
+                    // Never treat a path outside the view as missing.
+                    None => Ok(true),
+                },
+                &mut |conv| {
+                    let ingested = Self::ingest_source_home_conversation(
+                        context,
+                        &mut digests,
+                        &self.redactor,
+                        &mut storage.borrow_mut(),
+                        &mut self.tantivy,
+                        stats,
+                        changed_ids,
+                        if full {
+                            UnchangedRows::Upsert
+                        } else {
+                            UnchangedRows::Skip
+                        },
+                        conv,
+                    )?;
+                    dropped |= !ingested;
+                    Ok(())
+                },
+            )?;
+            stats.files_scanned += summary.conversations;
+            if summary.complete && !dropped {
+                scanned_completely.insert(agent);
+                outcome.completed.insert(
+                    agent,
+                    (
+                        connector.parser_revision().map(str::to_string),
+                        root_fingerprint,
+                    ),
+                );
+            } else {
+                tracing::warn!(
+                    host,
+                    agent = agent.slug(),
+                    "Source home scan was incomplete; it will be retried"
+                );
+                outcome.incomplete.insert(agent);
+            }
+        }
+
+        let summary =
+            self.delete_missing_for_source_home(context, &connectors, &scanned_completely)?;
+        Self::log_stale_summary(&format!("source home {host}"), &summary);
+        Ok(outcome)
+    }
+
+    /// Normalize, digest, redact, and store one conversation read from a
+    /// source home. Returns `false` when it was refused (read outside the
+    /// view, or its bytes could not be hashed), which leaves the scan
+    /// incomplete.
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_source_home_conversation(
+        context: &SourceHomeContext,
+        digests: &mut DigestCache,
+        redactor: &Redactor,
+        storage: &mut Storage,
+        tantivy: &mut TantivyIndex,
+        stats: &mut IndexStats,
+        changed_ids: &mut Vec<i64>,
+        unchanged: UnchangedRows,
+        mut conv: Conversation,
+    ) -> Result<bool> {
+        let agent = conv.agent;
+        match context.normalize(&mut conv) {
+            Ok(Normalized::Keep) => {}
+            Ok(Normalized::Superseded) => return Ok(true),
+            Err(error) => {
+                tracing::warn!(
+                    host = context.host,
+                    agent = agent.slug(),
+                    error = %format!("{error:#}"),
+                    "Refusing a conversation read from outside the source home view"
+                );
+                return Ok(false);
+            }
+        }
+        // Digests join the fingerprint before redaction, so changed bytes
+        // re-index even when size and mtime are unchanged.
+        if let Err(error) = apply_source_digests(context, &mut conv, digests) {
+            tracing::warn!(
+                host = context.host,
+                agent = agent.slug(),
+                source_key = conv.source_key(),
+                error = %format!("{error:#}"),
+                "Could not hash a source file; it will be retried"
+            );
+            return Ok(false);
+        }
+        let redaction = redactor.redact_conversation(&mut conv);
+        stats.redactions.merge(&redaction.counts);
+        if unchanged == UnchangedRows::Skip
+            && !storage.needs_reindex(
+                &conv.host,
+                conv.agent,
+                &conv.source_key(),
+                &conv.source_fingerprint,
+            )?
+        {
+            return Ok(true);
+        }
+        let outcome = storage.upsert_conversation(&conv)?;
+        let reindex = !outcome.changed && unchanged == UnchangedRows::Reindex;
+        if outcome.changed || reindex {
+            changed_ids.push(outcome.conversation_id);
+        }
+        if reindex {
+            // SQLite may already hold this row from a batch whose Tantivy
+            // commit never happened.
+            tantivy.add_conversation(&conv, outcome.conversation_id)?;
+        }
+        Self::index_conversation(tantivy, &conv, outcome, stats)?;
+        Ok(true)
+    }
+
+    /// Incremental cursor for one host's agent, or `None` for an unbounded scan.
+    fn host_scan_since(
+        &self,
+        host: &str,
+        connector: &dyn Connector,
+        root_fingerprint: &str,
+        full: bool,
+    ) -> Result<Option<i64>> {
+        if full {
+            return Ok(None);
+        }
+        let Some(state) = self.storage.host_scan_state(host, connector.agent())? else {
+            return Ok(None);
+        };
+        let current = state.complete
+            && state.parser_revision.as_deref() == connector.parser_revision()
+            && state.redactor_fingerprint.as_deref() == Some(self.redactor.fingerprint())
+            && state.root_fingerprint.as_deref() == Some(root_fingerprint);
+        Ok(current
+            .then_some(state.last_scan_ts)
+            .flatten()
+            .map(|started_at| started_at.saturating_sub(SCAN_WATERMARK_SLACK_MS).max(0)))
+    }
+
+    /// Stale or moved-row cleanup for one source home, checking each stored
+    /// logical key against the view. Archive mode keeps every row.
+    fn delete_missing_for_source_home(
+        &mut self,
+        context: &SourceHomeContext,
+        connectors: &[Box<dyn Connector>],
+        completed_agents: &HashSet<Agent>,
+    ) -> Result<StaleDeletionSummary> {
+        if self.storage.archive_mode_enabled()? {
+            return Ok(StaleDeletionSummary::default());
+        }
+        let exists = |agent: Agent, key: &Path| -> Result<bool> {
+            let Some(path) = context.physical_source_path(key) else {
+                return Ok(false);
+            };
+            if parse_database_source_path(&path, agent).is_some() {
+                return Self::connector_source_exists(connectors, agent, &path);
+            }
+            if path.try_exists()? {
+                return Ok(true);
+            }
+            if agent == Agent::Codex {
+                let mut compressed = path.into_os_string();
+                compressed.push(".zst");
+                return Ok(Path::new(&compressed).try_exists()?);
+            }
+            Ok(false)
+        };
+        let summary = if stale_cleanup_enabled(&self.storage)? {
+            self.storage
+                .delete_missing_sources_with(&context.host, completed_agents, exists)?
+        } else {
+            self.storage
+                .delete_moved_sources_with(&context.host, completed_agents, exists)?
+        };
+        if !summary.deleted_ids.is_empty() {
+            self.tantivy.delete_conversations(&summary.deleted_ids)?;
+        }
+        Ok(summary)
+    }
+
+    /// Index the files named by `host`'s receipt log past its cursor, then
+    /// advance the cursor only after SQLite and Tantivy both committed.
+    /// Any refused, missing, changed, or unparsable file fails the batch and
+    /// leaves the cursor where it was; replaying a batch is idempotent.
+    pub fn index_receipts(
+        &mut self,
+        host: &str,
+        receipts_path: &Path,
+    ) -> Result<ReceiptIndexReport> {
+        let start = std::time::Instant::now();
+        let config: SourceHomeConfig = self
+            .storage
+            .source_homes()?
+            .into_iter()
+            .find(|home| home.host == host)
+            .with_context(|| format!("No source home is configured for host {host}"))?;
+        let context = SourceHomeContext::open(&config)?;
+        if !context.is_available() {
+            anyhow::bail!(
+                "Source home for {host} is unavailable ({}); receipt cursor not advanced",
+                context.view_root.display()
+            );
+        }
+        let cursor = self.storage.receipt_cursor(host)?;
+        let batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
+        let mut report = ReceiptIndexReport {
+            receipts: batch.records.len(),
+            start_offset: batch.start_offset,
+            end_offset: batch.end_offset,
+            ..Default::default()
+        };
+
+        // Verify every received file before parsing anything.
+        let mut digests = DigestCache::default();
+        let mut paths = Vec::new();
+        for record in batch.latest_by_path() {
+            let path = context.view_path(&record.logical_path)?;
+            if let Err(error) = context.check_contained(&path) {
+                warn_containment(host, None, &error);
+                anyhow::bail!(
+                    "Receipt for {} cannot be read: {error}; receipt cursor not advanced",
+                    record.logical_path
+                );
+            }
+            let actual = receipts_sha256(&path).with_context(|| {
+                format!(
+                    "Receipt source {} is missing or unreadable; receipt cursor not advanced",
+                    record.logical_path
+                )
+            })?;
+            if actual != record.sha256 {
+                anyhow::bail!(
+                    "{} changed since its receipt (sha256 {actual}, receipt {}); receipt cursor not advanced",
+                    record.logical_path,
+                    record.sha256
+                );
+            }
+            let logical_path = context
+                .logical_path(&path)
+                .unwrap_or_else(|| record.logical_path.clone());
+            digests.insert(logical_path, actual);
+            paths.push(path);
+        }
+        report.files = paths.len();
+
+        // A batch that began writing but never advanced the cursor may have
+        // left rows in SQLite without Tantivy documents (a crash between the
+        // two commits). Its replay re-adds unchanged rows to Tantivy.
+        let unchanged = if self.storage.receipt_batch_in_flight(host)? {
+            UnchangedRows::Reindex
+        } else {
+            UnchangedRows::Skip
+        };
+        self.storage.mark_receipt_batch_in_flight(host)?;
+
+        self.tantivy.start_writer()?;
+        let connectors = context.connectors();
+        let mut stats = IndexStats::default();
+        let mut changed_ids = Vec::new();
+        let mut complete = true;
+        let mut routed = HashSet::new();
+
+        let ingest = (|| -> Result<()> {
+            for connector in &connectors {
+                let agent = connector.agent();
+                let roots = context.scan_roots(connector.as_ref());
+                let route = route_receipts(agent, &roots, &paths);
+                routed.extend(route.routed.iter().cloned());
+                if !route.rescan && route.targets.is_empty() {
+                    continue;
+                }
+                let findings = if route.rescan {
+                    context.audit_connector(connector.as_ref(), &roots, &roots)
+                } else {
+                    context.audit_connector(connector.as_ref(), &route.also_read, &roots)
+                };
+                if !findings.is_empty() {
+                    for finding in &findings {
+                        warn_containment(host, Some(agent), finding);
+                    }
+                    complete = false;
+                    continue;
+                }
+                let mut dropped = false;
+                let mut visit = |conv: Conversation| -> Result<()> {
+                    let ingested = Self::ingest_source_home_conversation(
+                        &context,
+                        &mut digests,
+                        &self.redactor,
+                        &mut self.storage,
+                        &mut self.tantivy,
+                        &mut stats,
+                        &mut changed_ids,
+                        unchanged,
+                        conv,
+                    )?;
+                    dropped |= !ingested;
+                    Ok(())
+                };
+                let summary = if route.rescan {
+                    connector.scan_streaming(&roots, None, &mut visit)?
+                } else {
+                    connector.scan_paths_streaming(&roots, &route.targets, &mut visit)?
+                };
+                stats.files_scanned += summary.conversations;
+                if !summary.complete || dropped {
+                    complete = false;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = ingest {
+            self.sync_interrupted_ingest(changed_ids)
+                .with_context(|| format!("Could not synchronize index after: {error:#}"))?;
+            return Err(error.context("Receipt batch failed; receipt cursor not advanced"));
+        }
+        if std::mem::take(&mut self.receipt_crash_before_tantivy_commit) {
+            anyhow::bail!("Injected crash before the receipt batch's Tantivy commit");
+        }
+        self.tantivy.commit()?;
+
+        report.unrouted = paths.iter().filter(|path| !routed.contains(*path)).count();
+        if !complete {
+            anyhow::bail!(
+                "Receipt batch for {host} was only partly indexed; receipt cursor not advanced"
+            );
+        }
+        // The batch is durable in SQLite and Tantivy; only now may the
+        // cursor move past it.
+        self.storage.set_receipt_cursor(host, &batch.cursor())?;
+        // Keep what roots.json taught, so `sess view --source` can map the
+        // sender's paths after receipt-only indexing.
+        let learned = context.to_config(&config);
+        if learned != config {
+            let mut homes = self.storage.source_homes()?;
+            if let Some(home) = homes.iter_mut().find(|home| home.host == host) {
+                *home = learned;
+                self.storage.set_source_homes(&homes)?;
+            }
+        }
+
+        if self.semantic.is_some() && stats.conversations_updated + stats.conversations_inserted > 0
+        {
+            self.index_embeddings()?;
+        }
+        stats.time_ms = start.elapsed().as_millis() as u64;
+        report.stats = stats;
+        Ok(report)
     }
 
     fn sync_interrupted_ingest(&mut self, mut changed_ids: Vec<i64>) -> Result<()> {
@@ -643,6 +1208,31 @@ impl Indexer {
     /// Whether a detected connector needs an unbounded migration scan because
     /// its parser revision or discovered source roots changed.
     pub fn needs_connector_rescan(&self) -> Result<bool> {
+        let homes = self.storage.source_homes()?;
+        if !homes.is_empty() {
+            for config in &homes {
+                let Ok(context) = SourceHomeContext::open(config) else {
+                    continue;
+                };
+                if !context.is_available() {
+                    continue;
+                }
+                for connector in context.connectors() {
+                    if !source_home_detects(&context, connector.as_ref()) {
+                        continue;
+                    }
+                    let roots = context.scan_roots(connector.as_ref());
+                    let fingerprint = Self::discovered_root_fingerprint(&roots);
+                    if self
+                        .host_scan_since(&context.host, connector.as_ref(), &fingerprint, false)?
+                        .is_none()
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        }
         for connector in all_connectors()
             .into_iter()
             .filter(|connector| connector.detect())
@@ -662,6 +1252,11 @@ impl Indexer {
     pub fn index_dry_run_from(data_dir: &Path, full: bool) -> Result<IndexDryRunReport> {
         let db_path = data_dir.join("sess.db");
         let storage = Storage::open_read_only(&db_path)?;
+        if let Some(storage) = &storage
+            && !storage.source_homes()?.is_empty()
+        {
+            anyhow::bail!("--dry-run does not support source homes yet");
+        }
         let redactor = Redactor::load_default()?;
         Self::index_dry_run_with_connectors(storage.as_ref(), &all_connectors(), &redactor, full)
     }
@@ -980,6 +1575,132 @@ impl Indexer {
             );
         }
     }
+}
+
+/// What a source-home ingest does with a row whose fingerprint is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnchangedRows {
+    /// Skip it before upserting.
+    Skip,
+    /// Upsert it (a no-op for SQLite) and leave Tantivy alone.
+    Upsert,
+    /// Upsert it and rewrite its Tantivy document.
+    Reindex,
+}
+
+/// Scan result of one source home, recorded after Tantivy commits.
+struct HostScanOutcome {
+    host: String,
+    /// Completed agents with their parser revision and root fingerprint.
+    completed: HashMap<Agent, (Option<String>, String)>,
+    incomplete: HashSet<Agent>,
+}
+
+/// What `sess index --host <host> --paths-from <receipts>` did.
+#[derive(Debug, Default)]
+pub struct ReceiptIndexReport {
+    /// Receipt lines read past the cursor.
+    pub receipts: usize,
+    /// Distinct files they named.
+    pub files: usize,
+    /// Files no connector reads (archive-only stores, root metadata).
+    pub unrouted: usize,
+    pub start_offset: i64,
+    pub end_offset: i64,
+    pub stats: IndexStats,
+}
+
+/// Which work a receipt batch asks of one connector.
+#[derive(Debug, Default)]
+struct ReceiptRoute {
+    /// Files to parse on their own.
+    targets: HashSet<PathBuf>,
+    /// Rescan every root: the connector's conversations span shared stores
+    /// whose copies compete (OpenCode families, Antigravity products) or
+    /// metadata that touches many conversations (Cursor chat metadata).
+    rescan: bool,
+    /// Receipt paths this connector owns.
+    routed: Vec<PathBuf>,
+    /// Paths the targeted parse also reads, to check before reading.
+    also_read: Vec<PathBuf>,
+}
+
+fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> ReceiptRoute {
+    let mut route = ReceiptRoute::default();
+    let is_jsonl = |path: &Path| path.extension().is_some_and(|ext| ext == "jsonl");
+    for path in paths {
+        let Some(root) = roots.iter().find(|root| path.starts_with(root)) else {
+            // Cursor chat metadata sits beside its projects root.
+            if agent == Agent::Cursor
+                && roots
+                    .iter()
+                    .any(|root| path.starts_with(cursor::chats_dir_for(root)))
+            {
+                route.routed.push(path.clone());
+                if path.file_name().is_some_and(|name| name == "meta.json") {
+                    route.rescan = true;
+                }
+            }
+            continue;
+        };
+        route.routed.push(path.clone());
+        match agent {
+            Agent::Antigravity => {
+                // `conversations/*.db` stores are archived but not indexed.
+                let archive_only = path
+                    .strip_prefix(root)
+                    .is_ok_and(|rel| rel.starts_with("conversations"));
+                route.rescan |= !archive_only;
+            }
+            Agent::OpenCode => route.rescan = true,
+            Agent::Cursor => {
+                let chat_dir = if is_jsonl(path) {
+                    route.targets.insert(path.clone());
+                    path.parent().map(Path::to_path_buf)
+                } else if path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == cursor::COMPACTION_DIR)
+                {
+                    // A compaction segment belongs to its chat's transcript.
+                    let chat_dir = path.parent().and_then(Path::parent);
+                    if let Some(entries) = chat_dir.and_then(|dir| std::fs::read_dir(dir).ok()) {
+                        route.targets.extend(
+                            entries
+                                .flatten()
+                                .map(|entry| entry.path())
+                                .filter(|path| is_jsonl(path)),
+                        );
+                    }
+                    chat_dir.map(Path::to_path_buf)
+                } else {
+                    None
+                };
+                if let Some(chat_dir) = chat_dir {
+                    route.also_read.push(chat_dir);
+                    route.also_read.push(cursor::chats_dir_for(root));
+                }
+            }
+            _ => {
+                route.targets.insert(path.clone());
+                route.also_read.push(path.clone());
+            }
+        }
+    }
+    route
+}
+
+/// Whether a source home holds any of this connector's sources.
+fn source_home_detects(context: &SourceHomeContext, connector: &dyn Connector) -> bool {
+    connector.detect()
+        || context
+            .extra_roots_for(connector.agent())
+            .iter()
+            .any(|root| root.exists())
+}
+
+fn receipts_sha256(path: &Path) -> Result<String> {
+    crate::connectors::source_home::sha256_file(path)
 }
 
 /// Dry-run preview for `sess index --dry-run`.

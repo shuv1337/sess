@@ -9,8 +9,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, RootOrigin, SourceRoot, file_modified_since, flatten_json_content,
-    json_u64, normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
+    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, file_modified_since,
+    flatten_json_content, json_u64, normalized_token_total, parse_role, root_paths, s2code_homes,
+    source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
@@ -147,17 +148,36 @@ impl CodexUsageSignature {
 pub struct CodexConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
+    /// `$CODEX_HOME`, read once at construction.
+    codex_home: Option<PathBuf>,
+    /// Relocated roots already discovered by the caller (source home views).
+    relocated: Option<s2code_homes::ProviderRoots>,
 }
 
 impl CodexConnector {
     pub fn new() -> Self {
-        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+        Self {
+            codex_home: std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            ..Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+        }
     }
 
     pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
             home_dir,
             s2code_home,
+            codex_home: None,
+            relocated: None,
+        }
+    }
+
+    /// A connector over an archived home that never consults the environment.
+    pub(crate) fn for_view(home_dir: PathBuf, relocated: s2code_homes::ProviderRoots) -> Self {
+        Self {
+            relocated: Some(relocated),
+            ..Self::with_homes(Some(home_dir), None)
         }
     }
 
@@ -298,11 +318,13 @@ impl Connector for CodexConnector {
 
     fn roots_with_origin(&self) -> Vec<SourceRoot> {
         let home = self.home_dir.as_deref();
-        let configured = std::env::var_os("CODEX_HOME")
-            .filter(|value| !value.is_empty())
-            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+        let configured = self
+            .codex_home
+            .as_ref()
+            .map(|path| SourceRoot::new(path.clone(), RootOrigin::Env))
             .or_else(|| home.map(|home| SourceRoot::new(home.join(".codex"), RootOrigin::Default)));
-        let relocated = s2code_homes::discover_with(home, self.s2code_home.as_deref());
+        let relocated =
+            s2code_homes::resolve(self.relocated.as_ref(), home, self.s2code_home.as_deref());
         let mut homes: Vec<_> = configured.into_iter().collect();
         s2code_homes::merge_roots(&mut homes, relocated.codex_homes);
         let mut roots = Vec::new();
@@ -338,6 +360,53 @@ impl Connector for CodexConnector {
             }
             Ok(!is_indexed(path)?)
         })
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut summary = ScanSummary {
+            conversations: 0,
+            complete: true,
+        };
+        let mut targets: Vec<_> = targets
+            .iter()
+            .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+            .filter(|path| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default();
+                name.starts_with("rollout-")
+                    && (name.ends_with(".jsonl")
+                        || name.ends_with(".jsonl.zst")
+                        || name.ends_with(".json"))
+            })
+            .collect();
+        targets.sort();
+        for path in targets {
+            match parse_codex_session(path) {
+                Ok(Some(conv)) => {
+                    summary.conversations += 1;
+                    visitor(conv)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    summary.complete = false;
+                    tracing::warn!(
+                        agent = Agent::Codex.slug(),
+                        source_path = %path.display(),
+                        scan_kind = "paths",
+                        error = %error,
+                        "Failed to parse Codex session"
+                    );
+                }
+            }
+        }
+        Ok(summary)
     }
 
     fn parser_revision(&self) -> Option<&'static str> {

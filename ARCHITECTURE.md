@@ -191,6 +191,33 @@ Modes:
 
 Coordinates connectors, storage upsert decisions, Tantivy updates, and embedding indexing.
 
+### Source homes (`src/connectors/source_home.rs`, `src/receipts.rs`)
+When `meta.source_homes_json` lists hosts, full and incremental indexing scan
+each host's archived view instead of the local home:
+- `SourceHomeContext::open` reads `.sess-meta/roots.json` (`sess-roots.v1`)
+  and builds every connector except Hermes over the view. Connectors read
+  ambient env only in `new()`, while `for_view`/`with_homes` never read it.
+  s2code relocations come from `s2code_homes::discover_in_view`, which rebases
+  sender-side manifest paths into the view and drops anything else.
+- `audit_roots` checks every symlink under a connector's roots before it scans.
+  `normalize` re-checks each scanned conversation's sources, then rekeys it to
+  an archive-relative `logical_source_key` (Codex `.jsonl.zst` → `.jsonl`).
+- `apply_source_digests` records each file's SHA-256 and folds it into the
+  fingerprint before redaction.
+- Scan cursors are per `(host, agent)` in `host_scan_state`, and stale cleanup
+  runs per available host. An unavailable host is skipped and keeps its rows.
+- `index_receipts` reads complete `sess-receipt.v1` lines past
+  `receipt_cursors` and verifies each file's SHA-256. It routes files to
+  targeted `Connector::scan_paths_streaming` parses, or to root rescans for
+  OpenCode, Antigravity and Cursor chat metadata. It advances the cursor only
+  after the Tantivy commit and only when every routed scan was complete.
+  Advancing the cursor also clears a `receipt_in_flight:<host>` meta marker in
+  the same transaction. A run that finds the marker treats its batch as a
+  replay and re-adds unchanged rows to Tantivy.
+- `Connector::auxiliary_read_roots` names trees a scan reads outside its roots
+  (Cursor `chats/`, the standard Pi roots that Oh My Pi deduplicates against).
+  They are audited alongside the roots.
+
 ## 5.8 TUI (`src/tui/*`)
 - app state machine (`app.rs`)
 - rendering (`ui.rs`)

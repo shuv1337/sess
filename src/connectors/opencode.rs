@@ -51,46 +51,67 @@ pub struct OpenCodeConnector {
     /// SQLite stores alongside, or copied from, the upstream data directory.
     fork_data_roots: Vec<PathBuf>,
     db_override: Option<PathBuf>,
+    /// `SESS_OPENCODE_RECOVER_ORPHANS`, read once by `new()`.
+    recover_orphans: bool,
 }
 
 const FORK_DATA_DIRS: &[&str] = &[".local/share/shuvcode"];
 
 impl OpenCodeConnector {
     pub fn new() -> Self {
-        let home = dirs::home_dir();
+        Self::build(
+            dirs::home_dir(),
+            std::env::var("OPENCODE_STORAGE_ROOT")
+                .ok()
+                .map(PathBuf::from),
+            std::env::var_os("OPENCODE_DB")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            recover_legacy_orphans_enabled(),
+        )
+    }
+
+    /// A connector over `home_dir` that never consults the environment.
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>) -> Self {
+        Self::build(home_dir, None, None, false)
+    }
+
+    fn build(
+        home: Option<PathBuf>,
+        storage_root_override: Option<PathBuf>,
+        db_override: Option<PathBuf>,
+        recover_orphans: bool,
+    ) -> Self {
         let data_root = home.as_ref().map(|home| home.join(".local/share/opencode"));
         let fork_data_roots = home
             .as_ref()
             .map(|home| FORK_DATA_DIRS.iter().map(|dir| home.join(dir)).collect())
             .unwrap_or_default();
-        // Check OPENCODE_STORAGE_ROOT env var first for the legacy JSON tree.
-        let storage_root = std::env::var("OPENCODE_STORAGE_ROOT")
-            .ok()
-            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+        // OPENCODE_STORAGE_ROOT overrides the legacy JSON tree.
+        let storage_root = storage_root_override
+            .map(|path| SourceRoot::new(path, RootOrigin::Env))
             .or_else(|| {
                 data_root
                     .as_ref()
                     .map(|root| SourceRoot::new(root.join("storage"), RootOrigin::Default))
             });
-        let db_override = std::env::var_os("OPENCODE_DB")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .map(|path| {
-                if path.is_absolute() {
-                    path
-                } else {
-                    data_root
-                        .as_ref()
-                        .map(|root| root.join(&path))
-                        .unwrap_or(path)
-                }
-            });
+        let db_override = db_override.map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                data_root
+                    .as_ref()
+                    .map(|root| root.join(&path))
+                    .unwrap_or(path)
+            }
+        });
 
         Self {
             storage_root,
             data_root,
             fork_data_roots,
             db_override,
+            recover_orphans,
         }
     }
 }
@@ -108,7 +129,8 @@ impl Connector for OpenCodeConnector {
 
     fn detect(&self) -> bool {
         self.default_roots().iter().any(|root| {
-            legacy_storage_root(root).is_some_and(|storage| storage.join("session").is_dir())
+            legacy_storage_root(root, self.recover_orphans)
+                .is_some_and(|storage| storage.join("session").is_dir())
                 || !discover_databases(root).is_empty()
         })
     }
@@ -140,7 +162,7 @@ impl Connector for OpenCodeConnector {
     }
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
-        scan_opencode_roots(roots, since_ts)
+        scan_opencode_roots(roots, since_ts, self.recover_orphans)
     }
 
     fn scan_unindexed_sources(
@@ -149,7 +171,7 @@ impl Connector for OpenCodeConnector {
         since_ts: Option<i64>,
         is_indexed: &dyn Fn(&Path) -> Result<bool>,
     ) -> Result<ConnectorScan> {
-        scan_unindexed_opencode_sources(roots, since_ts, is_indexed)
+        scan_unindexed_opencode_sources(roots, since_ts, is_indexed, self.recover_orphans)
     }
 
     fn parser_revision(&self) -> Option<&'static str> {
@@ -162,7 +184,7 @@ impl Connector for OpenCodeConnector {
             complete: true,
             ..Default::default()
         };
-        for (_, family) in discover_opencode_families(roots) {
+        for (_, family) in discover_opencode_families(roots, self.recover_orphans) {
             for database in family.databases {
                 inventory.push(database, SourceKind::Sqlite, SourceRole::Indexable);
             }
@@ -237,7 +259,10 @@ struct OpenCodeFamily {
     databases: Vec<PathBuf>,
 }
 
-fn discover_opencode_families(roots: &[PathBuf]) -> Vec<(PathBuf, OpenCodeFamily)> {
+fn discover_opencode_families(
+    roots: &[PathBuf],
+    recover_orphans: bool,
+) -> Vec<(PathBuf, OpenCodeFamily)> {
     let mut families: HashMap<PathBuf, OpenCodeFamily> = HashMap::new();
 
     for root in roots {
@@ -249,10 +274,10 @@ fn discover_opencode_families(roots: &[PathBuf]) -> Vec<(PathBuf, OpenCodeFamily
             root.clone()
         };
         let family = families.entry(virtual_root.clone()).or_default();
-        if let Some(storage) = legacy_storage_root(root) {
+        if let Some(storage) = legacy_storage_root(root, recover_orphans) {
             family.legacy_roots.push(storage);
         }
-        if let Some(storage) = legacy_storage_root(&virtual_root) {
+        if let Some(storage) = legacy_storage_root(&virtual_root, recover_orphans) {
             family.legacy_roots.push(storage);
         }
         family.databases.extend(discover_databases(&virtual_root));
@@ -268,8 +293,12 @@ fn discover_opencode_families(roots: &[PathBuf]) -> Vec<(PathBuf, OpenCodeFamily
     families
 }
 
-fn scan_opencode_roots(roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
-    let families = discover_opencode_families(roots);
+fn scan_opencode_roots(
+    roots: &[PathBuf],
+    since_ts: Option<i64>,
+    recover_orphans: bool,
+) -> Result<ConnectorScan> {
+    let families = discover_opencode_families(roots, recover_orphans);
 
     let database_count = families
         .iter()
@@ -277,7 +306,6 @@ fn scan_opencode_roots(roots: &[PathBuf], since_ts: Option<i64>) -> Result<Conne
         .sum::<usize>();
     let mut by_session: HashMap<String, Conversation> = HashMap::new();
     let mut parse_errors = 0usize;
-    let recover_orphans = recover_legacy_orphans_enabled();
     if recover_orphans {
         tracing::info!(
             agent = Agent::OpenCode.slug(),
@@ -364,18 +392,18 @@ fn scan_unindexed_opencode_sources(
     roots: &[PathBuf],
     since_ts: Option<i64>,
     is_indexed: &dyn Fn(&Path) -> Result<bool>,
+    recover_orphans: bool,
 ) -> Result<ConnectorScan> {
     let Some(_) = since_ts else {
         return Ok(ConnectorScan::new(Vec::new(), true));
     };
 
-    let recover_orphans = recover_legacy_orphans_enabled();
     let mut by_session: HashMap<String, Conversation> = HashMap::new();
     let mut complete = true;
 
     // The ordinary incremental scan parses every family once any changed, so
     // this backstop only has work to do when nothing changed.
-    let families = discover_opencode_families(roots);
+    let families = discover_opencode_families(roots, recover_orphans);
     if recover_orphans || any_family_changed(&families, since_ts) {
         return Ok(ConnectorScan::new(Vec::new(), true));
     }
@@ -925,10 +953,9 @@ fn conversation_fingerprint(conversation: &Conversation) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn legacy_storage_root(root: &Path) -> Option<PathBuf> {
+fn legacy_storage_root(root: &Path, recover_orphans: bool) -> Option<PathBuf> {
     let eligible = |storage: &Path| {
-        storage.join("session").is_dir()
-            || (recover_legacy_orphans_enabled() && storage.join("message").is_dir())
+        storage.join("session").is_dir() || (recover_orphans && storage.join("message").is_dir())
     };
     if eligible(root) {
         Some(root.to_path_buf())
@@ -3003,7 +3030,7 @@ mod tests {
         create_opencode_tree(root.path());
         fs::write(root.path().join("session/proj1/malformed.json"), "NOT JSON").unwrap();
 
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None, false).unwrap();
         assert!(!scan.complete);
         assert_eq!(scan.conversations.len(), 1);
         assert_eq!(scan.conversations[0].external_id.as_deref(), Some("sess1"));
@@ -3044,6 +3071,7 @@ mod tests {
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         assert!(connector.detect());
@@ -3081,6 +3109,7 @@ mod tests {
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
@@ -3107,6 +3136,7 @@ mod tests {
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&[dir.path().to_path_buf()], None).unwrap();
@@ -3123,6 +3153,7 @@ mod tests {
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         assert!(!connector.detect());
     }
@@ -3134,6 +3165,7 @@ mod tests {
             data_root: None,
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         let roots = connector.default_roots();
         assert_eq!(roots.len(), 1);
@@ -3149,7 +3181,7 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None, false).unwrap();
         assert!(scan.complete);
         assert!(scan.is_empty());
     }
@@ -3176,7 +3208,7 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None, false).unwrap();
         assert!(scan.complete);
         assert_eq!(scan.len(), 1);
         assert_eq!(scan[0].external_id.as_deref(), Some("local-v2"));
@@ -3219,6 +3251,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -3264,6 +3297,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -3323,6 +3357,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -3508,6 +3543,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         assert!(connector.source_exists(&expected).unwrap());
         assert!(!connector.source_exists(&legacy_session_path).unwrap());
@@ -3553,6 +3589,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         let roots = connector.default_roots();
         let since_ts = 20_000;
@@ -3596,6 +3633,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         let roots = connector.default_roots();
         let since_ts = 20_000;
@@ -3648,6 +3686,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
 
         let conversations = connector.scan(&connector.default_roots(), None).unwrap();
@@ -3765,7 +3804,7 @@ mod tests {
         create_database(&first, false);
         create_database(&second, true);
 
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None, false).unwrap();
         assert_eq!(scan.conversations.len(), 1);
         let conversation = &scan.conversations[0];
         assert_eq!(conversation.messages.len(), 3);
@@ -3860,7 +3899,7 @@ mod tests {
         drop(connection);
 
         let since = chrono::Utc::now().timestamp_millis() - 60_000;
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], Some(since)).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], Some(since), false).unwrap();
         assert_eq!(scan.conversations.len(), 1);
         assert!(
             scan.conversations[0]
@@ -3915,7 +3954,7 @@ mod tests {
         // its total to match those merged buckets.
         create_database(&root.path().join("complete.db"), 100, 10);
         create_database(&root.path().join("partial.db"), 60, 20);
-        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None).unwrap();
+        let scan = scan_opencode_roots(&[root.path().to_path_buf()], None, false).unwrap();
         let usage = &scan.conversations[0].usage;
         assert_eq!(usage.len(), 2);
         assert_eq!(usage.iter().map(|row| row.total_tokens).sum::<u64>(), 120);
@@ -3991,6 +4030,7 @@ mod tests {
             data_root: Some(root.path().to_path_buf()),
             fork_data_roots: Vec::new(),
             db_override: None,
+            recover_orphans: false,
         };
         let since = chrono::Utc::now().timestamp_millis() - 60_000;
         let conversations = connector
@@ -4067,6 +4107,7 @@ mod tests {
             data_root: Some(upstream.clone()),
             fork_data_roots: vec![fork.clone()],
             db_override: None,
+            recover_orphans: false,
         };
         let roots = connector.default_roots();
         assert_eq!(roots.len(), 2);

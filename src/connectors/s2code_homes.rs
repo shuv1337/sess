@@ -45,18 +45,111 @@ pub(crate) fn env_home() -> Option<PathBuf> {
 
 /// Discover relocated roots from the optional install override and installs under `home`.
 pub(crate) fn discover_with(home: Option<&Path>, s2code_home: Option<&Path>) -> ProviderRoots {
+    let mapper = PathMapper {
+        tilde_home: home,
+        rebase: &|path| Some(path),
+        readable: &|_| true,
+    };
+    discover_in(userdata_dirs(home, s2code_home), &mapper)
+}
+
+/// Use roots a caller already discovered (a source home view), otherwise
+/// discover them under `home` and the optional install override.
+pub(crate) fn resolve(
+    relocated: Option<&ProviderRoots>,
+    home: Option<&Path>,
+    s2code_home: Option<&Path>,
+) -> ProviderRoots {
+    match relocated {
+        Some(roots) => roots.clone(),
+        None => discover_with(home, s2code_home),
+    }
+}
+
+/// Discover relocated roots inside an archived copy of another host's home.
+///
+/// `view_home` is where the sender's home appears on this machine. Paths in
+/// `agent-homes.json` and `settings.json` were written on the sender, so each
+/// is rebased from `sender_home` to `view_home`, or from an explicit extra
+/// root's sender path to its view path. A path that does not rebase is
+/// dropped with a warning and never read on this machine. `readable` vets
+/// each metadata file before it is opened. No environment is consulted.
+pub(crate) fn discover_in_view(
+    view_home: &Path,
+    sender_home: Option<&Path>,
+    mapped_ext_roots: &[(PathBuf, PathBuf)],
+    readable: &dyn Fn(&Path) -> bool,
+) -> ProviderRoots {
+    let mut mapped: Vec<&(PathBuf, PathBuf)> = mapped_ext_roots.iter().collect();
+    // The most specific sender path wins.
+    mapped.sort_by_key(|(sender, _)| std::cmp::Reverse(sender.components().count()));
+    let rebase = |path: PathBuf| -> Option<PathBuf> {
+        let rebased = rebase_sender_path(&path, view_home, sender_home, &mapped);
+        if rebased.is_none() {
+            tracing::warn!(
+                view_home = %view_home.display(),
+                sender_path = %path.display(),
+                error = "outside_source_home",
+                "Dropping an s2code provider root that does not rebase into the source home view"
+            );
+        }
+        rebased
+    };
+    let mapper = PathMapper {
+        tilde_home: Some(view_home),
+        rebase: &rebase,
+        readable,
+    };
+    discover_in(userdata_dirs(Some(view_home), None), &mapper)
+}
+
+/// Map a sender-side absolute path into the view, or `None` when it is
+/// outside every mapped root or not a plain absolute path.
+fn rebase_sender_path(
+    path: &Path,
+    view_home: &Path,
+    sender_home: Option<&Path>,
+    mapped: &[&(PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    for (sender, view) in mapped {
+        if let Ok(rel) = path.strip_prefix(sender) {
+            return Some(view.join(rel));
+        }
+    }
+    let rel = path.strip_prefix(sender_home?).ok()?;
+    Some(view_home.join(rel))
+}
+
+/// How sender-written paths become paths on this machine.
+struct PathMapper<'a> {
+    /// Home that `~` expands to.
+    tilde_home: Option<&'a Path>,
+    /// Absolute path on the writer's machine to a path on this machine.
+    rebase: &'a dyn Fn(PathBuf) -> Option<PathBuf>,
+    /// Whether a metadata file may be opened.
+    readable: &'a dyn Fn(&Path) -> bool,
+}
+
+fn discover_in(userdata: Vec<SourceRoot>, mapper: &PathMapper<'_>) -> ProviderRoots {
     let mut roots = ProviderRoots::default();
     for SourceRoot {
         path: userdata,
         origin,
-    } in userdata_dirs(home, s2code_home)
+    } in userdata
     {
         let transcripts = userdata.join("transcripts");
         if transcripts.is_dir() {
             roots.transcripts.push(SourceRoot::new(transcripts, origin));
         }
-        if !read_manifest(&userdata, home, &mut roots) {
-            read_settings(&userdata, home, &mut roots);
+        if !read_manifest(&userdata, mapper, &mut roots) {
+            read_settings(&userdata, mapper, &mut roots);
             glob_antigravity(&userdata, &mut roots);
         }
     }
@@ -101,8 +194,8 @@ fn userdata_dirs(home: Option<&Path>, s2code_home: Option<&Path>) -> Vec<SourceR
         .collect()
 }
 
-fn read_manifest(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots) -> bool {
-    let Some(manifest) = read_json(&userdata.join(MANIFEST)) else {
+fn read_manifest(userdata: &Path, mapper: &PathMapper<'_>, roots: &mut ProviderRoots) -> bool {
+    let Some(manifest) = read_json(&userdata.join(MANIFEST), mapper) else {
         return false;
     };
     let legacy = manifest.get("schema").is_none();
@@ -138,9 +231,9 @@ fn read_manifest(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
             .filter_map(Value::as_str)
             .filter_map(|path| {
                 if legacy {
-                    absolute_home_path(path, home)
+                    map_home_path(path, mapper)
                 } else {
-                    Some(PathBuf::from(path))
+                    (mapper.rebase)(PathBuf::from(path))
                 }
             })
             .map(|path| SourceRoot::new(path, RootOrigin::S2codeManifest));
@@ -155,8 +248,8 @@ fn read_manifest(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
     true
 }
 
-fn read_settings(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots) {
-    let Some(settings) = read_json(&userdata.join("settings.json")) else {
+fn read_settings(userdata: &Path, mapper: &PathMapper<'_>, roots: &mut ProviderRoots) {
+    let Some(settings) = read_json(&userdata.join("settings.json"), mapper) else {
         return;
     };
     let Some(instances) = settings.get("providerInstances").and_then(Value::as_object) else {
@@ -167,7 +260,7 @@ fn read_settings(userdata: &Path, home: Option<&Path>, roots: &mut ProviderRoots
         let home_path = instance
             .pointer("/config/homePath")
             .and_then(Value::as_str)
-            .and_then(|path| absolute_home_path(path, home));
+            .and_then(|path| map_home_path(path, mapper));
         if let (Some("claudeAgent"), Some(path)) = (driver, home_path) {
             roots
                 .claude_projects
@@ -193,18 +286,43 @@ fn glob_antigravity(userdata: &Path, roots: &mut ProviderRoots) {
     );
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+fn read_json(path: &Path, mapper: &PathMapper<'_>) -> Option<Value> {
+    if !path.is_file() || !(mapper.readable)(path) {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-fn absolute_home_path(path: &str, home: Option<&Path>) -> Option<PathBuf> {
-    let path = match path.trim() {
-        "~" => home?.to_path_buf(),
-        path if path.starts_with("~/") => home?.join(&path[2..]),
-        path => PathBuf::from(path),
+/// Map a home-relative (`~`, `~/...`) or absolute sender path. `~` already
+/// names this machine's copy of the home, so it is joined there directly
+/// instead of being rebased as a sender path.
+fn map_home_path(path: &str, mapper: &PathMapper<'_>) -> Option<PathBuf> {
+    let path = path.trim();
+    let rel = match path.strip_prefix('~') {
+        Some("") => Some(Path::new("")),
+        Some(rest) => rest.strip_prefix('/').map(Path::new),
+        None => None,
     };
-    path.is_absolute().then_some(path)
+    match rel {
+        Some(rel) => {
+            if rel
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            Some(mapper.tilde_home?.join(rel))
+        }
+        None => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                (mapper.rebase)(path)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub(crate) fn path_identity(path: &Path) -> PathBuf {
@@ -344,6 +462,38 @@ mod tests {
         );
         assert!(roots.codex_homes.is_empty());
         assert!(roots.pi_sessions.is_empty());
+    }
+
+    #[test]
+    fn view_maps_tilde_paths_into_the_view_home() {
+        let view = TempDir::new().unwrap();
+        let home = view.path();
+        write(
+            &home.join(".shuv2code/userdata/settings.json"),
+            r#"{"providerInstances":{
+                "claude_hc":{"driver":"claudeAgent","config":{"homePath":"~/.claude2"}},
+                "escape":{"driver":"claudeAgent","config":{"homePath":"~/../outside"}}
+            }}"#,
+        );
+        write(
+            &home.join(".t3/userdata/agent-homes.json"),
+            r#"{"instances":[
+                {"driver":"antigravity","roots":["~/.gemini-work/antigravity"]},
+                {"driver":"claudeAgent","roots":["/home/sender/.claude3/projects","/elsewhere/x"]}
+            ]}"#,
+        );
+        let roots = discover_in_view(home, Some(Path::new("/home/sender")), &[], &|_| true);
+        assert_eq!(
+            root_paths(roots.claude_projects),
+            [
+                home.join(".claude2/projects"),
+                home.join(".claude3/projects")
+            ]
+        );
+        assert_eq!(
+            root_paths(roots.antigravity),
+            [home.join(".gemini-work/antigravity")]
+        );
     }
 
     #[test]

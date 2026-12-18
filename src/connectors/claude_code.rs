@@ -9,8 +9,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, RootOrigin, SourceRoot, file_modified_since, flatten_json_content,
-    json_u64, normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
+    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, file_modified_since,
+    flatten_json_content, json_u64, normalized_token_total, parse_role, root_paths, s2code_homes,
+    source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
@@ -24,6 +25,8 @@ pub struct ClaudeCodeConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
     claude_config_dir: Option<PathBuf>,
+    /// Relocated roots already discovered by the caller (source home views).
+    relocated: Option<s2code_homes::ProviderRoots>,
     /// Canonical transcripts walked by the latest scan.
     walked: Mutex<HashSet<PathBuf>>,
 }
@@ -48,7 +51,16 @@ impl ClaudeCodeConnector {
             home_dir,
             s2code_home,
             claude_config_dir,
+            relocated: None,
             walked: Mutex::default(),
+        }
+    }
+
+    /// A connector over an archived home that never consults the environment.
+    pub(crate) fn for_view(home_dir: PathBuf, relocated: s2code_homes::ProviderRoots) -> Self {
+        Self {
+            relocated: Some(relocated),
+            ..Self::with_homes(Some(home_dir), None, None)
         }
     }
 
@@ -69,7 +81,12 @@ impl ClaudeCodeConnector {
         s2code_homes::merge_roots(&mut roots, config_dir);
         s2code_homes::merge_roots(
             &mut roots,
-            s2code_homes::discover_with(Some(home), self.s2code_home.as_deref()).claude_projects,
+            s2code_homes::resolve(
+                self.relocated.as_ref(),
+                Some(home),
+                self.s2code_home.as_deref(),
+            )
+            .claude_projects,
         );
         roots
     }
@@ -230,6 +247,66 @@ impl Connector for ClaudeCodeConnector {
             })?;
         self.walked().extend(walked);
         Ok(scan)
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut summary = ScanSummary {
+            conversations: 0,
+            complete: true,
+        };
+        let mut targets: Vec<_> = targets
+            .iter()
+            .filter(|path| {
+                roots.iter().any(|root| path.starts_with(root))
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl")
+            })
+            .collect();
+        targets.sort();
+        let mut seen = HashSet::new();
+        for path in targets {
+            let source_path = match path.canonicalize() {
+                Ok(source_path) => source_path,
+                Err(error) => {
+                    summary.complete = false;
+                    tracing::warn!(
+                        agent = Agent::ClaudeCode.slug(),
+                        source_path = %path.display(),
+                        scan_kind = "paths",
+                        error = %error,
+                        "Failed to resolve Claude Code session path"
+                    );
+                    continue;
+                }
+            };
+            if !seen.insert(source_path.clone()) {
+                continue;
+            }
+            match parse_claude_session(&source_path) {
+                Ok(Some(conv)) => {
+                    summary.conversations += 1;
+                    visitor(conv)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    summary.complete = false;
+                    tracing::warn!(
+                        agent = Agent::ClaudeCode.slug(),
+                        source_path = %source_path.display(),
+                        scan_kind = "paths",
+                        error = %error,
+                        "Failed to parse Claude Code session"
+                    );
+                }
+            }
+        }
+        Ok(summary)
     }
 
     fn parser_revision(&self) -> Option<&'static str> {

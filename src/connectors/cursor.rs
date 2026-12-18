@@ -9,7 +9,7 @@
 //! timestamps, so times come from the
 //! chat's `~/.cursor/chats/*/<id>/meta.json` when present, else the file mtime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -17,16 +17,16 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, file_modified_since,
-    inventory_files, source_file,
+    Connector, ConnectorScan, ScanSummary, SourceInventory, SourceKind, SourceRole,
+    file_modified_since, inventory_files, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, cursor_chat_id, source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "2";
-const COMPACTION_DIR: &str = "compaction";
-const TRANSCRIPTS_DIR: &str = "agent-transcripts";
+const PARSER_REVISION: &str = "3";
+pub(crate) const COMPACTION_DIR: &str = "compaction";
+pub(crate) const TRANSCRIPTS_DIR: &str = "agent-transcripts";
 const MAX_TOOL_INPUT_CHARS: usize = 2_000;
 
 pub struct CursorConnector {
@@ -35,9 +35,11 @@ pub struct CursorConnector {
 
 impl CursorConnector {
     pub fn new() -> Self {
-        Self {
-            home_dir: dirs::home_dir(),
-        }
+        Self::with_homes(dirs::home_dir())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>) -> Self {
+        Self { home_dir }
     }
 
     fn projects_dir(&self) -> Option<PathBuf> {
@@ -109,6 +111,10 @@ impl Connector for CursorConnector {
         Agent::Cursor
     }
 
+    fn auxiliary_read_roots(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        roots.iter().map(|root| chats_dir_for(root)).collect()
+    }
+
     fn detect(&self) -> bool {
         self.projects_dir().is_some_and(|dir| dir.is_dir())
     }
@@ -138,6 +144,55 @@ impl Connector for CursorConnector {
             }
             Ok(!is_indexed(path)?)
         })
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut summary = ScanSummary {
+            conversations: 0,
+            complete: true,
+        };
+        for root in roots {
+            let mut owned: Vec<_> = targets
+                .iter()
+                .filter(|path| {
+                    path.starts_with(root)
+                        && path.extension().is_some_and(|ext| ext == "jsonl")
+                        && path
+                            .components()
+                            .any(|part| part.as_os_str() == TRANSCRIPTS_DIR)
+                })
+                .collect();
+            if owned.is_empty() {
+                continue;
+            }
+            owned.sort();
+            let chats = load_chat_meta(&chats_dir_for(root));
+            for path in owned {
+                match parse_cursor_transcript(path, &chats) {
+                    Ok(Some(conversation)) => {
+                        summary.conversations += 1;
+                        visitor(conversation)?;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        summary.complete = false;
+                        tracing::warn!(
+                            agent = Agent::Cursor.slug(),
+                            source_path = %path.display(),
+                            scan_kind = "paths",
+                            error = %error,
+                            "Failed to parse Cursor transcript"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(summary)
     }
 
     fn parser_revision(&self) -> Option<&'static str> {
@@ -182,7 +237,7 @@ impl Connector for CursorConnector {
 }
 
 /// `~/.cursor/projects` → `~/.cursor/chats`.
-fn chats_dir_for(projects_root: &Path) -> PathBuf {
+pub(crate) fn chats_dir_for(projects_root: &Path) -> PathBuf {
     projects_root
         .parent()
         .unwrap_or(projects_root)
@@ -230,6 +285,8 @@ fn transcript_files(root: &Path, complete: &mut bool) -> Vec<PathBuf> {
 
 #[derive(Debug, Default, Clone)]
 struct ChatMeta {
+    /// The `meta.json` these fields came from.
+    path: Option<PathBuf>,
     cwd: Option<PathBuf>,
     created_at: Option<i64>,
     updated_at: Option<i64>,
@@ -246,7 +303,8 @@ fn load_chat_meta(chats_dir: &Path) -> HashMap<String, ChatMeta> {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(raw) = std::fs::read_to_string(entry.path().join("meta.json")) else {
+            let meta_path = entry.path().join("meta.json");
+            let Ok(raw) = std::fs::read_to_string(&meta_path) else {
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
@@ -255,6 +313,7 @@ fn load_chat_meta(chats_dir: &Path) -> HashMap<String, ChatMeta> {
             chats.insert(
                 entry.file_name().to_string_lossy().into_owned(),
                 ChatMeta {
+                    path: Some(meta_path),
                     cwd: value.get("cwd").and_then(Value::as_str).map(PathBuf::from),
                     created_at: value.get("createdAtMs").and_then(Value::as_i64),
                     updated_at: value.get("updatedAtMs").and_then(Value::as_i64),
@@ -376,6 +435,8 @@ fn parse_cursor_transcript(
         .unwrap_or(ended_at);
     let mut source_files = vec![source];
     source_files.extend(segment_files);
+    // Metadata-only edits (cwd, timestamps) must change the fingerprint.
+    source_files.extend(meta.path.as_deref().and_then(|path| source_file(path)));
     let fingerprint = format!(
         "cursor-v{PARSER_REVISION}:{}",
         source_fingerprint(&source_files)
@@ -414,7 +475,7 @@ fn parse_cursor_transcript(
 }
 
 /// `<chat>/compaction/segment_*.md` for a top-level transcript, in order.
-fn compaction_segments(transcript: &Path) -> Vec<PathBuf> {
+pub(crate) fn compaction_segments(transcript: &Path) -> Vec<PathBuf> {
     let Some(dir) = transcript.parent().map(|chat| chat.join(COMPACTION_DIR)) else {
         return Vec::new();
     };
@@ -639,7 +700,7 @@ mod tests {
         assert_eq!(top.messages.len(), 5);
         assert!(top.messages[0].content.contains("first segment"));
         assert!(top.messages[1].content.contains("second segment"));
-        assert_eq!(top.source_files.len(), 3);
+        assert_eq!(top.source_files.len(), 4);
         assert!(top.messages[3].content.contains("[Tool: read_file]"));
         assert!(top.messages[3].content.contains("tests/login.rs"));
         assert_eq!(top.metadata.record_kind.as_deref(), Some("top_level"));

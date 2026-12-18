@@ -197,6 +197,44 @@ Stale cleanup only ever inspects rows from the default host.
 because its source disappeared, moved-session cleanup is skipped, and stale
 cleanup is turned off and cannot be turned back on until archive mode is off.
 
+### Source homes (indexing other hosts)
+
+A central index can read other machines' archived homes instead of its own.
+`sess index --source-home HOST=DIR` (or `sess config --source-home HOST=DIR`;
+repeatable, saved in the data directory) points at a host's view directory:
+`home/` mirrors the sender's home, `ext/<id>/` holds roots that lived outside
+it, and `.sess-meta/roots.json` (`sess-roots.v1`) records the sender's home and
+those extra roots. `--backing-root HOST=DIR` names directories the view may
+link into, such as the raw archive or a SQLite replica;
+`sess config --remove-source-home HOST` stops indexing a host and keeps its
+rows.
+
+Once a source home is configured, indexing reads only the configured views.
+No connector consults the hub's environment (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`S2CODE_HOME`, Pi and OpenCode overrides) or home directory, and Hermes is
+never indexed from a view. Every read must stay inside the view or a backing
+root both lexically and after resolving symlinks. A refused read
+(`error="symlink_escape"`) leaves that host's agent scan incomplete, so it is
+retried. Rows are keyed by archive-relative paths (`home/...` or
+`ext/<id>/...`), so two hosts with identical paths or session IDs stay
+separate, and a Codex `.jsonl.zst` rollout keeps its `.jsonl` key. Scan state
+is tracked per host and agent, so an offline host keeps all of its rows. Each
+indexed file's SHA-256 is recorded and folded into the fingerprint, so an edit
+that keeps the size and mtime still re-indexes. `.clawdbot` sessions are
+indexed only when `roots.json` registers them as a `pi_agent` extra root.
+`sess view --host HOST --source PATH` accepts either the stored key or the
+sender's original absolute path.
+
+`sess index --host HOST --paths-from RECEIPTS.jsonl` re-indexes only the files
+named by an archive receiver's `sess-receipt.v1` log past the host's saved
+cursor. Only complete lines are read. Every file must match its receipt's
+SHA-256. The cursor advances only after SQLite and Tantivy commit, and a
+missing, changed, refused, or partially indexed file holds it in place.
+Replaying a log is idempotent, and a replaced or truncated log restarts at
+byte 0. A batch interrupted between its SQLite and Tantivy commits is replayed
+on the next run, and that replay rewrites the search documents of its
+unchanged rows too.
+
 Use `index --full` to rescan all supported transcript roots, or combine it with
 `--dry-run` to inspect the full prospective update without creating files,
 running migrations, or mutating SQLite, Tantivy, or embeddings. Use `index

@@ -34,6 +34,8 @@ const EIGHT_KIB: usize = 8 * 1024;
 pub struct S2CodeConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
+    /// Relocated roots already discovered by the caller (source home views).
+    relocated: Option<s2code_homes::ProviderRoots>,
 }
 
 impl S2CodeConnector {
@@ -45,6 +47,15 @@ impl S2CodeConnector {
         Self {
             home_dir,
             s2code_home,
+            relocated: None,
+        }
+    }
+
+    /// A connector over an archived home that never consults the environment.
+    pub(crate) fn for_view(home_dir: PathBuf, relocated: s2code_homes::ProviderRoots) -> Self {
+        Self {
+            relocated: Some(relocated),
+            ..Self::with_homes(Some(home_dir), None)
         }
     }
 
@@ -60,7 +71,7 @@ impl S2CodeConnector {
             if name.starts_with('.') || !name.ends_with(".jsonl.zst") {
                 continue;
             }
-            if entry.file_type()?.is_file() {
+            if entry.path().is_file() {
                 files.push(entry.path());
             }
         }
@@ -180,8 +191,12 @@ impl Connector for S2CodeConnector {
     }
 
     fn roots_with_origin(&self) -> Vec<SourceRoot> {
-        s2code_homes::discover_with(self.home_dir.as_deref(), self.s2code_home.as_deref())
-            .transcripts
+        s2code_homes::resolve(
+            self.relocated.as_ref(),
+            self.home_dir.as_deref(),
+            self.s2code_home.as_deref(),
+        )
+        .transcripts
     }
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
@@ -246,6 +261,21 @@ impl Connector for S2CodeConnector {
                 }
                 Ok(!is_indexed(path)?)
             },
+            visitor,
+        )
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        self.scan_matching_streaming(
+            roots,
+            None,
+            "paths",
+            &|path| Ok(targets.contains(path)),
             visitor,
         )
     }
