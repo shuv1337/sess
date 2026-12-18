@@ -1,4 +1,8 @@
 use crate::{
+    archive::{
+        self,
+        guard::{FindmntNasGuard, NasGuard},
+    },
     redaction::{REDACTOR_VERSION, RedactionMigrationState, Redactor},
     scope,
     search::query::execute_ranked,
@@ -10,17 +14,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command as ProcessCommand, ExitCode, Stdio},
     time::{Duration, Instant},
 };
 
 const MAX_OUT: usize = 1_048_576;
 #[derive(Parser)]
 struct Args {
+    #[arg(long)]
+    serve_stdin: bool,
+    #[arg(long)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 #[derive(Subcommand)]
 enum Command {
@@ -29,6 +37,10 @@ enum Command {
         json: bool,
     },
     View {
+        #[arg(long, required = true)]
+        json: bool,
+    },
+    Verify {
         #[arg(long, required = true)]
         json: bool,
     },
@@ -47,18 +59,27 @@ struct Backend {
     data_dir: Option<PathBuf>,
     host: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Central {
     data_dir: Option<PathBuf>,
     transport: Option<String>,
+    ledger_db: Option<PathBuf>,
+    nas_mount: Option<PathBuf>,
+    archive_root: Option<PathBuf>,
+    expected_source: Option<String>,
+    expected_fstype: Option<String>,
+    expected_marker: Option<String>,
+    receiver_config: Option<PathBuf>,
     ssh_target: Option<String>,
     ssh_key: Option<PathBuf>,
+    ssh_binary: Option<PathBuf>,
+    ssh_timeout_secs: Option<u64>,
 }
 fn central() -> String {
     "central".into()
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SearchRequest {
     query: String,
@@ -73,7 +94,7 @@ struct SearchRequest {
     mode: Option<String>,
     no_group: Option<bool>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ViewRequest {
     corpus: String,
@@ -87,6 +108,23 @@ struct ViewRequest {
 enum Request {
     Search(SearchRequest),
     View(ViewRequest),
+    Verify(VerifyRequest),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyRequest {
+    pub host: String,
+    pub logical_path: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rpc {
+    schema: String,
+    op: String,
+    request: Value,
 }
 
 #[derive(Serialize)]
@@ -209,8 +247,12 @@ fn unavailable() -> ErrCode {
 fn timeout() -> ErrCode {
     ErrCode("timeout", "Recall deadline exceeded")
 }
-fn load_config() -> Result<Config, ErrCode> {
-    let path = if let Some(p) = std::env::var_os("SESS_RECALL_CONFIG") {
+fn load_config(forced: Option<&Path>, serving: bool) -> Result<Config, ErrCode> {
+    let path = if let Some(path) = forced {
+        path.to_path_buf()
+    } else if serving {
+        PathBuf::from("/etc/sess-archive/recall.toml")
+    } else if let Some(p) = std::env::var_os("SESS_RECALL_CONFIG") {
         if p.is_empty() {
             return Err(invalid());
         }
@@ -587,27 +629,73 @@ fn validate_request(command: Command, input: &[u8]) -> Result<Request, ErrCode> 
             }
             Ok(Request::View(req))
         }
+        Command::Verify { .. } => {
+            if input.len() > 4096 {
+                return Err(invalid());
+            }
+            let req: VerifyRequest = serde_json::from_slice(input).map_err(|_| invalid())?;
+            if !archive::valid_host(&req.host)
+                || !archive::valid_rel(&req.logical_path)
+                || req.sha256.len() != 64
+                || !req
+                    .sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            {
+                return Err(invalid());
+            }
+            Ok(Request::Verify(req))
+        }
     }
 }
-fn run(request: Request) -> Result<Value, ErrCode> {
-    let cfg = load_config()?;
-    if cfg.backend != "local" {
+fn run(request: Request, cfg: Config, serving: bool) -> Result<Value, ErrCode> {
+    let corpus = if serving || cfg.backend == "central" {
+        "central"
+    } else {
+        "local"
+    };
+    if corpus == "local" && matches!(request, Request::Verify(_)) {
         return Err(unavailable());
     }
     if let Request::View(ref req) = request {
-        if req.corpus != "local" {
+        if req.corpus != corpus {
             return Err(ErrCode(
                 "corpus_mismatch",
                 "Conversation corpus does not match backend",
             ));
         }
     }
+    let central = cfg.central.unwrap_or_default();
+    let transport = central
+        .transport
+        .as_deref()
+        .unwrap_or(if central.ssh_target.is_some() {
+            "ssh"
+        } else {
+            "direct"
+        });
+    if corpus == "central" && !serving && transport == "ssh" {
+        return remote(request, &central);
+    }
+    if corpus == "central" && transport != "direct" && !serving {
+        return Err(invalid());
+    }
     let local = cfg.local;
-    let data_dir = local
-        .as_ref()
-        .and_then(|l| l.data_dir.clone())
-        .or_else(|| dirs::data_local_dir().map(|p| p.join("sess")))
-        .ok_or_else(unavailable)?;
+    let data_dir = if corpus == "central" {
+        central
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/sess-archive/index"))
+    } else {
+        local
+            .as_ref()
+            .and_then(|l| l.data_dir.clone())
+            .or_else(|| dirs::data_local_dir().map(|p| p.join("sess")))
+            .ok_or_else(unavailable)?
+    };
+    if let Request::Verify(req) = request {
+        return to_value(verify(&req, &central, &data_dir)?);
+    }
     let host = local.and_then(|l| l.host).unwrap_or_else(|| {
         std::fs::read_to_string("/etc/hostname")
             .ok()
@@ -627,9 +715,17 @@ fn run(request: Request) -> Result<Value, ErrCode> {
     let deadline = Instant::now() + Duration::from_secs(10);
     storage.set_recall_deadline(deadline);
     let conn = storage.recall_connection();
-    let redactor = Redactor::load_default()
-        .map_err(|_| ErrCode("unredacted_local_index", "Redaction rules unavailable"))?;
-    gate(conn, "local", &redactor)?;
+    let redactor = Redactor::load_default().map_err(|_| {
+        ErrCode(
+            if corpus == "local" {
+                "unredacted_local_index"
+            } else {
+                "unredacted_central_index"
+            },
+            "Redaction rules unavailable",
+        )
+    })?;
+    gate(conn, corpus, &redactor)?;
     let started = Instant::now();
     let has_host = has_host_column(conn);
     let response = match request {
@@ -663,7 +759,7 @@ fn run(request: Request) -> Result<Value, ErrCode> {
                     return Err(unavailable());
                 } else if !requested.eq_ignore_ascii_case(&host) {
                     return to_value(SearchResponse {
-                        corpus: "local",
+                        corpus,
                         query: req.query,
                         total_hits: 0,
                         query_time_ms: started.elapsed().as_millis(),
@@ -728,7 +824,7 @@ fn run(request: Request) -> Result<Value, ErrCode> {
                     .and_then(|o| o.provider_external_id.as_deref())
                     .filter(|id| is_safe_external_id(id));
                 results.push(SearchHit {
-                    conversation_id: format!("local:{}", hit.conversation_id),
+                    conversation_id: format!("{corpus}:{}", hit.conversation_id),
                     host: clean(&row_host, &redactor),
                     agent: clean(hit.agent.slug(), &redactor),
                     title: title_text,
@@ -747,8 +843,8 @@ fn run(request: Request) -> Result<Value, ErrCode> {
                     matched_agent: matched_id.map(|_| clean(hit.agent.slug(), &redactor)),
                     matched_external_id: matched_id.map(|id| clean(id, &redactor)),
                     s2code: owner_id
-                        .and_then(|id| s2code(conn, id, "local", &redactor))
-                        .or_else(|| s2code(conn, hit.conversation_id, "local", &redactor)),
+                        .and_then(|id| s2code(conn, id, corpus, &redactor))
+                        .or_else(|| s2code(conn, hit.conversation_id, corpus, &redactor)),
                     provider_links: owner
                         .map(|o| provider_links(conn, o, &redactor, &roots, has_host))
                         .unwrap_or_default(),
@@ -756,7 +852,7 @@ fn run(request: Request) -> Result<Value, ErrCode> {
             }
             bounded(
                 to_value(SearchResponse {
-                    corpus: "local",
+                    corpus,
                     query: req.query,
                     total_hits: found.total_hits,
                     query_time_ms: started.elapsed().as_millis(),
@@ -845,7 +941,7 @@ fn run(request: Request) -> Result<Value, ErrCode> {
             let has_more = offset + messages.len() < (total as usize);
             bounded(
                 to_value(ViewResponse {
-                    corpus: "local",
+                    corpus,
                     conversation_id: req.conversation_id,
                     host: clean(&host_for(conn, id, &host, has_host), &redactor),
                     agent: clean(&agent, &redactor),
@@ -858,10 +954,10 @@ fn run(request: Request) -> Result<Value, ErrCode> {
                     has_more,
                     truncated,
                     s2code: owner
-                        .and_then(|o| s2code(conn, o.conversation_id, "local", &redactor))
+                        .and_then(|o| s2code(conn, o.conversation_id, corpus, &redactor))
                         .or_else(|| {
                             if agent == "s2code" {
-                                s2code(conn, id, "local", &redactor)
+                                s2code(conn, id, corpus, &redactor)
                             } else {
                                 None
                             }
@@ -874,45 +970,348 @@ fn run(request: Request) -> Result<Value, ErrCode> {
                 "messages",
             )?
         }
+        Request::Verify(_) => unreachable!(),
     };
     if Instant::now() >= deadline {
         return Err(timeout());
     }
-    gate(conn, "local", &redactor)?;
+    gate(conn, corpus, &redactor)?;
     Ok(response)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResponse {
+    pub schema: &'static str,
+    pub corpus: &'static str,
+    pub verified: bool,
+    pub location: Option<&'static str>,
+    pub first_verified_at: Option<String>,
+    pub indexed_digest_match: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Verify a ledger claim against current bytes. The caller supplies the NAS guard, allowing
+/// tests to use a fake guard without weakening the production mount check.
+pub fn verify_with_guard(
+    req: &VerifyRequest,
+    archive_root: &Path,
+    ledger_db: &Path,
+    data_dir: &Path,
+    guard: &dyn NasGuard,
+) -> VerifyResponse {
+    let mut out = VerifyResponse {
+        schema: "sess-verify.v1",
+        corpus: "central",
+        verified: false,
+        location: None,
+        first_verified_at: None,
+        indexed_digest_match: false,
+        reason: Some("archive_unavailable"),
+    };
+    if !archive::valid_host(&req.host)
+        || !archive::valid_rel(&req.logical_path)
+        || req.sha256.len() != 64
+        || !req
+            .sha256
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        out.reason = Some("invalid_request");
+        return out;
+    }
+    if guard.check().is_err() {
+        out.reason = Some("nas_guard_failed");
+        return out;
+    }
+    let db =
+        match Connection::open_with_flags(ledger_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(db) => db,
+            Err(_) => return out,
+        };
+    let _ = db.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
+    let mut stmt=match db.prepare("SELECT physical_rel,storage_class,first_verified_at FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND storage_class IN ('raw_live','raw_versioned') ORDER BY CASE storage_class WHEN 'raw_live' THEN 0 ELSE 1 END") {Ok(s)=>s,Err(_)=>return out};
+    let rows = match stmt.query_map(params![req.host, req.logical_path, req.sha256], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    out.reason = Some("digest_or_file_missing");
+    for row in rows.flatten() {
+        let (rel, class, at) = row;
+        let prefix = format!("raw/{}/", req.host);
+        if !rel.starts_with(&prefix)
+            || rel
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            continue;
+        }
+        let path = archive_root.join(&rel);
+        if archive::ensure_contained(archive_root, &path).is_ok()
+            && archive::hash_file(&archive_root.join("raw").join(&req.host), &path)
+                .ok()
+                .is_some_and(|(digest, _)| digest == req.sha256)
+        {
+            out.verified = true;
+            out.location = Some(if class == "raw_live" {
+                "live"
+            } else {
+                "versions"
+            });
+            out.first_verified_at = chrono::DateTime::from_timestamp(at, 0)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            out.reason = None;
+            break;
+        }
+    }
+    if let Ok(Some(storage)) = Storage::open_read_only_with_timeout(&data_dir.join("sess.db"), 2000)
+    {
+        out.indexed_digest_match = storage
+            .has_indexed_digest(&req.host, &req.logical_path, &req.sha256)
+            .unwrap_or(false);
+    }
+    out
+}
+fn verify(
+    req: &VerifyRequest,
+    central: &Central,
+    data_dir: &Path,
+) -> Result<VerifyResponse, ErrCode> {
+    #[derive(Deserialize)]
+    struct Receiver {
+        nas_mount: Option<PathBuf>,
+        nas_root: Option<PathBuf>,
+        expected_source: Option<String>,
+        expected_fstype: Option<String>,
+        expected_marker: Option<String>,
+    }
+    let receiver: Option<Receiver> = central
+        .receiver_config
+        .as_ref()
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .map_err(|_| unavailable())
+                .and_then(|s| toml::from_str(&s).map_err(|_| invalid()))
+        })
+        .transpose()?;
+    let mount = central
+        .nas_mount
+        .as_ref()
+        .or_else(|| receiver.as_ref().and_then(|r| r.nas_mount.as_ref()))
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/mnt/nas/Backups"));
+    let root = central
+        .archive_root
+        .as_ref()
+        .or_else(|| receiver.as_ref().and_then(|r| r.nas_root.as_ref()))
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/mnt/nas/Backups/sess-archive"));
+    let mut guard = FindmntNasGuard::new(&mount, &root);
+    if let Some(s) = central
+        .expected_source
+        .as_ref()
+        .or_else(|| receiver.as_ref().and_then(|r| r.expected_source.as_ref()))
+    {
+        guard.source = s.clone();
+    }
+    if let Some(s) = central
+        .expected_fstype
+        .as_ref()
+        .or_else(|| receiver.as_ref().and_then(|r| r.expected_fstype.as_ref()))
+    {
+        guard.fstype = s.clone();
+    }
+    if let Some(s) = central
+        .expected_marker
+        .as_ref()
+        .or_else(|| receiver.as_ref().and_then(|r| r.expected_marker.as_ref()))
+    {
+        guard.marker = s.clone();
+    }
+    Ok(verify_with_guard(
+        req,
+        &root,
+        central
+            .ledger_db
+            .as_deref()
+            .unwrap_or(Path::new("/var/lib/sess-archive/state/ledger.db")),
+        data_dir,
+        &guard,
+    ))
+}
+fn remote(request: Request, cfg: &Central) -> Result<Value, ErrCode> {
+    let target = cfg.ssh_target.as_deref().ok_or_else(invalid)?;
+    if target.is_empty()
+        || target.starts_with('-')
+        || target.bytes().any(|c| c.is_ascii_whitespace() || c < 32)
+    {
+        return Err(invalid());
+    }
+    let timeout_secs = cfg.ssh_timeout_secs.unwrap_or(10);
+    if timeout_secs == 0 || timeout_secs > 10 {
+        return Err(invalid());
+    }
+    let (op, body) = match request {
+        Request::Search(r) => ("search", to_value(r)?),
+        Request::View(r) => ("view", to_value(r)?),
+        Request::Verify(r) => ("verify", to_value(r)?),
+    };
+    let bytes = serde_json::to_vec(&Rpc {
+        schema: "sess-recall-rpc.v1".into(),
+        op: op.into(),
+        request: body,
+    })
+    .map_err(|_| invalid())?;
+    if bytes.len() > 16_384 {
+        return Err(invalid());
+    }
+    let mut cmd = ProcessCommand::new(
+        cfg.ssh_binary
+            .as_deref()
+            .unwrap_or(Path::new("/usr/bin/ssh")),
+    );
+    if let Some(key) = &cfg.ssh_key {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-T",
+        "--",
+    ])
+    .arg(target)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd.spawn().map_err(|_| unavailable())?;
+    let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+    });
+    let stdout = child.stdout.take().ok_or_else(unavailable)?;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take((MAX_OUT + 1) as u64).read_to_end(&mut buf);
+        let _ = send.send(buf);
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                unsafe {
+                    libc::killpg(child.id() as i32, libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timeout());
+            }
+        }
+    };
+    let output = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| {
+            unsafe {
+                libc::killpg(child.id() as i32, libc::SIGKILL);
+            }
+            timeout()
+        })?;
+    if output.len() > MAX_OUT {
+        return Err(unavailable());
+    }
+    let value: Value = serde_json::from_slice(&output).map_err(|_| unavailable())?;
+    if value.get("corpus").and_then(Value::as_str) != Some("central") {
+        return Err(unavailable());
+    }
+    if !status.success()
+        && !(op == "verify"
+            && value.get("schema").and_then(Value::as_str) == Some("sess-verify.v1"))
+    {
+        return Err(unavailable());
+    }
+    Ok(value)
 }
 pub fn run_from_env() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(a) => a,
         Err(_) => return emit(Err(invalid())),
     };
+    if args.serve_stdin && args.command.is_some() {
+        return emit(Err(invalid()));
+    }
+    if !args.serve_stdin && args.command.is_none() {
+        return emit(Err(invalid()));
+    }
+    let serving = args.serve_stdin;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut input = Vec::new();
-        let result = if std::io::stdin()
-            .take(16_385)
-            .read_to_end(&mut input)
-            .is_err()
-            || input.len() > 16_384
-        {
-            Err(invalid())
-        } else {
-            validate_request(args.command, &input).and_then(run)
-        };
+        let result = (|| {
+            if std::io::stdin()
+                .take(16_385)
+                .read_to_end(&mut input)
+                .is_err()
+                || input.len() > 16_384
+            {
+                return Err(invalid());
+            }
+            let request = if serving {
+                let rpc: Rpc = serde_json::from_slice(&input).map_err(|_| invalid())?;
+                if rpc.schema != "sess-recall-rpc.v1" {
+                    return Err(invalid());
+                }
+                let cmd = match rpc.op.as_str() {
+                    "search" => Command::Search { json: true },
+                    "view" => Command::View { json: true },
+                    "verify" => Command::Verify { json: true },
+                    _ => return Err(invalid()),
+                };
+                let body = serde_json::to_vec(&rpc.request).map_err(|_| invalid())?;
+                validate_request(cmd, &body)?
+            } else {
+                validate_request(args.command.ok_or_else(invalid)?, &input)?
+            };
+            let cfg = load_config(args.config.as_deref(), serving)?;
+            run(request, cfg, serving)
+        })();
         let _ = send.send(result);
     });
     emit(
         receive
             .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|error| match error {
+            .unwrap_or_else(|e| match e {
                 std::sync::mpsc::RecvTimeoutError::Timeout => Err(timeout()),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => Err(unavailable()),
+                _ => Err(unavailable()),
             }),
     )
 }
 fn emit(result: Result<Value, ErrCode>) -> ExitCode {
     let ok = result.is_ok();
     let value = result.unwrap_or_else(|e| e.json());
+    let verified = value.get("schema").and_then(Value::as_str) != Some("sess-verify.v1")
+        || value.get("verified").and_then(Value::as_bool) == Some(true);
     let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| {
         b"{\"error\":{\"code\":\"backend_unavailable\",\"message\":\"Serialization failed\"}}"
             .to_vec()
@@ -924,7 +1323,7 @@ fn emit(result: Result<Value, ErrCode>) -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().write_all(&bytes);
     let _ = std::io::stdout().write_all(b"\n");
-    if ok {
+    if ok && verified {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
