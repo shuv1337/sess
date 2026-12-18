@@ -491,6 +491,36 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub(crate) fn recall_connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn set_recall_deadline(&self, deadline: Instant) {
+        self.conn
+            .progress_handler(1000, Some(move || Instant::now() >= deadline));
+    }
+
+    pub fn set_redaction_migration_markers(&self, state: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        match state {
+            Some(value) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES ('redaction_migration_state',?)",
+                    [value],
+                )?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key='redaction_migration_in_progress'",
+                    [],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM meta WHERE key='redaction_migration_state'", [])?;
+                tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('redaction_migration_in_progress','1')", [])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// Open or create the database
     pub fn new(path: &Path) -> Result<Self> {
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))

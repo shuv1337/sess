@@ -41,8 +41,7 @@ host = "my-machine"
 
 An absent configuration selects the unavailable central backend. Local recall
 requires a completed `sess redact --migrate` and an existing search index.
-It opens SQLite and Tantivy read-only. A WAL database needs existing `-wal`
-and `-shm` files; an offline snapshot can be checkpointed before recall.
+It opens SQLite and Tantivy read-only, including idle WAL-mode SQLite databases.
 Hybrid search is unavailable until it can use a cached model without writes.
 
 ```sh

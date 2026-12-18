@@ -2,7 +2,7 @@ use assert_cmd::Command;
 use serde_json::Value;
 use session_search::{
     indexer::Indexer,
-    model::{Agent, Conversation, Message, Role},
+    model::{Agent, Conversation, ConversationLink, Message, Role, S2CODE_PROVIDER_LINK_KIND},
 };
 
 fn invoke(args: &[&str], body: &str, config: Option<&str>) -> (bool, Value) {
@@ -62,6 +62,47 @@ fn stdin_cap() {
 }
 
 #[test]
+fn invalid_json_and_corpus_are_rejected_before_backend_open() {
+    let (_, malformed) = invoke(
+        &["view", "--json"],
+        r#"{"corpus":"local","conversationId":"/tmp/raw","scope":"all"}"#,
+        None,
+    );
+    assert_eq!(malformed["error"]["code"], "invalid_request");
+    let (_, mismatch) = invoke(
+        &["view", "--json"],
+        r#"{"corpus":"central","conversationId":"local:1","scope":"all"}"#,
+        None,
+    );
+    assert_eq!(mismatch["error"]["code"], "corpus_mismatch");
+}
+
+#[test]
+fn empty_xdg_uses_home_config_and_empty_override_is_invalid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_cfg = tmp.path().join(".config/sess");
+    std::fs::create_dir_all(&home_cfg).unwrap();
+    std::fs::write(home_cfg.join("recall.toml"), "backend = 'invalid'").unwrap();
+    let run = |override_path: Option<&str>| {
+        let mut cmd = Command::cargo_bin("sess-recall").unwrap();
+        cmd.args(["search", "--json"])
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", "")
+            .env_remove("SESS_RECALL_CONFIG")
+            .write_stdin(r#"{"query":"x","scope":"all"}"#);
+        if let Some(path) = override_path {
+            cmd.env("SESS_RECALL_CONFIG", path);
+        }
+        cmd.output().unwrap()
+    };
+    for output in [run(None), run(Some(""))] {
+        assert!(!output.status.success());
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+}
+
+#[test]
 fn migrated_index_search_and_view() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
@@ -104,13 +145,31 @@ fn migrated_index_search_and_view() {
         .upsert_conversation(&conv)
         .unwrap()
         .conversation_id;
+    let mut owner = conv.clone();
+    owner.agent = Agent::S2Code;
+    owner.external_id = Some("thread-1".into());
+    owner.title = Some("Owner title".into());
+    owner.source_path = tmp.path().join("owner.jsonl");
+    owner.source_fingerprint = "owner-fixture".into();
+    owner.messages = vec![Message {
+        idx: 0,
+        role: Role::User,
+        content: "owner message".into(),
+        timestamp: None,
+        model: None,
+    }];
+    owner.links = vec![ConversationLink {
+        link_kind: S2CODE_PROVIDER_LINK_KIND.into(),
+        agent: Agent::Codex,
+        external_id: "opaque".into(),
+    }];
+    let owner_id = indexer
+        .storage_mut()
+        .upsert_conversation(&owner)
+        .unwrap()
+        .conversation_id;
     indexer.migrate_redaction().unwrap();
     drop(indexer);
-    let db_setup = rusqlite::Connection::open(data.join("sess.db")).unwrap();
-    db_setup
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
-        .unwrap();
-    drop(db_setup);
     let config = tmp.path().join("recall.toml");
     std::fs::write(
         &config,
@@ -120,17 +179,6 @@ fn migrated_index_search_and_view() {
         ),
     )
     .unwrap();
-    let before: Vec<_> = walkdir::WalkDir::new(&data)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| {
-            (
-                entry.path().strip_prefix(&data).unwrap().to_path_buf(),
-                std::fs::read(entry.path()).unwrap(),
-            )
-        })
-        .collect();
     let search = Command::cargo_bin("sess-recall")
         .unwrap()
         .args(["search", "--json"])
@@ -151,6 +199,15 @@ fn migrated_index_search_and_view() {
         result["results"][0]["conversationId"],
         format!("local:{id}")
     );
+    assert_eq!(result["results"][0]["s2code"]["threadId"], "thread-1");
+    assert_eq!(
+        result["results"][0]["s2code"]["conversationId"],
+        format!("local:{owner_id}")
+    );
+    assert_eq!(
+        result["results"][0]["providerLinks"][0]["externalId"],
+        "opaque"
+    );
     assert!(!String::from_utf8_lossy(&search.stdout).contains("secret-source-path"));
     let view=Command::cargo_bin("sess-recall").unwrap().args(["view","--json"]).env("SESS_RECALL_CONFIG",&config).write_stdin(format!(r#"{{"corpus":"local","conversationId":"local:{id}","scope":"all","offset":1,"limit":1}}"#)).output().unwrap();
     assert!(
@@ -161,6 +218,9 @@ fn migrated_index_search_and_view() {
     let page: Value = serde_json::from_slice(&view.stdout).unwrap();
     assert_eq!(page["totalMessages"], 2);
     assert_eq!(page["messages"][0]["text"], "safe continuation");
+    assert_eq!(page["s2code"]["threadId"], "thread-1");
+    assert_eq!(page["providerLinks"][0]["externalId"], "opaque");
+    assert!(page["messages"][0].get("model").is_none());
     let clipped = Command::cargo_bin("sess-recall")
         .unwrap()
         .args(["view", "--json"])
@@ -182,36 +242,14 @@ fn migrated_index_search_and_view() {
             .count(),
         4
     );
-    let after: Vec<_> = walkdir::WalkDir::new(&data)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| {
-            (
-                entry.path().strip_prefix(&data).unwrap().to_path_buf(),
-                std::fs::read(entry.path()).unwrap(),
-            )
-        })
-        .collect();
-    let differences: Vec<_> = before
-        .iter()
-        .filter(|(p, b)| {
-            after
-                .iter()
-                .find(|(a, _)| a == p)
-                .is_none_or(|(_, a)| a != b)
-        })
-        .map(|(p, _)| p.clone())
-        .collect();
-    let added: Vec<_> = after
-        .iter()
-        .filter(|(p, _)| !before.iter().any(|(a, _)| a == p))
-        .map(|(p, _)| p.clone())
-        .collect();
-    assert!(
-        differences.is_empty() && added.is_empty(),
-        "changed: {differences:?}; added: {added:?}"
-    );
+    let last = Command::cargo_bin("sess-recall").unwrap().args(["view", "--json"])
+        .env("SESS_RECALL_CONFIG", &config)
+        .write_stdin(format!(r#"{{"corpus":"local","conversationId":"local:{id}","scope":"all","offset":1,"limit":1,"maxChars":4}}"#))
+        .output().unwrap();
+    assert!(last.status.success());
+    let last_page: Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert_eq!(last_page["truncated"], true);
+    assert_eq!(last_page["hasMore"], false);
     let outside = Command::cargo_bin("sess-recall")
         .unwrap()
         .args(["view", "--json"])

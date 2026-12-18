@@ -78,8 +78,16 @@ pub fn path_is_within(path: &str, root: &str) -> bool {
                 std::path::Component::RootDir => {}
                 std::path::Component::Normal(part) => {
                     out.push(part);
-                    if let Ok(canonical) = out.canonicalize() {
-                        out = canonical;
+                    match out.canonicalize() {
+                        Ok(canonical) => out = canonical,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            if std::fs::symlink_metadata(&out)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                            {
+                                return None;
+                            }
+                        }
+                        Err(_) => return None,
                     }
                 }
                 std::path::Component::CurDir => {}
