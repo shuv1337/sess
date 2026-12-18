@@ -351,6 +351,11 @@ embeddings by default; the oxmgr loop enables them unless configured otherwise.
 When enabled, FastEmbed's downloaded model cache lives under the sess data
 directory at `<data-dir>/fastembed`.
 
+[contrib/archive](./contrib/archive/README.md) holds the multi-host archive
+shipper (`sess-push`), the hub's hourly SQLite Borg backup
+(`sess-sqlite-backup`), and systemd/launchd templates for them. None of it is
+installed automatically.
+
 ## Development
 
 ```bash

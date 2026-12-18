@@ -1,0 +1,17 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+# Hub unit. Each host needs a source home configured once, e.g.
+#   sess --data-dir /var/lib/sess-archive/index config \
+#     --source-home shuvbot=/var/lib/sess-archive/view/shuvbot \
+#     --backing-root shuvbot=/mnt/nas/Backups/sess-archive/raw/shuvbot \
+#     --backing-root shuvbot=/var/lib/sess-archive/replica/shuvbot
+[Unit]
+Description=Index newly received sess archive files
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Service]
+Type=oneshot
+# SESS_ARCHIVE_HOSTS="shuvdev shuvbot shuvmbp"
+EnvironmentFile=%h/.config/sess-archive/hub.env
+ExecStart=/bin/sh -c 'rc=0; for h in $${SESS_ARCHIVE_HOSTS}; do %h/.cargo/bin/sess --data-dir /var/lib/sess-archive/index --no-semantic index --host "$$h" --paths-from "/var/lib/sess-archive/receipts/$$h.jsonl" || rc=1; done; exit $$rc'
+Nice=10
+IOSchedulingClass=idle

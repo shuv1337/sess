@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# sess-push: ship this host's agent transcripts and SQLite stores to the sess
+# archive hub. Additive only: files are never deleted on the hub, and a changed
+# file's previous copy is kept under versions/<UTC timestamp>/.
+#
+# Portable to bash 3.2 (macOS) and Linux. Only needs rsync, python3 (standard
+# library) and, for SQLite stores, sqlite3_rsync.
+#
+# Configuration (environment; see contrib/archive/README.md):
+#   SESS_PUSH_HOST             host label for this machine (required)
+#   SESS_PUSH_MODE             ssh (default) or local (the hub itself)
+#   SESS_PUSH_REMOTE           ssh destination, e.g. shuv@shuvdev (ssh mode)
+#   SESS_PUSH_SSH_KEY          dedicated forced-command key (ssh mode)
+#   SESS_PUSH_RECEIVE_BIN      sess-archive-receive path (local mode)
+#   SESS_PUSH_STATE_DIR        default ${XDG_STATE_HOME:-~/.local/state}/sess-push
+#   SESS_PUSH_LOCK_MODE        auto (default), flock or mkdir
+#   SESS_PUSH_MAX_BATCH_BYTES  refuse a transcript batch larger than this
+#   SESS_PUSH_FULL_INTERVAL    seconds between full --checksum passes (86400)
+#   SESS_PUSH_SQLITE_INTERVAL  re-push unchanged SQLite stores after (3600)
+#   SESS_BIN, RSYNC_BIN, SQLITE3_RSYNC_BIN, PYTHON3_BIN, SESS_PUSH_RSH
+#
+# Exit status: 0 pushed (or another run holds the lock), 1 failed,
+# 2 misconfigured, 3 degraded (something was left unpushed; see the log).
+
+set -euo pipefail
+
+log() { printf '%s sess-push: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+die() { log "error: $*"; exit "${2:-1}"; }
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+HOST_NAME=${SESS_PUSH_HOST:-}
+MODE=${SESS_PUSH_MODE:-ssh}
+SESS_BIN=${SESS_BIN:-sess}
+RSYNC_BIN=${RSYNC_BIN:-rsync}
+SQLITE3_RSYNC_BIN=${SQLITE3_RSYNC_BIN:-sqlite3_rsync}
+PYTHON3_BIN=${PYTHON3_BIN:-python3}
+RSH=${SESS_PUSH_RSH:-$SCRIPT_DIR/sess-push-rsh}
+STATE_DIR=${SESS_PUSH_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sess-push}
+LOCK_MODE=${SESS_PUSH_LOCK_MODE:-auto}
+
+case "$HOST_NAME" in
+  '' ) die "SESS_PUSH_HOST is not set" 2 ;;
+  *[!a-z0-9_-]* | [!a-z0-9]* ) die "SESS_PUSH_HOST must match [a-z0-9][a-z0-9_-]*" 2 ;;
+esac
+case "$MODE" in
+  ssh)
+    [ -n "${SESS_PUSH_REMOTE:-}" ] || die "SESS_PUSH_REMOTE is not set" 2
+    [ -n "${SESS_PUSH_SSH_KEY:-}" ] || die "SESS_PUSH_SSH_KEY is not set" 2
+    [ -r "$SESS_PUSH_SSH_KEY" ] || die "SESS_PUSH_SSH_KEY is not readable" 2
+    DEST_HOST=$SESS_PUSH_REMOTE
+    ;;
+  local)
+    export SESS_PUSH_RECEIVE_BIN=${SESS_PUSH_RECEIVE_BIN:-sess-archive-receive}
+    # The receiver ignores this token; it only stands in for an ssh host.
+    DEST_HOST=$HOST_NAME
+    ;;
+  *) die "SESS_PUSH_MODE must be ssh or local" 2 ;;
+esac
+case "${SESS_PUSH_MAX_BATCH_BYTES:-0}" in
+  '' | *[!0-9]*) die "SESS_PUSH_MAX_BATCH_BYTES must be a whole number of bytes" 2 ;;
+esac
+[ -x "$RSH" ] || die "transport wrapper $RSH is not executable" 2
+case "$RSH" in
+  *"'"* | *'"'* | *'\'*) die "SESS_PUSH_RSH path must not contain quotes or backslashes" 2 ;;
+esac
+export SESS_PUSH_HOST SESS_PUSH_RSH_MODE=$MODE
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+# --- overlap lock -----------------------------------------------------------
+LOCK_DIR=$STATE_DIR/lock.d
+OWN_LOCK_DIR=
+WORK=
+
+cleanup() {
+  if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+  if [ -n "$OWN_LOCK_DIR" ]; then rm -rf "$OWN_LOCK_DIR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+if [ "$LOCK_MODE" = auto ]; then
+  if command -v flock >/dev/null 2>&1; then LOCK_MODE='flock'; else LOCK_MODE='mkdir'; fi
+fi
+
+# A mkdir lock is stale when its owner is gone, is not sess-push (pid reuse),
+# or never recorded a pid and is older than 30 minutes.
+mkdir_lock_is_stale() {
+  local pid
+  pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -z "$pid" ]; then
+    [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +30 2>/dev/null)" ]
+    return
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then return 0; fi
+  case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+    *sess-push*)
+      if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then
+        log "warning: run $pid has held the lock for over 30 minutes"
+      fi
+      return 1
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+case "$LOCK_MODE" in
+  flock)
+    exec 9>"$STATE_DIR/lock"
+    if ! flock -n 9; then
+      log "another run holds the lock; skipping"
+      exit 0
+    fi
+    ;;
+  mkdir)
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      # Claim a stale lock by renaming it, so two runs cannot both remove it.
+      if mkdir_lock_is_stale && mv "$LOCK_DIR" "$LOCK_DIR.stale.$$" 2>/dev/null; then
+        log "removing stale lock $LOCK_DIR"
+        rm -rf "$LOCK_DIR.stale.$$"
+        mkdir "$LOCK_DIR" 2>/dev/null || { log "another run holds the lock; skipping"; exit 0; }
+      else
+        log "another run holds the lock; skipping"
+        exit 0
+      fi
+    fi
+    OWN_LOCK_DIR=$LOCK_DIR
+    echo $$ >"$LOCK_DIR/pid"
+    ;;
+  *) die "SESS_PUSH_LOCK_MODE must be auto, flock or mkdir" 2 ;;
+esac
+
+# Holding the lock, so any run directory left here belongs to a killed run.
+rm -rf "$STATE_DIR"/run.*
+WORK=$(mktemp -d "$STATE_DIR/run.XXXXXX")
+
+# --- planner (python3 standard library only) --------------------------------
+cat >"$WORK/plan.py" <<'PY'
+import fnmatch, hashlib, json, os, sys, time
+from datetime import datetime, timezone
+
+SECRET_PATTERNS = [
+    "auth.json", ".env", ".env.*", "*.env", "*.pem", "*.key", "*_key", "*_key.*",
+    "credentials*", "id_rsa*", "id_ed25519*", "*.p12", "*.pfx", "*.kdbx", ".netrc",
+]
+
+def warn(msg):
+    sys.stderr.write("sess-push: warning: %s\n" % msg)
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+def save(path, value):
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(value, f, sort_keys=True, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def is_secret(path):
+    # Basename only: a project directory such as -home-u-api-key-service must
+    # never hide the transcripts inside it.
+    name = os.path.basename(path).lower()
+    return any(fnmatch.fnmatchcase(name, p) for p in SECRET_PATTERNS)
+
+def safe_rel(rel):
+    parts = rel.split("/")
+    return (
+        all(p not in ("", ".", "..") for p in parts)
+        and not any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in rel)
+    )
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+def root_id(root):
+    return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
+
+def plan(env):
+    state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
+    host = env["SESS_PUSH_HOST"]
+    with open(os.path.join(work, "inventory.json")) as f:
+        report = json.load(f)
+    home = report.get("home")
+    files_state = load(os.path.join(state_dir, "files-state.json"), {})
+    sqlite_state = load(os.path.join(state_dir, "sqlite-state.json"), {})
+    meta = load(os.path.join(state_dir, "meta.json"), {})
+    full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
+    sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
+    full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
+    prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
+
+    degraded = []
+    incomplete = False
+    extra_roots = {}  # (id, agent) -> entry
+    links = {}  # stage-relative link -> absolute target
+    if home:
+        links["home"] = home
+    seen = set()
+    files, sqlites = [], []
+    batch_bytes = 0
+
+    for agent in report.get("agents", []):
+        name = agent.get("agent")
+        if name == "hermes":
+            continue
+        if not agent.get("complete", False):
+            degraded.append("incomplete inventory for %s: %s" % (name, agent.get("error") or "not every root was enumerated"))
+            incomplete = True
+            # Keep what the hub last learned about this agent's roots.
+            for entry in prior_roots:
+                if entry.get("agent") == name:
+                    extra_roots[(entry.get("id"), name)] = entry
+            continue
+        origins = {o["path"]: o.get("origin") for o in agent.get("root_origins", [])}
+        roots = [r for r in agent.get("roots", []) if os.path.isabs(r)]
+        outside = sorted({r for r in roots if not (home and under(r, home))}, key=len)
+        # Nested outside roots share their outermost root's ext/<id> tree. A
+        # file-valued root (e.g. OPENCODE_DB) lives at ext/<id>/<file name>.
+        outer, base = {}, {}
+        for r in outside:
+            parent = next((o for o in outside if o != r and under(r, o)), None)
+            top = outer[r] = parent or r
+            base[top] = os.path.dirname(top) if os.path.isfile(top) else top
+            rel = os.path.relpath(r, base[top])
+            view_rel = "ext/" + root_id(top) + ("" if rel == "." else "/" + rel)
+            extra_roots[(root_id(r), name)] = {
+                "id": root_id(r), "agent": name, "origin": origins.get(r),
+                "sender_path": r, "view_rel": view_rel,
+            }
+        # Roots under $HOME that the hub cannot find on its own.
+        for r in roots:
+            if home and under(r, home) and origins.get(r, "default") != "default":
+                rel = os.path.relpath(r, home)
+                extra_roots[(root_id(r), name)] = {
+                    "id": root_id(r), "agent": name, "origin": origins.get(r),
+                    "sender_path": r, "view_rel": "home" + ("" if rel == "." else "/" + rel),
+                }
+        for src in agent.get("sources", []):
+            path = src["path"]
+            if path in seen:
+                continue
+            seen.add(path)
+            if is_secret(path):
+                continue
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            if src.get("home_relative") is not None:
+                rel = "home/" + src["home_relative"]
+            else:
+                root = next((r for r in outside if under(path, r)), None)
+                if root is None:
+                    degraded.append("%s is outside $HOME and every %s root; not pushed" % (path, name))
+                    continue
+                top = outer[root]
+                links["ext/" + root_id(top)] = base[top]
+                rel = "ext/" + root_id(top) + "/" + os.path.relpath(path, base[top])
+            if not safe_rel(rel):
+                degraded.append("unsafe archive path %r; not pushed" % rel)
+                continue
+            if src.get("kind") == "sqlite":
+                if not rel.endswith(".db"):
+                    degraded.append("SQLite store %s does not end in .db; the hub refuses it" % path)
+                    continue
+                effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
+                prev = sqlite_state.get(path)
+                if (
+                    prev is None
+                    or int(prev.get("effective_mtime_ms", -1)) != effective
+                    or now - int(prev.get("last_pushed_at", 0)) >= sqlite_interval
+                ):
+                    sqlites.append((path, rel, effective))
+                continue
+            # The destination is part of the stamp, so a root remap re-sends.
+            stamp = [int(src.get("size") or 0), int(src.get("mtime_ms") or 0), rel]
+            changed = files_state.get(path) != stamp
+            if full or changed:
+                files.append((path, rel, stamp))
+            if changed:
+                # A full sweep re-checks unchanged files too; only new bytes
+                # count against SESS_PUSH_MAX_BATCH_BYTES.
+                batch_bytes += stamp[0]
+
+    roots = {
+        "schema": "sess-roots.v1",
+        "host": host,
+        "sender_home": home,
+        "extra_roots": [extra_roots[k] for k in sorted(extra_roots)],
+    }
+    roots_text = json.dumps(roots, indent=2, sort_keys=True) + "\n"
+    stage = os.path.join(work, "stage")
+    os.makedirs(os.path.join(stage, ".sess-meta"))
+    os.makedirs(os.path.join(stage, "ext"))
+    with open(os.path.join(stage, ".sess-meta", "roots.json"), "w") as f:
+        f.write(roots_text)
+    for link, target in links.items():
+        os.symlink(target, os.path.join(stage, link))
+    try:
+        with open(os.path.join(state_dir, "roots.json")) as f:
+            roots_changed = f.read() != roots_text
+    except FileNotFoundError:
+        roots_changed = True
+
+    entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]
+    with open(os.path.join(work, "files.list"), "wb") as f:
+        for rel in entries:
+            f.write(rel.encode("utf-8", "surrogateescape") + b"\0")
+    with open(os.path.join(work, "sqlite.list"), "wb") as f:
+        for path, rel, effective in sqlites:
+            for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective)):
+                f.write(field.encode("utf-8", "surrogateescape") + b"\0")
+    # An incomplete inventory is not evidence that files are gone or that a
+    # full sweep covered everything.
+    save(os.path.join(work, "pending-files.json"), {
+        "full": full and not incomplete,
+        "prune": not incomplete,
+        "inventory": sorted(seen),
+        "files": {path: stamp for path, _, stamp in files},
+    })
+
+    # Unique, strictly increasing backup-dir names: the hub refuses to reuse one.
+    last = meta.get("last_backup_ts")
+    ts = now
+    if last:
+        last_epoch = int(datetime.strptime(last, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp())
+        ts = max(ts, last_epoch + 1)
+    for line in degraded:
+        warn(line)
+    print("ts %s" % datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    print("entries %d" % len(entries))
+    print("files %d" % len(files))
+    print("bytes %d" % batch_bytes)
+    print("sqlite %d" % len(sqlites))
+    print("degraded %d" % len(degraded))
+    print("full %d" % (1 if full else 0))
+
+def set_backup_ts(env, ts):
+    path = os.path.join(env["STATE_DIR"], "meta.json")
+    meta = load(path, {})
+    meta["last_backup_ts"] = ts
+    save(path, meta)
+
+def commit_files(env):
+    state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
+    pending = load(os.path.join(work, "pending-files.json"), None)
+    path = os.path.join(state_dir, "files-state.json")
+    state = load(path, {})
+    if pending["prune"]:
+        keep = set(pending["inventory"])
+        state = {k: v for k, v in state.items() if k in keep}
+    state.update(pending["files"])
+    save(path, state)
+    with open(os.path.join(work, "stage", ".sess-meta", "roots.json")) as f:
+        roots_text = f.read()
+    tmp = os.path.join(state_dir, "roots.json.tmp")
+    with open(tmp, "w") as f:
+        f.write(roots_text)
+    os.replace(tmp, os.path.join(state_dir, "roots.json"))
+    if pending["full"]:
+        meta_path = os.path.join(state_dir, "meta.json")
+        meta = load(meta_path, {})
+        meta["last_full_at"] = now
+        save(meta_path, meta)
+
+def commit_sqlite(env, path, effective):
+    state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")
+    state = load(state_path, {})
+    state[path] = {"effective_mtime_ms": int(effective), "last_pushed_at": int(env["NOW"])}
+    save(state_path, state)
+
+cmd = sys.argv[1]
+if cmd == "plan":
+    plan(os.environ)
+elif cmd == "set-backup-ts":
+    set_backup_ts(os.environ, sys.argv[2])
+elif cmd == "commit-files":
+    commit_files(os.environ)
+elif cmd == "commit-sqlite":
+    commit_sqlite(os.environ, sys.argv[2], sys.argv[3])
+else:
+    sys.exit("unknown planner command %s" % cmd)
+PY
+
+planner() {
+  local script=$WORK/plan.py
+  STATE_DIR=$STATE_DIR WORK=$WORK NOW=$NOW "$PYTHON3_BIN" "$script" "$@"
+}
+
+# --- inventory --------------------------------------------------------------
+NOW=$(date -u +%s)
+"$SESS_BIN" sources --json --exclude-agent hermes >"$WORK/inventory.json" \
+  || die "sess sources failed"
+
+TS='' ENTRIES=0 FILES=0 BYTES=0 SQLITES=0 DEGRADED=0
+planner plan >"$WORK/plan.out" || die "could not plan the push"
+while read -r key value; do
+  case "$key" in
+    ts) TS=$value ;;
+    entries) ENTRIES=$value ;;
+    files) FILES=$value ;;
+    bytes) BYTES=$value ;;
+    sqlite) SQLITES=$value ;;
+    degraded) DEGRADED=$value ;;
+  esac
+done <"$WORK/plan.out"
+log "plan: $FILES changed files ($BYTES bytes), $SQLITES SQLite stores, $DEGRADED problems"
+
+if [ -n "${SESS_PUSH_MAX_BATCH_BYTES:-}" ] && [ "$BYTES" -gt "$SESS_PUSH_MAX_BATCH_BYTES" ]; then
+  die "batch of $BYTES bytes exceeds SESS_PUSH_MAX_BATCH_BYTES=$SESS_PUSH_MAX_BATCH_BYTES; nothing pushed (unset it for an initial seed)"
+fi
+
+STATUS=0
+
+# --- transcript files -------------------------------------------------------
+# Never add --delete*, --append*, -a, -l/--links, --inplace or
+# --itemize-changes (it sends --log-format to the hub): the hub keeps every
+# byte it has ever received, and the receiver refuses those options.
+# rsync splits -e on whitespace; quote only when needed, since some rsync
+# builds (macOS openrsync) do not strip quotes.
+case "$RSH" in
+  *[[:space:]]*) RSH_ARG="'$RSH'" ;;
+  *) RSH_ARG=$RSH ;;
+esac
+if [ "$ENTRIES" -gt 0 ]; then
+  planner set-backup-ts "$TS"
+  if "$RSYNC_BIN" -rt --checksum --no-links --no-implied-dirs \
+      --from0 --files-from="$WORK/files.list" \
+      --backup --backup-dir="versions/$TS" \
+      -e "$RSH_ARG" \
+      "$WORK/stage/" "$DEST_HOST:."; then
+    planner commit-files
+    log "pushed $FILES files (backup dir versions/$TS)"
+  else
+    rc=$?
+    log "error: rsync exited $rc; file state not advanced"
+    STATUS=1
+  fi
+fi
+
+# --- SQLite stores ----------------------------------------------------------
+if [ "$SQLITES" -gt 0 ]; then
+  if ! command -v "$SQLITE3_RSYNC_BIN" >/dev/null 2>&1; then
+    log "warning: $SQLITE3_RSYNC_BIN not found; $SQLITES SQLite stores not pushed"
+    DEGRADED=$((DEGRADED + 1))
+  else
+    pushed=0
+    while IFS= read -r -d '' dir && IFS= read -r -d '' base && IFS= read -r -d '' rel \
+        && IFS= read -r -d '' src && IFS= read -r -d '' effective; do
+      # sqlite3_rsync hands the origin name to the hub, which only accepts a
+      # bare file name, so run it from the database's directory.
+      if (cd "$dir" && "$SQLITE3_RSYNC_BIN" --ssh "$RSH" "$base" "$DEST_HOST:$rel") </dev/null; then
+        planner commit-sqlite "$src" "$effective"
+        pushed=$((pushed + 1))
+      else
+        log "error: sqlite3_rsync failed for $src; its state not advanced"
+        STATUS=1
+      fi
+    done <"$WORK/sqlite.list"
+    log "pushed $pushed SQLite stores"
+  fi
+fi
+
+if [ "$STATUS" -ne 0 ]; then exit "$STATUS"; fi
+if [ "$DEGRADED" -gt 0 ]; then
+  log "degraded: $DEGRADED problems left data unpushed; this run does not attest a complete push"
+  exit 3
+fi
+exit 0

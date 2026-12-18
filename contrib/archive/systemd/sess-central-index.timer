@@ -1,0 +1,13 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+[Unit]
+Description=Index newly received sess archive files every 5 minutes
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Timer]
+OnStartupSec=5min
+OnUnitActiveSec=5min
+AccuracySec=1min
+Unit=sess-central-index.service
+
+[Install]
+WantedBy=timers.target

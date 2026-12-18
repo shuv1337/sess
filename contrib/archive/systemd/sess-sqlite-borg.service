@@ -1,0 +1,16 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+# Hub unit: hourly SQLite replica .backup copies into the sess-archive Borg
+# repository (never the host's system Borg repository).
+[Unit]
+Description=Back up sess archive SQLite replicas to Borg
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Service]
+Type=oneshot
+# BORG_PASSCOMMAND, SESS_SQLITE_BORG_REPO, SESS_ARCHIVE_EXPECTED_MARKER, ...
+# Defaults first; the environment file overrides them.
+Environment=SESS_ARCHIVE_RECEIVE_BIN=%h/.cargo/bin/sess-archive-receive
+EnvironmentFile=%h/.config/sess-archive/hub.env
+ExecStart=%h/.local/bin/sess-sqlite-backup
+Nice=10
+IOSchedulingClass=idle

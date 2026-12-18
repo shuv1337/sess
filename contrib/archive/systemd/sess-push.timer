@@ -1,0 +1,13 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+[Unit]
+Description=Push agent transcripts to the sess archive hub every 2 minutes
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=sess-push.service
+
+[Install]
+WantedBy=timers.target

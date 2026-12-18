@@ -1,0 +1,13 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+[Unit]
+Description=Hourly sess archive SQLite Borg backup
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=sess-sqlite-borg.service
+
+[Install]
+WantedBy=timers.target

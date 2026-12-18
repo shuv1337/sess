@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# sess-sqlite-backup: hourly point-in-time copies of the hub's SQLite replicas
+# into a dedicated Borg repository on the NAS.
+#
+# For every host under $REPLICA_DIR it takes a consistent `.backup` of each
+# replica while holding that host's receiver lock (so sqlite3_rsync never
+# writes mid-copy), checks each copy with `PRAGMA quick_check`, archives the
+# copies with `borg create`, and prunes to 7 days hourly, 90 days daily and
+# weekly forever. It refuses to run unless the NAS guard passes.
+#
+# Configuration (environment):
+#   SESS_ARCHIVE_STATE_DIR   default /var/lib/sess-archive
+#   SESS_ARCHIVE_REPLICA_DIR default $SESS_ARCHIVE_STATE_DIR/replica
+#   SESS_ARCHIVE_LOCK_DIR    default $SESS_ARCHIVE_STATE_DIR/locks
+#   SESS_SQLITE_BACKUP_TMPDIR default $SESS_ARCHIVE_STATE_DIR/tmp (local disk)
+#   SESS_ARCHIVE_RECEIVE_BIN default sess-archive-receive
+#   SESS_ARCHIVE_NAS_MOUNT   default /mnt/nas/Backups (as for sess-archive-receive)
+#   SESS_SQLITE_BORG_REPO    default $SESS_ARCHIVE_NAS_MOUNT/sess-archive/sqlite-borg;
+#                            must resolve inside $SESS_ARCHIVE_NAS_MOUNT/sess-archive
+#   SESS_SQLITE_LOCK_WAIT    seconds to wait for a host lock (default 600)
+#   SQLITE3_BIN, BORG_BIN
+# Borg credentials (BORG_PASSCOMMAND etc.) come from the environment.
+
+set -euo pipefail
+
+log() { printf '%s sess-sqlite-backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+die() { log "error: $*"; exit "${2:-1}"; }
+
+STATE_DIR=${SESS_ARCHIVE_STATE_DIR:-/var/lib/sess-archive}
+REPLICA_DIR=${SESS_ARCHIVE_REPLICA_DIR:-$STATE_DIR/replica}
+LOCK_DIR=${SESS_ARCHIVE_LOCK_DIR:-$STATE_DIR/locks}
+TMP_BASE=${SESS_SQLITE_BACKUP_TMPDIR:-$STATE_DIR/tmp}
+RECEIVE_BIN=${SESS_ARCHIVE_RECEIVE_BIN:-sess-archive-receive}
+NAS_ARCHIVE_ROOT=${SESS_ARCHIVE_NAS_MOUNT:-/mnt/nas/Backups}/sess-archive
+BORG_REPO=${SESS_SQLITE_BORG_REPO:-$NAS_ARCHIVE_ROOT/sqlite-borg}
+LOCK_WAIT=${SESS_SQLITE_LOCK_WAIT:-600}
+SQLITE3_BIN=${SQLITE3_BIN:-sqlite3}
+BORG_BIN=${BORG_BIN:-borg}
+
+# The repository holds only sess replicas and must live inside the guarded
+# archive root, never in the host's system Borg repository or anywhere else.
+case "$BORG_REPO" in
+  *::*) die "SESS_SQLITE_BORG_REPO must be a repository, not an archive" 2 ;;
+  */./* | */. | */../* | */..) die "SESS_SQLITE_BORG_REPO must not contain . or .. components" 2 ;;
+  "$NAS_ARCHIVE_ROOT"/?*) ;;
+  *) die "refusing Borg repository $BORG_REPO: it must be inside $NAS_ARCHIVE_ROOT" 2 ;;
+esac
+
+# 1. Never write to an unmounted or wrong NAS.
+"$RECEIVE_BIN" check-nas-guard || die "NAS guard failed; nothing backed up"
+
+# Resolve symlinks now that the NAS is known to be mounted, and use only the
+# resolved path from here on.
+ROOT_REAL=$(cd "$NAS_ARCHIVE_ROOT" && pwd -P) || die "cannot resolve $NAS_ARCHIVE_ROOT"
+REPO_REAL=$(cd "$BORG_REPO" && pwd -P) || die "Borg repository $BORG_REPO does not exist"
+case "$REPO_REAL" in
+  "$ROOT_REAL"/?*) BORG_REPO=$REPO_REAL ;;
+  *) die "refusing Borg repository $BORG_REPO: it resolves to $REPO_REAL, outside $ROOT_REAL" 2 ;;
+esac
+
+# 2. One backup at a time.
+mkdir -p "$LOCK_DIR" "$TMP_BASE"
+exec 8>"$LOCK_DIR/sqlite-borg.lock"
+if ! flock -n 8; then
+  log "another backup holds the lock; skipping"
+  exit 0
+fi
+
+LOCAL_TMP_DIR=
+cleanup() { if [ -n "$LOCAL_TMP_DIR" ]; then rm -rf "$LOCAL_TMP_DIR"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+LOCAL_TMP_DIR=$(mktemp -d "$TMP_BASE/sqlite-backup.XXXXXX")
+
+# 3. Consistent copies, each under its host's receiver lock.
+COUNT=0
+for host_dir in "$REPLICA_DIR"/*; do
+  [ -d "$host_dir" ] && [ ! -L "$host_dir" ] || continue
+  host=$(basename "$host_dir")
+  case "$host" in
+    *[!a-z0-9_-]* | [!a-z0-9]*) log "warning: skipping unexpected replica directory $host_dir"; continue ;;
+  esac
+  find "$host_dir" -type f -name '*.db' -print0 >"$LOCAL_TMP_DIR/.list"
+  while IFS= read -r -d '' replica; do
+    rel=${replica#"$host_dir"/}
+    case "$rel" in
+      *"'"* | *'\'* | *$'\n'* | ..* | */..*) die "refusing replica path $replica" ;;
+    esac
+    out=$LOCAL_TMP_DIR/$host/$rel
+    mkdir -p "$(dirname "$out")"
+    flock -x -w "$LOCK_WAIT" "$LOCK_DIR/$host.lock" \
+      "$SQLITE3_BIN" -init /dev/null "$replica" ".backup main '$out'" \
+      || die "backup of $replica failed"
+    check=$("$SQLITE3_BIN" -init /dev/null "$out" "PRAGMA quick_check;") || die "quick_check could not read $out"
+    [ "$check" = ok ] || die "quick_check failed for $replica: $check"
+    COUNT=$((COUNT + 1))
+  done <"$LOCAL_TMP_DIR/.list"
+  rm -f "$LOCAL_TMP_DIR/.list"
+done
+rm -f "$LOCAL_TMP_DIR/.list"
+
+if [ "$COUNT" -eq 0 ]; then
+  log "no replicas to back up"
+  exit 0
+fi
+
+# 4. Archive, then prune. Re-check the guard: the copies took a while.
+"$RECEIVE_BIN" check-nas-guard || die "NAS guard failed before borg create; nothing archived"
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+(cd "$LOCAL_TMP_DIR" && "$BORG_BIN" create --stats --compression zstd,3 "$BORG_REPO::sqlite-$TS" .) \
+  || die "borg create failed"
+log "archived $COUNT replicas as sqlite-$TS"
+
+# 5. 7 days hourly, 90 days daily, weekly forever.
+"$BORG_BIN" prune \
+  --keep-hourly=168 --keep-daily=90 --keep-weekly=-1 "$BORG_REPO" \
+  || die "borg prune failed"

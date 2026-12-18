@@ -1,0 +1,13 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+[Unit]
+Description=Daily sess archive reconcile
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+Unit=sess-archive-reconcile.service
+
+[Install]
+WantedBy=timers.target
