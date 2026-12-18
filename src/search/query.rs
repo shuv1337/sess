@@ -169,7 +169,7 @@ pub fn execute_ranked(
     // Build the query
     let schema = index.schema();
     let field_agent = schema.get_field("agent")?;
-    let field_host = schema.get_field("host")?;
+    let field_host = schema.get_field("host").ok();
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_content = schema.get_field("content")?;
@@ -191,7 +191,10 @@ pub fn execute_ranked(
 
     // Host filter (exact)
     if let Some(ref host) = query.host_filter {
-        let term = Term::from_field_text(field_host, host);
+        let term = Term::from_field_text(
+            field_host.ok_or_else(|| anyhow::anyhow!("host field unavailable"))?,
+            host,
+        );
         let term_query = TermQuery::new(term, IndexRecordOption::Basic);
         subqueries.push((Occur::Must, Box::new(term_query)));
     }
@@ -341,7 +344,7 @@ fn rank_documents(
 fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<SearchResult>> {
     let schema = searcher.schema();
     let field_agent = schema.get_field("agent")?;
-    let field_host = schema.get_field("host")?;
+    let field_host = schema.get_field("host").ok();
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_preview = schema.get_field("preview")?;
@@ -380,8 +383,8 @@ fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<Se
             _ => Agent::ClaudeCode,
         };
 
-        let host = doc
-            .get_first(field_host)
+        let host = field_host
+            .and_then(|field| doc.get_first(field))
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(crate::model::default_host);
@@ -616,35 +619,37 @@ fn generate_snippet(preview: &str, query: &str) -> Option<String> {
     if query.is_empty() {
         return None;
     }
-
-    let terms: Vec<&str> = query.split_whitespace().collect();
-    let preview_lower = preview.to_lowercase();
-
-    for term in &terms {
-        if let Some(pos) = preview_lower.find(&term.to_lowercase()) {
-            let start = pos.saturating_sub(50);
-            let end = (pos + term.len() + 100).min(preview.len());
-            let snippet = &preview[start..end];
-
-            // Highlight the term
-            let highlighted = snippet.replace(
-                &term.to_lowercase(),
-                &format!(
-                    "<mark>{}</mark>",
-                    &snippet[pos - start..pos - start + term.len()]
-                ),
-            );
-
-            return Some(highlighted);
+    let chars: Vec<char> = preview.chars().collect();
+    for term in query.split_whitespace() {
+        let n = term.chars().count();
+        if n == 0 || n > chars.len() {
+            continue;
+        }
+        let needle = term.to_lowercase();
+        for pos in 0..=chars.len() - n {
+            if chars[pos..pos + n]
+                .iter()
+                .collect::<String>()
+                .to_lowercase()
+                == needle
+            {
+                let start = pos.saturating_sub(50);
+                let end = (pos + n + 100).min(chars.len());
+                let mut out = String::new();
+                out.extend(&chars[start..pos]);
+                out.push_str("<mark>");
+                out.extend(&chars[pos..pos + n]);
+                out.push_str("</mark>");
+                out.extend(&chars[pos + n..end]);
+                return Some(out);
+            }
         }
     }
-
-    // Return first part of preview if no match found
-    if preview.len() > 150 {
-        Some(format!("{}...", &preview[..150]))
-    } else {
-        Some(preview.to_string())
+    let mut out: String = chars.iter().take(150).collect();
+    if chars.len() > 150 {
+        out.push_str("...");
     }
+    Some(out)
 }
 
 fn semantic_ranks(

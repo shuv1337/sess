@@ -11,6 +11,10 @@ keywords = ["cli", "search", "transcripts", "tui"]
 categories = ["command-line-utilities"]
 
 [[bin]]
+name = "sess-recall"
+path = "src/bin/sess-recall.rs"
+
+[[bin]]
 name = "sess"
 path = "src/main.rs"
 
@@ -20,13 +24,14 @@ anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
 
 # Storage & Search
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 tantivy = "0.22"
 blake3 = "1"
 sha2 = "0.10"

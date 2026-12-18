@@ -22,6 +22,7 @@ use crate::storage::sqlite::{
 };
 use crate::storage::{Storage, UpsertOutcome};
 
+pub const REDACTION_MIGRATION_IN_PROGRESS_KEY: &str = "redaction_migration_in_progress";
 pub const REDACTION_MIGRATION_STATE_KEY: &str = "redaction_migration_state";
 const REDACTION_MIGRATION_BATCH_SIZE: usize = 250;
 
@@ -1036,106 +1037,113 @@ impl Indexer {
         // Tantivy's writer lock serializes this command with every index/rebuild
         // writer before SQLite text can change.
         self.tantivy.start_writer()?;
-        if !self.redaction_migration_is_current()? {
-            self.storage.delete_all_embeddings()?;
-        }
-        let mut report = RedactionMigrationReport::default();
-        let mut after_id = 0;
-
-        loop {
-            let batch = self
-                .storage
-                .stored_text_batch_after(after_id, REDACTION_MIGRATION_BATCH_SIZE)?;
-            if batch.is_empty() {
-                break;
+        let was_current = self.redaction_migration_is_current().unwrap_or(false);
+        self.storage.set_redaction_migration_markers(None)?;
+        let outcome = (|| -> Result<RedactionMigrationReport> {
+            if !was_current {
+                self.storage.delete_all_embeddings()?;
             }
-            after_id = batch.last().expect("non-empty batch").id;
-            let mut updates = Vec::new();
+            let mut report = RedactionMigrationReport::default();
+            let mut after_id = 0;
 
-            for conversation in batch {
-                report.conversations_scanned += 1;
-                let redacted_title = conversation
-                    .title
-                    .as_deref()
-                    .map(|title| self.redactor.redact(title));
-                if let Some(redacted) = &redacted_title {
-                    report.counts.merge(&redacted.counts);
+            loop {
+                let batch = self
+                    .storage
+                    .stored_text_batch_after(after_id, REDACTION_MIGRATION_BATCH_SIZE)?;
+                if batch.is_empty() {
+                    break;
                 }
-                let title_changed = redacted_title.as_ref().is_some_and(|redacted| {
-                    Some(redacted.text.as_str()) != conversation.title.as_deref()
-                });
+                after_id = batch.last().expect("non-empty batch").id;
+                let mut updates = Vec::new();
 
-                let mut message_updates = Vec::new();
-                for message in conversation.messages {
-                    let redacted = self.redactor.redact(&message.content);
-                    report.counts.merge(&redacted.counts);
-                    if redacted.text != message.content {
-                        report.messages_changed += 1;
-                        message_updates.push(StoredMessageTextUpdate {
-                            id: message.id,
-                            content: redacted.text,
-                        });
-                    }
-                }
-
-                let mut usage_updates = Vec::new();
-                for usage in conversation.usage {
-                    let redacted_task = usage
-                        .task
+                for conversation in batch {
+                    report.conversations_scanned += 1;
+                    let redacted_title = conversation
+                        .title
                         .as_deref()
-                        .map(|value| self.redactor.redact(value));
-                    let redacted_url = usage
-                        .billing_base_url
-                        .as_deref()
-                        .map(|value| self.redactor.redact(value));
-                    if let Some(redacted) = &redacted_task {
+                        .map(|title| self.redactor.redact(title));
+                    if let Some(redacted) = &redacted_title {
                         report.counts.merge(&redacted.counts);
                     }
-                    if let Some(redacted) = &redacted_url {
-                        report.counts.merge(&redacted.counts);
-                    }
-                    let task = redacted_task.map(|value| value.text);
-                    let billing_base_url = redacted_url.map(|value| value.text);
-                    if task != usage.task || billing_base_url != usage.billing_base_url {
-                        usage_updates.push(StoredUsageTextUpdate {
-                            id: usage.id,
-                            task,
-                            billing_base_url,
-                        });
-                    }
-                }
-
-                if title_changed {
-                    report.titles_changed += 1;
-                }
-                if title_changed || !message_updates.is_empty() || !usage_updates.is_empty() {
-                    report.conversations_changed += 1;
-                    updates.push(StoredConversationTextUpdate {
-                        id: conversation.id,
-                        title: redacted_title.map(|redacted| redacted.text),
-                        title_changed,
-                        messages: message_updates,
-                        usage: usage_updates,
+                    let title_changed = redacted_title.as_ref().is_some_and(|redacted| {
+                        Some(redacted.text.as_str()) != conversation.title.as_deref()
                     });
+
+                    let mut message_updates = Vec::new();
+                    for message in conversation.messages {
+                        let redacted = self.redactor.redact(&message.content);
+                        report.counts.merge(&redacted.counts);
+                        if redacted.text != message.content {
+                            report.messages_changed += 1;
+                            message_updates.push(StoredMessageTextUpdate {
+                                id: message.id,
+                                content: redacted.text,
+                            });
+                        }
+                    }
+
+                    let mut usage_updates = Vec::new();
+                    for usage in conversation.usage {
+                        let redacted_task = usage
+                            .task
+                            .as_deref()
+                            .map(|value| self.redactor.redact(value));
+                        let redacted_url = usage
+                            .billing_base_url
+                            .as_deref()
+                            .map(|value| self.redactor.redact(value));
+                        if let Some(redacted) = &redacted_task {
+                            report.counts.merge(&redacted.counts);
+                        }
+                        if let Some(redacted) = &redacted_url {
+                            report.counts.merge(&redacted.counts);
+                        }
+                        let task = redacted_task.map(|value| value.text);
+                        let billing_base_url = redacted_url.map(|value| value.text);
+                        if task != usage.task || billing_base_url != usage.billing_base_url {
+                            usage_updates.push(StoredUsageTextUpdate {
+                                id: usage.id,
+                                task,
+                                billing_base_url,
+                            });
+                        }
+                    }
+
+                    if title_changed {
+                        report.titles_changed += 1;
+                    }
+                    if title_changed || !message_updates.is_empty() || !usage_updates.is_empty() {
+                        report.conversations_changed += 1;
+                        updates.push(StoredConversationTextUpdate {
+                            id: conversation.id,
+                            title: redacted_title.map(|redacted| redacted.text),
+                            title_changed,
+                            messages: message_updates,
+                            usage: usage_updates,
+                        });
+                    }
                 }
+
+                self.storage.apply_stored_text_updates(&updates)?;
             }
 
-            self.storage.apply_stored_text_updates(&updates)?;
+            self.rebuild()?;
+            report.rebuilt_tantivy = true;
+            let state = RedactionMigrationState {
+                version: REDACTOR_VERSION,
+                fingerprint: self.redactor.fingerprint().to_string(),
+                completed_at: chrono::Utc::now().timestamp_millis(),
+            };
+            self.storage
+                .set_redaction_migration_markers(Some(&serde_json::to_string(&state)?))?;
+            Ok(report)
+        })();
+        if outcome.is_err() {
+            let _ = self
+                .storage
+                .delete_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY);
         }
-
-        self.rebuild()?;
-        report.rebuilt_tantivy = true;
-        let state = RedactionMigrationState {
-            version: REDACTOR_VERSION,
-            fingerprint: self.redactor.fingerprint().to_string(),
-            completed_at: chrono::Utc::now().timestamp_millis(),
-        };
-        self.storage.set_meta(
-            REDACTION_MIGRATION_STATE_KEY,
-            &serde_json::to_string(&state)?,
-        )?;
-
-        Ok(report)
+        outcome
     }
 
     pub fn redaction_migration_state(&self) -> Result<Option<RedactionMigrationState>> {
@@ -1787,6 +1795,39 @@ mod tests {
     use crate::connectors::{ConnectorScan, SourceInventory};
     use crate::model::{Message, Role};
     use tempfile::TempDir;
+
+    #[test]
+    fn failed_redaction_migration_clears_progress_and_state() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().to_path_buf();
+        let mut indexer = Indexer::new(&data_dir, false).unwrap();
+        indexer.migrate_redaction().unwrap();
+        assert!(
+            indexer
+                .storage()
+                .get_meta(REDACTION_MIGRATION_STATE_KEY)
+                .unwrap()
+                .is_some()
+        );
+        let db = rusqlite::Connection::open(data_dir.join("sess.db")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversations;")
+            .unwrap();
+        assert!(indexer.migrate_redaction().is_err());
+        assert!(
+            indexer
+                .storage()
+                .get_meta(REDACTION_MIGRATION_STATE_KEY)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            indexer
+                .storage()
+                .get_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     struct StreamingConnector {
         root: PathBuf,
@@ -2739,6 +2780,17 @@ mod tests {
 
         // Still only 1 doc in Tantivy
         assert_eq!(indexer.tantivy().doc_count().unwrap(), 1);
+        let id = indexer.storage().get_all_conversations().unwrap()[0].id;
+        indexer.migrate_redaction().unwrap();
+        indexer.storage().store_embedding(id, &[0.25, 0.5]).unwrap();
+        indexer.migrate_redaction().unwrap();
+        assert_eq!(
+            indexer.storage().get_embedding(id).unwrap().unwrap(),
+            vec![0.25, 0.5]
+        );
+        assert!(indexer.redaction_migration_is_current().unwrap());
+        let key = REDACTION_MIGRATION_IN_PROGRESS_KEY;
+        assert!(indexer.storage().get_meta(key).unwrap().is_none());
     }
 
     #[test]

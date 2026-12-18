@@ -62,14 +62,47 @@ impl ProjectScope {
 /// `true` when `path` equals `root` or is inside `root` (component boundary,
 /// so `/a/bc` is not within `/a/b`).
 pub fn path_is_within(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('/');
-    if root.is_empty() {
-        return false;
+    fn normalized(value: &str) -> Option<std::path::PathBuf> {
+        let path = Path::new(value);
+        if !path.is_absolute()
+            || value.contains('\0')
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let mut out = PathBuf::from("/");
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(part) => {
+                    out.push(part);
+                    match out.canonicalize() {
+                        Ok(canonical) => out = canonical,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            if std::fs::symlink_metadata(&out)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                            {
+                                return None;
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                _ => return None,
+            }
+        }
+        Some(out.canonicalize().unwrap_or(out))
     }
-    path == root
-        || (path.len() > root.len()
-            && path.starts_with(root)
-            && path.as_bytes()[root.len()] == b'/')
+    match (normalized(path), normalized(root)) {
+        (Some(path), Some(root)) if root != Path::new("/") => path.starts_with(root),
+        _ => false,
+    }
 }
 
 /// Resolve the project scope for `cwd`. Returns `None` when `cwd` is not
