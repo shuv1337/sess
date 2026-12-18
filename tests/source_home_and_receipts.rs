@@ -931,6 +931,38 @@ fn receipt_only_indexing_learns_roots_and_cursor_metadata_updates() {
 }
 
 #[test]
+fn receipt_batch_advances_cursor_for_codex_rollout_with_corrupt_line() {
+    let hub = Hub::new();
+    let view = hub.path("view/shuvbot");
+    let logical = "home/.codex/sessions/2026/01/01/rollout-corrupt.jsonl";
+    let mut content = Vec::new();
+    content.extend_from_slice(
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"corrupt\",\"cwd\":\"/work/codex\"}}\n",
+    );
+    content.extend_from_slice(
+        b"{\"type\":\"event_msg\",\"timestamp\":1705312800.5,\"payload\":{\"type\":\"user_message\",\"message\":\"beforecorruptmarker\"}}\n",
+    );
+    content.extend_from_slice(b"\x00\x00{\"type\":\"event_msg\" corrupt mid-write\n");
+    content.extend_from_slice(
+        b"{\"type\":\"event_msg\",\"timestamp\":1705312805.5,\"payload\":{\"type\":\"agent_message\",\"message\":\"aftercorruptmarker\"}}\n",
+    );
+    write(&view.join(logical), &content);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("shuvbot", "view/shuvbot", &[])]);
+
+    let bytes = fs::read(view.join(logical)).unwrap();
+    let log = hub.path("receipts/shuvbot.jsonl");
+    let line = receipt("shuvbot", logical, &sha256(&bytes), 1);
+    write(&log, &line);
+
+    let report = indexer.index_receipts("shuvbot", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(hub.cursor_offset("shuvbot"), Some(line.len() as i64));
+    assert_eq!(search(&indexer, "beforecorruptmarker", None).len(), 1);
+    assert_eq!(search(&indexer, "aftercorruptmarker", None).len(), 1);
+}
+
+#[test]
 fn an_agent_missing_from_a_view_keeps_its_rows_and_settles() {
     let hub = Hub::new();
     let view = hub.path("view/h");
