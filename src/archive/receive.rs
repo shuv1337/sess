@@ -35,7 +35,7 @@ impl Drop for Stage {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn safe_parent(root: &Path, rel: &Path) -> Result<()> {
+pub(crate) fn safe_parent(root: &Path, rel: &Path) -> Result<()> {
     let mut path = root.to_path_buf();
     for c in rel.components() {
         if !matches!(c, std::path::Component::Normal(_)) {
@@ -51,10 +51,8 @@ fn safe_parent(root: &Path, rel: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn valid_stage_dir(rel: &str) -> bool {
-    rel == "home" || rel == "ext" || rel == ".sess-meta" || valid_rel(&format!("{rel}/file"))
-}
-fn rsync(layout: &Layout, guard: &dyn NasGuard, host: &str, args: &[String]) -> Result<()> {
+/// Create `raw/<host>/` and refuse it when it is a symlink or escapes the NAS root.
+pub(crate) fn raw_root(layout: &Layout, host: &str) -> Result<PathBuf> {
     let root = layout.raw(host);
     fs::create_dir_all(&root)?;
     if fs::symlink_metadata(layout.nas_root.join("raw"))?
@@ -67,6 +65,13 @@ fn rsync(layout: &Layout, guard: &dyn NasGuard, host: &str, args: &[String]) -> 
     {
         bail!("raw host directory symlink or escape");
     }
+    Ok(root)
+}
+fn valid_stage_dir(rel: &str) -> bool {
+    rel == "home" || rel == "ext" || rel == ".sess-meta" || valid_rel(&format!("{rel}/file"))
+}
+fn rsync(layout: &Layout, guard: &dyn NasGuard, host: &str, args: &[String]) -> Result<()> {
+    let root = raw_root(layout, host)?;
     let name = format!(".sess-stage-{}", uuid::Uuid::new_v4());
     let stage = root.join(name);
     fs::create_dir(&stage)?;

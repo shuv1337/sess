@@ -3,6 +3,7 @@ use serde::Deserialize;
 use session_search::archive::{
     Layout,
     guard::{FindmntNasGuard, NasGuard},
+    import_recovery::{self, ImportSummary, LegacyOptions, RecoveryOptions},
     receive, reconcile, ssh_cmd,
 };
 use std::{
@@ -113,6 +114,57 @@ fn run() -> Result<()> {
             ssh_cmd::parse(&original).map_err(|_| anyhow::anyhow!("rejected command"))?;
             receive::dispatch(&layout, &guard, host, &original)
         }
+        [cmd, rest @ ..] if cmd == "import-recovery" || cmd == "import-legacy-dir" => {
+            if ssh {
+                bail!("import rejected under SSH");
+            }
+            let mut flags = Flags::parse(rest)?;
+            let summary = if cmd == "import-recovery" {
+                let manifest = PathBuf::from(flags.take("--manifest")?);
+                let staging = PathBuf::from(flags.take("--staging-root")?);
+                let host = flags.take("--host")?;
+                let sender_home = flags.take("--sender-home")?;
+                flags.finish()?;
+                import_recovery::import_recovery(
+                    &layout,
+                    &guard,
+                    &RecoveryOptions {
+                        manifest: &manifest,
+                        staging_root: &staging,
+                        host: &host,
+                        sender_home: &sender_home,
+                        dry_run: flags.dry_run,
+                    },
+                )?
+            } else {
+                let host = flags.take("--host")?;
+                let source_dir = PathBuf::from(flags.take("--source-dir")?);
+                let prefix = flags.take("--logical-prefix")?;
+                let agent = flags.take("--agent")?;
+                let sender_home = flags.optional("--sender-home");
+                flags.finish()?;
+                import_recovery::import_legacy_dir(
+                    &layout,
+                    &guard,
+                    &LegacyOptions {
+                        host: &host,
+                        source_dir: &source_dir,
+                        logical_prefix: &prefix,
+                        agent: &agent,
+                        sender_home: sender_home.as_deref(),
+                        dry_run: flags.dry_run,
+                    },
+                )?
+            };
+            report(&summary, flags.json)?;
+            if summary.errors > 0 {
+                bail!(
+                    "{} record(s) failed verification; nothing was written",
+                    summary.errors
+                );
+            }
+            Ok(())
+        }
         [cmd, host, tail @ ..] if cmd == "--local-rsh" => {
             if ssh {
                 bail!("local-rsh rejected under SSH");
@@ -132,4 +184,85 @@ fn run() -> Result<()> {
         }
         _ => bail!("command not allowed"),
     }
+}
+
+/// `--name value` flags for the import subcommands; each may appear once.
+struct Flags {
+    values: Vec<(String, String)>,
+    dry_run: bool,
+    json: bool,
+}
+impl Flags {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut flags = Self {
+            values: Vec::new(),
+            dry_run: false,
+            json: false,
+        };
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            match arg.as_str() {
+                "--dry-run" => flags.dry_run = true,
+                "--json" => flags.json = true,
+                "--manifest" | "--staging-root" | "--host" | "--sender-home" | "--source-dir"
+                | "--logical-prefix" | "--agent" => {
+                    let value = args
+                        .get(i + 1)
+                        .ok_or_else(|| anyhow::anyhow!("missing value for {arg}"))?;
+                    if flags.values.iter().any(|(k, _)| k == arg) {
+                        bail!("duplicate {arg}");
+                    }
+                    flags.values.push((arg.clone(), value.clone()));
+                    i += 1;
+                }
+                _ => bail!("unknown argument {arg:?}"),
+            }
+            i += 1;
+        }
+        Ok(flags)
+    }
+    fn optional(&mut self, name: &str) -> Option<String> {
+        let index = self.values.iter().position(|(k, _)| k == name)?;
+        Some(self.values.remove(index).1)
+    }
+    fn take(&mut self, name: &str) -> Result<String> {
+        self.optional(name)
+            .ok_or_else(|| anyhow::anyhow!("missing {name}"))
+    }
+    fn finish(&self) -> Result<()> {
+        match self.values.first() {
+            Some((name, _)) => bail!("{name} not allowed here"),
+            None => Ok(()),
+        }
+    }
+}
+fn report(summary: &ImportSummary, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(summary)?);
+        return Ok(());
+    }
+    let mode = if summary.dry_run { "dry run" } else { "import" };
+    println!(
+        "{mode} {}: total={} would_import={} imported={} already_present={} collisions={} skipped={} errors={} nas_guard_ok={}",
+        summary.host,
+        summary.total,
+        summary.would_import,
+        summary.imported,
+        summary.already_present,
+        summary.collisions,
+        summary.skipped,
+        summary.errors,
+        summary.nas_guard_ok,
+    );
+    for c in &summary.collision_details {
+        println!(
+            "collision {} live={} recovered={} -> {}",
+            c.logical_path, c.live_sha256, c.recovered_sha256, c.physical_rel
+        );
+    }
+    for e in &summary.error_details {
+        println!("error {e}");
+    }
+    Ok(())
 }
