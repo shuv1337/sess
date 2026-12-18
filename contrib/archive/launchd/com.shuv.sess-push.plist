@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Template only: sess never installs this. See contrib/archive/README.md.
+  Replace /Users/USER with the account's home, fill in the SESS_PUSH_* values,
+  then:
+    mkdir -p ~/Library/Logs/sess-push
+    cp com.shuv.sess-push.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shuv.sess-push.plist
+  Keep secrets out of this file: SESS_PUSH_SSH_KEY is a path to a 0600 key.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.shuv.sess-push</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/USER/.local/bin/sess-push</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>120</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/USER/.local/bin:/Users/USER/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>SESS_PUSH_HOST</key>
+    <string>shuvbot</string>
+    <key>SESS_PUSH_MODE</key>
+    <string>ssh</string>
+    <key>SESS_PUSH_REMOTE</key>
+    <string>shuv@shuvdev</string>
+    <key>SESS_PUSH_SSH_KEY</key>
+    <string>/Users/USER/.ssh/sess_archive_push</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/USER/Library/Logs/sess-push/sess-push.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/USER/Library/Logs/sess-push/sess-push.err.log</string>
+</dict>
+</plist>

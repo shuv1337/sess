@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Transport for sess-push. rsync (-e) and sqlite3_rsync (--ssh) both need a
+# single executable for their remote shell, so sess-push points them here and
+# passes the settings through the environment.
+set -eu
+
+case "${SESS_PUSH_RSH_MODE:-}" in
+  ssh)
+    # IdentitiesOnly keeps ssh from falling back to agent keys that might open
+    # an unrestricted shell instead of the hub's forced receive command.
+    exec "${SESS_PUSH_SSH_BIN:-ssh}" -i "${SESS_PUSH_SSH_KEY:?}" \
+      -o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes "$@"
+    ;;
+  local)
+    exec "${SESS_PUSH_RECEIVE_BIN:?}" --local-rsh "${SESS_PUSH_HOST:?}" "$@"
+    ;;
+  *)
+    echo "sess-push-rsh: SESS_PUSH_RSH_MODE must be ssh or local" >&2
+    exit 2
+    ;;
+esac

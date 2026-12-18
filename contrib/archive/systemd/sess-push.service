@@ -1,0 +1,19 @@
+# Template only: sess never installs this. See contrib/archive/README.md.
+# Install as a user unit on a Linux host that ships transcripts to the hub:
+#   install -m 0755 contrib/archive/sess-push contrib/archive/sess-push-rsh ~/.local/bin/
+#   cp sess-push.service sess-push.timer ~/.config/systemd/user/
+#   systemctl --user enable --now sess-push.timer
+[Unit]
+Description=Push agent transcripts to the sess archive hub
+Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
+
+[Service]
+Type=oneshot
+# SESS_PUSH_HOST, SESS_PUSH_MODE, SESS_PUSH_REMOTE, SESS_PUSH_SSH_KEY, ...
+EnvironmentFile=%h/.config/sess-push/env
+Environment=SESS_BIN=%h/.cargo/bin/sess
+ExecStart=%h/.local/bin/sess-push
+Nice=10
+IOSchedulingClass=idle
+# Exit 3 means degraded (something left unpushed); it stays a failure so it
+# shows up in `systemctl --user --failed` and any OnFailure= alert hook.
