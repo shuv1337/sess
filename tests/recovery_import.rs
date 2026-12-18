@@ -477,7 +477,7 @@ fn a_live_collision_is_versioned_without_clobbering_or_a_live_receipt() {
 #[test]
 fn tampered_or_escaping_records_fail_the_batch_closed() {
     type Tamper = fn(&mut Hub);
-    let cases: [(&str, Tamper); 9] = [
+    let cases: [(&str, Tamper); 11] = [
         ("tampered sha256", |hub| {
             let body = claude("x", "tampered");
             let staged = hub.stage("x.jsonl", &body, 1);
@@ -549,15 +549,41 @@ fn tampered_or_escaping_records_fail_the_batch_closed() {
             hub.raw_line(line);
         }),
         ("malformed line", |hub| hub.raw_line("{\"host\":".into())),
+        ("non-object line", |hub| {
+            hub.raw_line(format!("[\"{HOST}\",\"borg:{ARCHIVE}\"]"));
+        }),
+        ("archive ancestor is a file", |hub| {
+            hub.stage("x.jsonl", &claude("x", "ancestor"), 1);
+            let ancestor = hub.layout().raw(HOST).join("home/.claude");
+            write(&ancestor, "not a directory");
+        }),
     ];
     for (name, tamper) in cases {
         let mut hub = Hub::new();
         hub.stage("good.jsonl", &claude("good", "fine"), 1);
         tamper(&mut hub);
         let summary = hub.import(false);
-        assert_eq!(summary.errors, 1, "{name}: {:?}", summary.error_details);
+        // The file ancestor also blocks the good record beneath it.
+        let expected = if name == "archive ancestor is a file" {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            summary.errors, expected,
+            "{name}: {:?}",
+            summary.error_details
+        );
         assert_eq!(summary.imported, 0, "{name}");
-        assert_nothing_written(&hub);
+        if name == "archive ancestor is a file" {
+            assert!(
+                !hub.layout().state.exists(),
+                "{name}: hub state was created"
+            );
+            assert_eq!(fs::read_dir(hub.layout().raw(HOST)).unwrap().count(), 1);
+        } else {
+            assert_nothing_written(&hub);
+        }
     }
 
     // A real run fails closed when the NAS guard rejects.
@@ -610,6 +636,56 @@ fn the_binary_reports_a_dry_run_and_refuses_a_real_run_without_the_nas() {
 }
 
 #[test]
+fn the_binary_refuses_imports_under_ssh() {
+    let mut hub = Hub::new();
+    hub.stage("a.jsonl", &claude("a", "ssh"), 1);
+    let layout = hub.layout();
+    let legacy = hub.path("legacy");
+    write(&legacy.join("s.jsonl"), pi("s", "ssh"));
+    let manifest = hub.manifest_path();
+    let staging = hub.staging();
+    let invocations: [Vec<&std::ffi::OsStr>; 2] = [
+        vec![
+            "import-recovery".as_ref(),
+            "--manifest".as_ref(),
+            manifest.as_os_str(),
+            "--staging-root".as_ref(),
+            staging.as_os_str(),
+            "--host".as_ref(),
+            HOST.as_ref(),
+            "--sender-home".as_ref(),
+            SENDER_HOME.as_ref(),
+        ],
+        vec![
+            "import-legacy-dir".as_ref(),
+            "--host".as_ref(),
+            "shuvbot-legacy".as_ref(),
+            "--source-dir".as_ref(),
+            legacy.as_os_str(),
+            "--logical-prefix".as_ref(),
+            "home/.clawdbot/agents/main/sessions".as_ref(),
+            "--agent".as_ref(),
+            "pi_agent".as_ref(),
+        ],
+    ];
+    for args in invocations {
+        let out = Command::cargo_bin("sess-archive-receive")
+            .unwrap()
+            .env("SSH_CONNECTION", "10.0.0.1 2222 10.0.0.2 22")
+            .env("SESS_ARCHIVE_NAS_MOUNT", &layout.nas_mount)
+            .env("SESS_ARCHIVE_NAS_ROOT", &layout.nas_root)
+            .env("SESS_ARCHIVE_STATE_DIR", &layout.state)
+            .args(&args)
+            .arg("--dry-run")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(126), "{:?}", args[0]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("rejected under SSH"));
+        assert_nothing_written(&hub);
+    }
+}
+
+#[test]
 fn recovered_transcripts_index_under_their_host() {
     let mut hub = Hub::new();
     hub.stage(
@@ -644,6 +720,8 @@ fn legacy_import_copies_only_session_files_and_registers_the_root() {
     write(&source.join("oauth.json"), "{\"token\":\"secret\"}");
     write(&source.join("telegram-123.jsonl"), "{}\n");
     write(&source.join(".env"), "KEY=secret\n");
+    write(&source.join("api_key.jsonl"), "{}\n");
+    write(&source.join("private_key.jsonl"), "{}\n");
     write(&source.join("nested/inner.jsonl"), "{}\n");
     write(
         &hub.path("backups/shuvbot/.clawdbot/credentials.jsonl"),
@@ -680,12 +758,12 @@ fn legacy_import_copies_only_session_files_and_registers_the_root() {
             summary.skipped,
             summary.errors
         ),
-        (1, 1, 5, 0)
+        (1, 1, 7, 0)
     );
     assert_nothing_written(&hub);
 
     let summary = import(false);
-    assert_eq!((summary.imported, summary.skipped), (1, 5));
+    assert_eq!((summary.imported, summary.skipped), (1, 7));
     assert_eq!(tree(&hub.path("backups")), source_before);
     let logical = format!("{prefix}/{id}.jsonl");
     let archived = layout.raw(host).join(&logical);
@@ -703,6 +781,8 @@ fn legacy_import_copies_only_session_files_and_registers_the_root() {
         "linked.jsonl",
         "inner.jsonl",
         "credentials.jsonl",
+        "api_key.jsonl",
+        "private_key.jsonl",
     ] {
         assert!(!names.iter().any(|n| n == secret), "{secret} was imported");
     }
@@ -782,4 +862,127 @@ fn a_legacy_file_differing_from_the_archive_is_never_overwritten() {
     .unwrap();
     assert_eq!((summary.errors, summary.imported), (1, 0));
     assert_eq!(tree(hub.temp.path()), before);
+}
+
+fn legacy_options<'a>(source: &'a Path, dry_run: bool) -> LegacyOptions<'a> {
+    LegacyOptions {
+        host: "shuvbot-legacy",
+        source_dir: source,
+        logical_prefix: "home/.clawdbot/agents/main/sessions",
+        agent: "pi_agent",
+        sender_home: Some("/Users/new"),
+        dry_run,
+    }
+}
+
+#[test]
+fn legacy_roots_are_published_before_any_receipt() {
+    let hub = Hub::new();
+    let source = hub.path("legacy");
+    write(&source.join("s.jsonl"), pi("s", "ordered"));
+    let layout = hub.layout();
+    // A receipt log that cannot be written stops the import at its first receipt.
+    fs::create_dir_all(layout.state.join("receipts/shuvbot-legacy.jsonl")).unwrap();
+    assert!(import_legacy_dir(&layout, &ALLOW, &legacy_options(&source, false)).is_err());
+    for root in [layout.raw("shuvbot-legacy"), layout.view("shuvbot-legacy")] {
+        let roots: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(".sess-meta/roots.json")).unwrap()).unwrap();
+        assert_eq!(
+            roots["extra_roots"][0]["view_rel"],
+            "home/.clawdbot/agents/main/sessions"
+        );
+    }
+    assert!(
+        layout
+            .state
+            .join("receipts/shuvbot-legacy.jsonl")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn legacy_roots_merge_keeps_existing_roots_and_sender_home() {
+    let hub = Hub::new();
+    let source = hub.path("legacy");
+    write(&source.join("s.jsonl"), pi("s", "merge"));
+    let layout = hub.layout();
+    let existing = serde_json::json!({
+        "id": "work",
+        "agent": "claude_code",
+        "origin": "manual",
+        "sender_path": "/srv/claude/projects",
+        "view_rel": "ext/work/projects",
+    });
+    write(
+        &layout.raw("shuvbot-legacy").join(".sess-meta/roots.json"),
+        serde_json::json!({
+            "schema": "sess-roots.v1",
+            "host": "shuvbot-legacy",
+            "sender_home": "/Users/old",
+            "extra_roots": [existing.clone()],
+        })
+        .to_string(),
+    );
+    import_legacy_dir(&layout, &ALLOW, &legacy_options(&source, false)).unwrap();
+    let roots: serde_json::Value = serde_json::from_slice(
+        &fs::read(layout.raw("shuvbot-legacy").join(".sess-meta/roots.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(roots["sender_home"], "/Users/old");
+    let extra = roots["extra_roots"].as_array().unwrap();
+    assert_eq!(extra.len(), 2);
+    assert_eq!(extra[0], existing);
+    assert_eq!(extra[1]["view_rel"], "home/.clawdbot/agents/main/sessions");
+}
+
+/// Passes its first `passes` checks, then rejects.
+struct FlakyGuard {
+    passes: std::cell::Cell<usize>,
+}
+impl session_search::archive::guard::NasGuard for FlakyGuard {
+    fn check(&self) -> anyhow::Result<()> {
+        let left = self.passes.get();
+        anyhow::ensure!(left > 0, "NAS guard rejected");
+        self.passes.set(left - 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_nas_is_rechecked_under_the_lock_before_anything_is_created() {
+    let mut hub = Hub::new();
+    hub.stage("a.jsonl", &claude("a", "recheck"), 1);
+    let layout = hub.layout();
+    let manifest = hub.manifest_path();
+    let staging = hub.staging();
+    let guard = FlakyGuard {
+        passes: std::cell::Cell::new(1),
+    };
+    let result = import_recovery(
+        &layout,
+        &guard,
+        &RecoveryOptions {
+            manifest: &manifest,
+            staging_root: &staging,
+            host: HOST,
+            sender_home: SENDER_HOME,
+            dry_run: false,
+        },
+    );
+    assert!(result.is_err());
+    assert!(!layout.nas_root.exists());
+    assert!(!layout.state.join("state").exists());
+    assert!(!layout.state.join("receipts").exists());
+
+    let source = hub.path("legacy");
+    write(&source.join("s.jsonl"), pi("s", "recheck"));
+    let guard = FlakyGuard {
+        passes: std::cell::Cell::new(1),
+    };
+    assert!(import_legacy_dir(&layout, &guard, &legacy_options(&source, false)).is_err());
+    assert!(!layout.nas_root.exists());
+    assert!(!layout.state.join("state").exists());
 }

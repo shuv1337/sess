@@ -154,12 +154,7 @@ fn probe(raw: &Path, rel: &str, want: &str, planned: &HashMap<String, String>) -
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() => hash_file(raw, &path)?.0,
                 Ok(_) => bail!("archive target {rel} is not a regular file"),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
-                {
-                    return Ok(Probe::Absent);
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Probe::Absent),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -319,17 +314,40 @@ fn install(raw: &Path, item: &Item, physical: &str) -> Result<()> {
             bail!("archive target {physical} appeared during import; refusing to overwrite it")
         }
         Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => {
-            // No hard links here; the host lock makes check-then-rename safe.
-            if fs::symlink_metadata(&dest).is_ok() {
-                bail!("archive target {physical} appeared during import; refusing to overwrite it");
-            }
-            fs::rename(&tmp.0, &dest)?;
+            rename_noreplace(&tmp.0, &dest)
+                .with_context(|| format!("no-clobber install of {physical} failed"))?;
         }
         Err(e) => return Err(e.into()),
     }
     drop(tmp);
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+/// An atomic rename that fails instead of replacing `to`. Without
+/// `RENAME_NOREPLACE` the install fails closed.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> Result<()> {
+    bail!("this filesystem supports neither hard links nor RENAME_NOREPLACE")
 }
 
 /// Pass two: install under the host lock and record ledger rows, receipts,
@@ -340,9 +358,10 @@ fn apply(
     host: &str,
     items: &[Item],
     source: &str,
+    raw: &Path,
     summary: &mut ImportSummary,
-) -> Result<(PathBuf, Connection)> {
-    let raw = receive::raw_root(layout, host)?;
+) -> Result<Connection> {
+    let raw = raw.to_path_buf();
     let db = ledger::open(&layout.state)?;
     let mut latest: HashMap<String, String> = receipt::read(&layout.state, host)?
         .into_iter()
@@ -401,7 +420,19 @@ fn apply(
             }
         }
     }
-    Ok((raw, db))
+    Ok(db)
+}
+
+/// Take the host lock, then re-check the NAS before creating anything.
+fn lock_and_recheck(
+    layout: &Layout,
+    guard: &dyn NasGuard,
+    host: &str,
+) -> Result<(HostLock, PathBuf)> {
+    let lock = HostLock::take(&layout.state, host)?;
+    guard.check()?;
+    let raw = receive::raw_root(layout, host)?;
+    Ok((lock, raw))
 }
 
 fn start(guard: &dyn NasGuard, host: &str, dry_run: bool) -> Result<ImportSummary> {
@@ -480,7 +511,11 @@ impl<R: Read> Read for HashingReader<R> {
 }
 
 fn verify_record(opts: &RecoveryOptions, staging: &Path, line: &[u8]) -> Result<Item> {
-    let record: RecoveryRecord = serde_json::from_slice(line).context("malformed record")?;
+    let value: serde_json::Value = serde_json::from_slice(line).context("malformed record")?;
+    if !value.is_object() {
+        bail!("record is not a JSON object");
+    }
+    let record: RecoveryRecord = serde_json::from_value(value).context("malformed record")?;
     if record.host != opts.host {
         bail!("record is for host {:?}, not {:?}", record.host, opts.host);
     }
@@ -562,7 +597,7 @@ pub fn import_recovery(
     if opts.dry_run || summary.errors > 0 {
         return Ok(summary);
     }
-    let _lock = HostLock::take(&layout.state, opts.host)?;
+    let (_lock, raw) = lock_and_recheck(layout, guard, opts.host)?;
     summary.would_import = 0;
     apply(
         layout,
@@ -570,6 +605,7 @@ pub fn import_recovery(
         opts.host,
         &items,
         RECOVERY_SOURCE,
+        &raw,
         &mut summary,
     )?;
     view::roots(layout, opts.host)?;
@@ -625,7 +661,7 @@ fn is_session_file(name: &str) -> bool {
         && !["telegram-", "oauth", "auth", "id_rsa", "id_ed25519"]
             .iter()
             .any(|prefix| lower.starts_with(prefix))
-        && !["credential", "secret", "token"]
+        && !["credential", "secret", "token", "_key"]
             .iter()
             .any(|word| lower.contains(word))
 }
@@ -720,17 +756,10 @@ pub fn import_legacy_dir(
     if opts.dry_run || summary.errors > 0 {
         return Ok(summary);
     }
-    let _lock = HostLock::take(&layout.state, opts.host)?;
+    let (_lock, raw) = lock_and_recheck(layout, guard, opts.host)?;
     summary.would_import = 0;
-    let (raw, _db) = apply(
-        layout,
-        guard,
-        opts.host,
-        &items,
-        LEGACY_SOURCE,
-        &mut summary,
-    )?;
-    guard.check()?;
+    // Route the prefix before any receipt names a file under it, so a
+    // receipt-driven index never passes them unrouted.
     register_root(
         &raw,
         opts.host,
@@ -744,6 +773,15 @@ pub fn import_legacy_dir(
         },
     )?;
     view::roots(layout, opts.host)?;
+    apply(
+        layout,
+        guard,
+        opts.host,
+        &items,
+        LEGACY_SOURCE,
+        &raw,
+        &mut summary,
+    )?;
     guard.check()?;
     Ok(summary)
 }

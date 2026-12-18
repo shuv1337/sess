@@ -91,7 +91,9 @@ it can never write to the host's system Borg repository. `sqlite3` runs with
 Both run on the hub, never under SSH, take `--dry-run` and `--json`, and
 verify every source before writing anything: one bad record fails the batch
 with nothing written. A real run requires the NAS guard and the host lock; a
-dry run reports `nas_guard_ok` instead. Neither ever replaces an archive file,
+dry run reports `nas_guard_ok` instead. The guard is checked again once the
+lock is held, before any directory or ledger is created. Installs use
+`link(2)` (or `renameat2(RENAME_NOREPLACE)`) and fail rather than replace. Neither ever replaces an archive file,
 and a rerun only restores a missing ledger row, receipt or view link.
 
 ```sh
@@ -115,9 +117,10 @@ run keeps the manifest at `state/recovery.jsonl` with
 
 `import-legacy-dir` copies only the top-level `*.jsonl` regular files of
 `--source-dir` (never symlinks, subdirectories, `oauth*`, `auth*`, `telegram-*`,
-dotfiles, or names containing `credential`, `secret` or `token`) to
+dotfiles, or names containing `credential`, `secret`, `token` or `_key`) to
 `raw/<host>/<logical-prefix>/`, with `source = "legacy_import"`, and registers
-the prefix as an explicit `--agent` root in `raw/<host>/.sess-meta/roots.json`.
+the prefix as an explicit `--agent` root in `raw/<host>/.sess-meta/roots.json`
+(published to the view before any receipt names a file under it).
 It never changes `--source-dir`.
 
 ## Tests
