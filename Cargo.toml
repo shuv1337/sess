@@ -15,6 +15,10 @@ name = "sess-recall"
 path = "src/bin/sess-recall.rs"
 
 [[bin]]
+name = "sess-archive-receive"
+path = "src/bin/sess-archive-receive.rs"
+
+[[bin]]
 name = "sess"
 path = "src/main.rs"
 
@@ -35,6 +39,7 @@ rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 tantivy = "0.22"
 blake3 = "1"
 sha2 = "0.10"
+libc = "0.2"
 regex = "1"
 
 # Connectors
