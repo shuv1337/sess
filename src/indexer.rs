@@ -70,6 +70,8 @@ pub struct Indexer {
     redactor: Redactor,
     /// Host stamped on every conversation this indexer scans locally.
     host: String,
+    /// Fault injection for crash-recovery tests.
+    receipt_crash_before_tantivy_commit: bool,
 }
 
 impl Indexer {
@@ -118,7 +120,16 @@ impl Indexer {
             data_dir: data_dir.to_path_buf(),
             redactor,
             host,
+            receipt_crash_before_tantivy_commit: false,
         })
+    }
+
+    /// Test hook: make the next receipt batch stop after its SQLite writes and
+    /// before its Tantivy commit, as a crash there would. Drop the indexer
+    /// afterwards so its uncommitted Tantivy documents are discarded.
+    #[doc(hidden)]
+    pub fn inject_receipt_crash_before_tantivy_commit(&mut self) {
+        self.receipt_crash_before_tantivy_commit = true;
     }
 
     /// Run a full index from scratch
@@ -465,17 +476,15 @@ impl Indexer {
             incomplete: HashSet::new(),
         };
         let mut digests = DigestCache::default();
+        // Only agents that were present and fully scanned may lose stale rows;
+        // an agent missing from the view keeps everything it indexed.
+        let mut scanned_completely = HashSet::new();
 
         for connector in &connectors {
             let agent = connector.agent();
             let roots = context.scan_roots(connector.as_ref());
             let root_fingerprint = Self::discovered_root_fingerprint(&roots);
-            let detected = connector.detect()
-                || context
-                    .extra_roots_for(agent)
-                    .iter()
-                    .any(|root| root.exists());
-            if !detected {
+            if !source_home_detects(context, connector.as_ref()) {
                 outcome.completed.insert(
                     agent,
                     (
@@ -485,7 +494,7 @@ impl Indexer {
                 );
                 continue;
             }
-            let findings = context.audit_roots(&roots);
+            let findings = context.audit_connector(connector.as_ref(), &roots, &roots);
             if !findings.is_empty() {
                 for finding in &findings {
                     warn_containment(&host, Some(agent), finding);
@@ -523,7 +532,11 @@ impl Indexer {
                         &mut self.tantivy,
                         stats,
                         changed_ids,
-                        !full,
+                        if full {
+                            UnchangedRows::Upsert
+                        } else {
+                            UnchangedRows::Skip
+                        },
                         conv,
                     )?;
                     dropped |= !ingested;
@@ -532,6 +545,7 @@ impl Indexer {
             )?;
             stats.files_scanned += summary.conversations;
             if summary.complete && !dropped {
+                scanned_completely.insert(agent);
                 outcome.completed.insert(
                     agent,
                     (
@@ -549,8 +563,8 @@ impl Indexer {
             }
         }
 
-        let completed: HashSet<Agent> = outcome.completed.keys().copied().collect();
-        let summary = self.delete_missing_for_source_home(context, &connectors, &completed)?;
+        let summary =
+            self.delete_missing_for_source_home(context, &connectors, &scanned_completely)?;
         Self::log_stale_summary(&format!("source home {host}"), &summary);
         Ok(outcome)
     }
@@ -568,7 +582,7 @@ impl Indexer {
         tantivy: &mut TantivyIndex,
         stats: &mut IndexStats,
         changed_ids: &mut Vec<i64>,
-        skip_unchanged: bool,
+        unchanged: UnchangedRows,
         mut conv: Conversation,
     ) -> Result<bool> {
         let agent = conv.agent;
@@ -599,7 +613,7 @@ impl Indexer {
         }
         let redaction = redactor.redact_conversation(&mut conv);
         stats.redactions.merge(&redaction.counts);
-        if skip_unchanged
+        if unchanged == UnchangedRows::Skip
             && !storage.needs_reindex(
                 &conv.host,
                 conv.agent,
@@ -610,8 +624,14 @@ impl Indexer {
             return Ok(true);
         }
         let outcome = storage.upsert_conversation(&conv)?;
-        if outcome.changed {
+        let reindex = !outcome.changed && unchanged == UnchangedRows::Reindex;
+        if outcome.changed || reindex {
             changed_ids.push(outcome.conversation_id);
+        }
+        if reindex {
+            // SQLite may already hold this row from a batch whose Tantivy
+            // commit never happened.
+            tantivy.add_conversation(&conv, outcome.conversation_id)?;
         }
         Self::index_conversation(tantivy, &conv, outcome, stats)?;
         Ok(true)
@@ -739,10 +759,23 @@ impl Indexer {
                     record.sha256
                 );
             }
-            digests.insert(path.clone(), actual);
+            let logical_path = context
+                .logical_path(&path)
+                .unwrap_or_else(|| record.logical_path.clone());
+            digests.insert(logical_path, actual);
             paths.push(path);
         }
         report.files = paths.len();
+
+        // A batch that began writing but never advanced the cursor may have
+        // left rows in SQLite without Tantivy documents (a crash between the
+        // two commits). Its replay re-adds unchanged rows to Tantivy.
+        let unchanged = if self.storage.receipt_batch_in_flight(host)? {
+            UnchangedRows::Reindex
+        } else {
+            UnchangedRows::Skip
+        };
+        self.storage.mark_receipt_batch_in_flight(host)?;
 
         self.tantivy.start_writer()?;
         let connectors = context.connectors();
@@ -761,9 +794,9 @@ impl Indexer {
                     continue;
                 }
                 let findings = if route.rescan {
-                    context.audit_roots(&roots)
+                    context.audit_connector(connector.as_ref(), &roots, &roots)
                 } else {
-                    context.audit_roots(&route.also_read)
+                    context.audit_connector(connector.as_ref(), &route.also_read, &roots)
                 };
                 if !findings.is_empty() {
                     for finding in &findings {
@@ -782,7 +815,7 @@ impl Indexer {
                         &mut self.tantivy,
                         &mut stats,
                         &mut changed_ids,
-                        true,
+                        unchanged,
                         conv,
                     )?;
                     dropped |= !ingested;
@@ -805,6 +838,9 @@ impl Indexer {
                 .with_context(|| format!("Could not synchronize index after: {error:#}"))?;
             return Err(error.context("Receipt batch failed; receipt cursor not advanced"));
         }
+        if std::mem::take(&mut self.receipt_crash_before_tantivy_commit) {
+            anyhow::bail!("Injected crash before the receipt batch's Tantivy commit");
+        }
         self.tantivy.commit()?;
 
         report.unrouted = paths.iter().filter(|path| !routed.contains(*path)).count();
@@ -816,6 +852,16 @@ impl Indexer {
         // The batch is durable in SQLite and Tantivy; only now may the
         // cursor move past it.
         self.storage.set_receipt_cursor(host, &batch.cursor())?;
+        // Keep what roots.json taught, so `sess view --source` can map the
+        // sender's paths after receipt-only indexing.
+        let learned = context.to_config(&config);
+        if learned != config {
+            let mut homes = self.storage.source_homes()?;
+            if let Some(home) = homes.iter_mut().find(|home| home.host == host) {
+                *home = learned;
+                self.storage.set_source_homes(&homes)?;
+            }
+        }
 
         if self.semantic.is_some() && stats.conversations_updated + stats.conversations_inserted > 0
         {
@@ -1172,6 +1218,9 @@ impl Indexer {
                     continue;
                 }
                 for connector in context.connectors() {
+                    if !source_home_detects(&context, connector.as_ref()) {
+                        continue;
+                    }
                     let roots = context.scan_roots(connector.as_ref());
                     let fingerprint = Self::discovered_root_fingerprint(&roots);
                     if self
@@ -1528,6 +1577,17 @@ impl Indexer {
     }
 }
 
+/// What a source-home ingest does with a row whose fingerprint is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnchangedRows {
+    /// Skip it before upserting.
+    Skip,
+    /// Upsert it (a no-op for SQLite) and leave Tantivy alone.
+    Upsert,
+    /// Upsert it and rewrite its Tantivy document.
+    Reindex,
+}
+
 /// Scan result of one source home, recorded after Tantivy commits.
 struct HostScanOutcome {
     host: String,
@@ -1628,6 +1688,15 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
         }
     }
     route
+}
+
+/// Whether a source home holds any of this connector's sources.
+fn source_home_detects(context: &SourceHomeContext, connector: &dyn Connector) -> bool {
+    connector.detect()
+        || context
+            .extra_roots_for(connector.agent())
+            .iter()
+            .any(|root| root.exists())
 }
 
 fn receipts_sha256(path: &Path) -> Result<String> {

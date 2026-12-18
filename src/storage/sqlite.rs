@@ -68,6 +68,10 @@ const S2CODE_THREAD_LOOKUP_SQL: &str =
 /// local home.
 pub const SOURCE_HOMES_KEY: &str = "source_homes_json";
 
+fn receipt_in_flight_key(host: &str) -> String {
+    format!("receipt_in_flight:{host}")
+}
+
 /// Scan cursor of one `(host, agent)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostScanState {
@@ -1458,10 +1462,29 @@ impl Storage {
             .optional()?)
     }
 
-    /// Advance `host`'s receipt cursor. Call only after the batch it covers
-    /// is committed to SQLite and Tantivy.
+    /// Whether a receipt batch for `host` began writing and never advanced
+    /// its cursor. Its rows may be in SQLite without their Tantivy documents.
+    pub fn receipt_batch_in_flight(&self, host: &str) -> Result<bool> {
+        Ok(self.get_meta(&receipt_in_flight_key(host))?.is_some())
+    }
+
+    /// Record that a receipt batch for `host` is about to write rows.
+    pub fn mark_receipt_batch_in_flight(&self, host: &str) -> Result<()> {
+        self.set_meta(
+            &receipt_in_flight_key(host),
+            &chrono::Utc::now().timestamp_millis().to_string(),
+        )
+    }
+
+    /// Advance `host`'s receipt cursor and clear its in-flight marker. Call
+    /// only after the batch it covers is committed to SQLite and Tantivy.
     pub fn set_receipt_cursor(&self, host: &str, cursor: &ReceiptCursor) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?",
+            [receipt_in_flight_key(host)],
+        )?;
+        tx.execute(
             "INSERT INTO receipt_cursors
                  (host, receipts_path, file_inode, file_offset, last_seq, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1480,6 +1503,7 @@ impl Storage {
                 chrono::Utc::now().timestamp_millis(),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

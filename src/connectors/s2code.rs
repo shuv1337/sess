@@ -71,7 +71,7 @@ impl S2CodeConnector {
             if name.starts_with('.') || !name.ends_with(".jsonl.zst") {
                 continue;
             }
-            if entry.file_type()?.is_file() {
+            if entry.path().is_file() {
                 files.push(entry.path());
             }
         }

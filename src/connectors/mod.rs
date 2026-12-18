@@ -244,6 +244,12 @@ pub trait Connector: Send + Sync {
             .visit(visitor)
     }
 
+    /// Directories outside `roots` a scan of `roots` also reads, so a source
+    /// home can check them for escaping links before scanning.
+    fn auxiliary_read_roots(&self, _roots: &[PathBuf]) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Visit only conversations read from `targets`, files under `roots`
     /// named by archive receipts. File-backed connectors override this to
     /// parse just those files. The default parses every source under

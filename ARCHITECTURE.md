@@ -211,6 +211,12 @@ each host's archived view instead of the local home:
   targeted `Connector::scan_paths_streaming` parses, or to root rescans for
   OpenCode, Antigravity and Cursor chat metadata. It advances the cursor only
   after the Tantivy commit and only when every routed scan was complete.
+  Advancing the cursor also clears a `receipt_in_flight:<host>` meta marker in
+  the same transaction. A run that finds the marker treats its batch as a
+  replay and re-adds unchanged rows to Tantivy.
+- `Connector::auxiliary_read_roots` names trees a scan reads outside its roots
+  (Cursor `chats/`, the standard Pi roots that Oh My Pi deduplicates against).
+  They are audited alongside the roots.
 
 ## 5.8 TUI (`src/tui/*`)
 - app state machine (`app.rs`)

@@ -231,7 +231,9 @@ cursor. Only complete lines are read. Every file must match its receipt's
 SHA-256. The cursor advances only after SQLite and Tantivy commit, and a
 missing, changed, refused, or partially indexed file holds it in place.
 Replaying a log is idempotent, and a replaced or truncated log restarts at
-byte 0.
+byte 0. A batch interrupted between its SQLite and Tantivy commits is replayed
+on the next run, and that replay rewrites the search documents of its
+unchanged rows too.
 
 Use `index --full` to rescan all supported transcript roots, or combine it with
 `--dry-run` to inspect the full prospective update without creating files,

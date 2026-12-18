@@ -24,7 +24,7 @@ use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, cursor_chat_id, source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "2";
+const PARSER_REVISION: &str = "3";
 pub(crate) const COMPACTION_DIR: &str = "compaction";
 pub(crate) const TRANSCRIPTS_DIR: &str = "agent-transcripts";
 const MAX_TOOL_INPUT_CHARS: usize = 2_000;
@@ -109,6 +109,10 @@ impl Default for CursorConnector {
 impl Connector for CursorConnector {
     fn agent(&self) -> Agent {
         Agent::Cursor
+    }
+
+    fn auxiliary_read_roots(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        roots.iter().map(|root| chats_dir_for(root)).collect()
     }
 
     fn detect(&self) -> bool {
@@ -281,6 +285,8 @@ fn transcript_files(root: &Path, complete: &mut bool) -> Vec<PathBuf> {
 
 #[derive(Debug, Default, Clone)]
 struct ChatMeta {
+    /// The `meta.json` these fields came from.
+    path: Option<PathBuf>,
     cwd: Option<PathBuf>,
     created_at: Option<i64>,
     updated_at: Option<i64>,
@@ -297,7 +303,8 @@ fn load_chat_meta(chats_dir: &Path) -> HashMap<String, ChatMeta> {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(raw) = std::fs::read_to_string(entry.path().join("meta.json")) else {
+            let meta_path = entry.path().join("meta.json");
+            let Ok(raw) = std::fs::read_to_string(&meta_path) else {
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
@@ -306,6 +313,7 @@ fn load_chat_meta(chats_dir: &Path) -> HashMap<String, ChatMeta> {
             chats.insert(
                 entry.file_name().to_string_lossy().into_owned(),
                 ChatMeta {
+                    path: Some(meta_path),
                     cwd: value.get("cwd").and_then(Value::as_str).map(PathBuf::from),
                     created_at: value.get("createdAtMs").and_then(Value::as_i64),
                     updated_at: value.get("updatedAtMs").and_then(Value::as_i64),
@@ -427,6 +435,8 @@ fn parse_cursor_transcript(
         .unwrap_or(ended_at);
     let mut source_files = vec![source];
     source_files.extend(segment_files);
+    // Metadata-only edits (cwd, timestamps) must change the fingerprint.
+    source_files.extend(meta.path.as_deref().and_then(|path| source_file(path)));
     let fingerprint = format!(
         "cursor-v{PARSER_REVISION}:{}",
         source_fingerprint(&source_files)
@@ -690,7 +700,7 @@ mod tests {
         assert_eq!(top.messages.len(), 5);
         assert!(top.messages[0].content.contains("first segment"));
         assert!(top.messages[1].content.contains("second segment"));
-        assert_eq!(top.source_files.len(), 3);
+        assert_eq!(top.source_files.len(), 4);
         assert!(top.messages[3].content.contains("[Tool: read_file]"));
         assert!(top.messages[3].content.contains("tests/login.rs"));
         assert_eq!(top.metadata.record_kind.as_deref(), Some("top_level"));

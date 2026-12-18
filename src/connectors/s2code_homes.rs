@@ -231,12 +231,11 @@ fn read_manifest(userdata: &Path, mapper: &PathMapper<'_>, roots: &mut ProviderR
             .filter_map(Value::as_str)
             .filter_map(|path| {
                 if legacy {
-                    absolute_home_path(path, mapper.tilde_home)
+                    map_home_path(path, mapper)
                 } else {
-                    Some(PathBuf::from(path))
+                    (mapper.rebase)(PathBuf::from(path))
                 }
             })
-            .filter_map(|path| (mapper.rebase)(path))
             .map(|path| SourceRoot::new(path, RootOrigin::S2codeManifest));
         match driver {
             Some("claudeAgent") => roots.claude_projects.extend(paths),
@@ -261,8 +260,7 @@ fn read_settings(userdata: &Path, mapper: &PathMapper<'_>, roots: &mut ProviderR
         let home_path = instance
             .pointer("/config/homePath")
             .and_then(Value::as_str)
-            .and_then(|path| absolute_home_path(path, mapper.tilde_home))
-            .and_then(|path| (mapper.rebase)(path));
+            .and_then(|path| map_home_path(path, mapper));
         if let (Some("claudeAgent"), Some(path)) = (driver, home_path) {
             roots
                 .claude_projects
@@ -296,13 +294,35 @@ fn read_json(path: &Path, mapper: &PathMapper<'_>) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-fn absolute_home_path(path: &str, home: Option<&Path>) -> Option<PathBuf> {
-    let path = match path.trim() {
-        "~" => home?.to_path_buf(),
-        path if path.starts_with("~/") => home?.join(&path[2..]),
-        path => PathBuf::from(path),
+/// Map a home-relative (`~`, `~/...`) or absolute sender path. `~` already
+/// names this machine's copy of the home, so it is joined there directly
+/// instead of being rebased as a sender path.
+fn map_home_path(path: &str, mapper: &PathMapper<'_>) -> Option<PathBuf> {
+    let path = path.trim();
+    let rel = match path.strip_prefix('~') {
+        Some("") => Some(Path::new("")),
+        Some(rest) => rest.strip_prefix('/').map(Path::new),
+        None => None,
     };
-    path.is_absolute().then_some(path)
+    match rel {
+        Some(rel) => {
+            if rel
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            Some(mapper.tilde_home?.join(rel))
+        }
+        None => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                (mapper.rebase)(path)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub(crate) fn path_identity(path: &Path) -> PathBuf {
@@ -442,6 +462,38 @@ mod tests {
         );
         assert!(roots.codex_homes.is_empty());
         assert!(roots.pi_sessions.is_empty());
+    }
+
+    #[test]
+    fn view_maps_tilde_paths_into_the_view_home() {
+        let view = TempDir::new().unwrap();
+        let home = view.path();
+        write(
+            &home.join(".shuv2code/userdata/settings.json"),
+            r#"{"providerInstances":{
+                "claude_hc":{"driver":"claudeAgent","config":{"homePath":"~/.claude2"}},
+                "escape":{"driver":"claudeAgent","config":{"homePath":"~/../outside"}}
+            }}"#,
+        );
+        write(
+            &home.join(".t3/userdata/agent-homes.json"),
+            r#"{"instances":[
+                {"driver":"antigravity","roots":["~/.gemini-work/antigravity"]},
+                {"driver":"claudeAgent","roots":["/home/sender/.claude3/projects","/elsewhere/x"]}
+            ]}"#,
+        );
+        let roots = discover_in_view(home, Some(Path::new("/home/sender")), &[], &|_| true);
+        assert_eq!(
+            root_paths(roots.claude_projects),
+            [
+                home.join(".claude2/projects"),
+                home.join(".claude3/projects")
+            ]
+        );
+        assert_eq!(
+            root_paths(roots.antigravity),
+            [home.join(".gemini-work/antigravity")]
+        );
     }
 
     #[test]

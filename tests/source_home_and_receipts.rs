@@ -728,3 +728,236 @@ fn legacy_clawdbot_sessions_are_indexed_only_when_registered() {
     assert_eq!(record_kind, "automation");
     assert_eq!(search(&indexer, "clawdbotmarker", None).len(), 1);
 }
+
+const CURSOR_TRANSCRIPT: &str = r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>\ncursormarker question\n</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Answered."}]}}
+"#;
+
+fn s2code_exports() -> Vec<PathBuf> {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s2code-export-v1");
+    let mut exports: Vec<PathBuf> = fs::read_dir(fixtures)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".jsonl.zst"))
+        .collect();
+    exports.sort();
+    exports
+}
+
+#[test]
+fn symlinked_s2code_exports_index_through_scans_and_receipts() {
+    let hub = Hub::new();
+    let exports = s2code_exports();
+    let dir = "home/.shuv2code/userdata/transcripts";
+    // The view links each export into the raw archive.
+    let link = |export: &Path| -> String {
+        let name = export.file_name().unwrap().to_str().unwrap();
+        let raw = hub.path(&format!("raw/h/{dir}/{name}"));
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        fs::copy(export, &raw).unwrap();
+        symlink(&raw, &hub.path(&format!("view/h/{dir}/{name}")));
+        format!("{dir}/{name}")
+    };
+    let s2code_keys = || -> std::collections::BTreeSet<String> {
+        hub.rows()
+            .into_iter()
+            .filter(|row| row.1 == "s2code")
+            .map(|row| row.2)
+            .collect()
+    };
+
+    let first = link(&exports[0]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &["raw/h"])]);
+    indexer.full_index().unwrap();
+    assert_eq!(s2code_keys(), [first.clone()].into());
+    assert_eq!(hub.scan_complete("h", "s2code"), Some(true));
+
+    let second = link(&exports[1]);
+    let log = hub.path("receipts/h.jsonl");
+    let bytes = fs::read(hub.path(&format!("view/h/{second}"))).unwrap();
+    write(&log, receipt("h", &second, &sha256(&bytes), 1));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.conversations_inserted, 1);
+    assert_eq!(s2code_keys(), [first, second].into());
+}
+
+#[test]
+fn escaping_links_in_trees_a_scan_also_reads_leave_it_incomplete() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let outside = hub.path("outside");
+    // Cursor reads chat metadata beside its projects root.
+    let transcript = "home/.cursor/projects/p/agent-transcripts/agent-abc/agent-abc.jsonl";
+    write(&view.join(transcript), CURSOR_TRANSCRIPT);
+    write(&outside.join("meta.json"), r#"{"cwd":"/CANARYTOKEN"}"#);
+    symlink(
+        &outside.join("meta.json"),
+        &view.join("home/.cursor/chats/ws/abc/meta.json"),
+    );
+    // Oh My Pi reads the standard Pi roots to drop sessions they already hold.
+    let omp = "home/.omp/agent/sessions/p/2026_unique.jsonl";
+    write(&view.join(omp), pi("unique", "ompmarker"));
+    write(
+        &outside.join("2026_unique.jsonl"),
+        pi("unique", "CANARYTOKEN"),
+    );
+    symlink(&outside, &view.join("home/.pi/agent/sessions/escape"));
+
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    assert_eq!(hub.scan_complete("h", "cursor"), Some(false));
+    assert_eq!(hub.scan_complete("h", "oh_my_pi"), Some(false));
+    assert!(
+        hub.rows()
+            .iter()
+            .all(|row| row.1 != "cursor" && row.1 != "oh_my_pi")
+    );
+
+    for (name, logical) in [("cursor", transcript), ("omp", omp)] {
+        let log = hub.path(&format!("receipts/{name}.jsonl"));
+        let bytes = fs::read(view.join(logical)).unwrap();
+        write(&log, receipt("h", logical, &sha256(&bytes), 1));
+        assert!(indexer.index_receipts("h", &log).is_err(), "{name}");
+        assert_eq!(hub.cursor_offset("h"), None, "{name}");
+    }
+    assert!(search(&indexer, "CANARYTOKEN", None).is_empty());
+}
+
+#[test]
+fn a_receipt_batch_replayed_after_a_crash_restores_tantivy() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/c.jsonl";
+    let file = hub.path("view/h").join(logical);
+    write(&file, claude("c", "beforecrash"));
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+
+    write(&file, claude("c", "aftercrash"));
+    let log = hub.path("receipts/h.jsonl");
+    write(
+        &log,
+        receipt("h", logical, &sha256(&fs::read(&file).unwrap()), 1),
+    );
+    indexer.inject_receipt_crash_before_tantivy_commit();
+    assert!(indexer.index_receipts("h", &log).is_err());
+    drop(indexer);
+
+    // SQLite committed the new text; Tantivy never did.
+    let mut indexer = hub.indexer();
+    let stored: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE content LIKE '%aftercrash%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1);
+    assert!(search(&indexer, "aftercrash", None).is_empty());
+    assert_eq!(hub.cursor_offset("h"), None);
+
+    indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(search(&indexer, "aftercrash", None).len(), 1);
+    assert!(search(&indexer, "beforecrash", None).is_empty());
+    assert_eq!(
+        hub.cursor_offset("h"),
+        Some(fs::metadata(&log).unwrap().len() as i64)
+    );
+}
+
+#[test]
+fn receipt_only_indexing_learns_roots_and_cursor_metadata_updates() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    write(
+        &view.join(".sess-meta/roots.json"),
+        serde_json::json!({
+            "schema": "sess-roots.v1",
+            "host": "h",
+            "sender_home": "/home/sender",
+            "extra_roots": [{
+                "id": "work",
+                "agent": "claude_code",
+                "origin": "manual",
+                "sender_path": "/srv/claude/projects",
+                "view_rel": "ext/work/projects",
+            }],
+        })
+        .to_string(),
+    );
+    let transcript = "home/.cursor/projects/p/agent-transcripts/agent-abc/agent-abc.jsonl";
+    let meta = "home/.cursor/chats/ws/abc/meta.json";
+    write(&view.join(transcript), CURSOR_TRANSCRIPT);
+    write(&view.join(meta), r#"{"cwd":"/work/before"}"#);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+
+    let log = hub.path("receipts/h.jsonl");
+    let digest = |rel: &str| sha256(&fs::read(view.join(rel)).unwrap());
+    let mut lines = receipt("h", transcript, &digest(transcript), 1);
+    write(&log, &lines);
+    indexer.index_receipts("h", &log).unwrap();
+    let homes = indexer.storage().source_homes().unwrap();
+    assert_eq!(homes[0].sender_home.as_deref(), Some("/home/sender"));
+    assert_eq!(homes[0].extra_roots[0].origin.as_deref(), Some("manual"));
+
+    let workspace = || -> String {
+        hub.db()
+            .query_row("SELECT workspace FROM conversations", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(workspace(), "/work/before");
+
+    // Only the metadata changes, keeping its size.
+    write(&view.join(meta), r#"{"cwd":"/work/after!"}"#);
+    lines.push_str(&receipt("h", meta, &digest(meta), 2));
+    write(&log, &lines);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.conversations_updated, 1);
+    assert_eq!(workspace(), "/work/after!");
+    let meta_digest: String = hub
+        .db()
+        .query_row(
+            "SELECT sha256 FROM conversation_source_digests WHERE logical_path = ?",
+            [meta],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(meta_digest, digest(meta));
+}
+
+#[test]
+fn an_agent_missing_from_a_view_keeps_its_rows_and_settles() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    write(
+        &view.join("home/.claude/projects/-w/a.jsonl"),
+        claude("a", "claudemarker"),
+    );
+    write(
+        &view.join("home/.codex/sessions/rollout-a.jsonl"),
+        codex("a", "codexmarker"),
+    );
+    // An existing but empty data directory: OpenCode is not detected.
+    fs::create_dir_all(view.join("home/.local/share/opencode")).unwrap();
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer
+        .storage()
+        .set_meta(session_search::indexer::STALE_CLEANUP_KEY, "on")
+        .unwrap();
+    indexer.full_index().unwrap();
+    assert!(
+        !indexer.needs_connector_rescan().unwrap(),
+        "agents absent from the view must not force a rescan forever"
+    );
+
+    fs::remove_dir_all(view.join("home/.claude")).unwrap();
+    indexer.incremental_index().unwrap();
+    let agents: Vec<String> = hub.rows().into_iter().map(|row| row.1).collect();
+    assert_eq!(agents, ["claude_code", "codex"]);
+}

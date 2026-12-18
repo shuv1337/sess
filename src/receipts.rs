@@ -165,7 +165,9 @@ pub fn read_batch(path: &Path, host: &str, cursor: Option<&ReceiptCursor>) -> Re
 #[cfg(unix)]
 fn file_inode(metadata: &std::fs::Metadata) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
-    i64::try_from(metadata.ino()).ok()
+    // Inodes are compared for equality only; wrapping keeps one above
+    // `i64::MAX` from silently disabling rotation detection.
+    Some(metadata.ino() as i64)
 }
 
 #[cfg(not(unix))]

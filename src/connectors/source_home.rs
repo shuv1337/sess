@@ -161,6 +161,7 @@ pub fn merge_source_homes(
 pub struct ResolvedExtraRoot {
     pub id: String,
     pub agent: Agent,
+    pub origin: Option<String>,
     pub sender_path: PathBuf,
     pub view_rel: String,
     pub view_path: PathBuf,
@@ -281,11 +282,7 @@ impl SourceHomeContext {
                 .map(|root| ExtraRoot {
                     id: root.id.clone(),
                     agent: root.agent.slug().to_string(),
-                    origin: base
-                        .extra_roots
-                        .iter()
-                        .find(|known| known.id == root.id)
-                        .and_then(|known| known.origin.clone()),
+                    origin: root.origin.clone(),
                     sender_path: root.sender_path.to_string_lossy().into_owned(),
                     view_rel: root.view_rel.clone(),
                 })
@@ -375,6 +372,7 @@ impl SourceHomeContext {
         Ok(Some(ResolvedExtraRoot {
             id: root.id.clone(),
             agent,
+            origin: root.origin.clone(),
             sender_path,
             view_path: self.view_root.join(&view_rel),
             view_rel,
@@ -499,6 +497,20 @@ impl SourceHomeContext {
             }
         }
         findings
+    }
+
+    /// [`Self::audit_roots`] over `roots` plus whatever else the connector
+    /// reads while scanning them (Cursor chat metadata, the standard Pi
+    /// roots Oh My Pi deduplicates against).
+    pub fn audit_connector(
+        &self,
+        connector: &dyn Connector,
+        roots: &[PathBuf],
+        scan_roots: &[PathBuf],
+    ) -> Vec<ContainmentError> {
+        let mut audited = roots.to_vec();
+        audited.extend(connector.auxiliary_read_roots(scan_roots));
+        self.audit_roots(&audited)
     }
 
     /// Validate a receipt's archive-relative path and map it into the view.
@@ -667,24 +679,27 @@ pub fn warn_containment(host: &str, agent: Option<Agent>, error: &ContainmentErr
     );
 }
 
-/// Per-run cache of file SHA-256 digests, keyed by physical path.
+/// Per-run cache of file SHA-256 digests, keyed by archive-relative path so
+/// a file reached through the view and through a backing root (connectors
+/// that canonicalize) shares one digest.
 #[derive(Debug, Default)]
 pub struct DigestCache {
-    digests: HashMap<PathBuf, String>,
+    digests: HashMap<String, String>,
 }
 
 impl DigestCache {
     /// Use a digest a receipt already verified.
-    pub fn insert(&mut self, path: PathBuf, sha256: String) {
-        self.digests.insert(path, sha256);
+    pub fn insert(&mut self, logical_path: String, sha256: String) {
+        self.digests.insert(logical_path, sha256);
     }
 
-    pub fn sha256(&mut self, path: &Path) -> Result<String> {
-        if let Some(digest) = self.digests.get(path) {
+    pub fn sha256(&mut self, logical_path: &str, physical: &Path) -> Result<String> {
+        if let Some(digest) = self.digests.get(logical_path) {
             return Ok(digest.clone());
         }
-        let digest = sha256_file(path)?;
-        self.digests.insert(path.to_path_buf(), digest.clone());
+        let digest = sha256_file(physical)?;
+        self.digests
+            .insert(logical_path.to_string(), digest.clone());
         Ok(digest)
     }
 }
@@ -735,9 +750,10 @@ pub fn apply_source_digests(
         let Some(logical_path) = context.logical_path(&file.path) else {
             bail!("{} is outside the source home view", file.path.display());
         };
+        let sha256 = digests.sha256(&logical_path, &file.path)?;
         recorded.push(SourceDigest {
             logical_path,
-            sha256: digests.sha256(&file.path)?,
+            sha256,
         });
     }
     recorded.sort_by(|left, right| left.logical_path.cmp(&right.logical_path));

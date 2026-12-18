@@ -20,7 +20,18 @@ use crate::model::{
 };
 
 /// Revision 7: legacy `.clawdbot/agents/` sessions are `automation` records.
-const PARSER_REVISION: &str = "7";
+/// Pi-family connectors (Factory, Oh My Pi, Prime Agent, shuvlr).
+const PARSER_REVISION: &str = "6";
+/// Pi Agent itself: revision 7 tags legacy `.clawdbot` sessions as automation.
+const PI_AGENT_PARSER_REVISION: &str = "7";
+
+fn parser_revision_for(agent: Agent) -> &'static str {
+    if agent == Agent::PiAgent {
+        PI_AGENT_PARSER_REVISION
+    } else {
+        PARSER_REVISION
+    }
+}
 
 const PI_STANDARD_TOKEN_SEMANTICS: &str = "pi.reported-total-with-additive-components.v1";
 const PI_CURSOR_TOKEN_SEMANTICS: &str = "pi.cursor-sdk.cumulative-reported-total.v1";
@@ -636,7 +647,7 @@ impl Connector for PiAgentConnector {
     }
 
     fn parser_revision(&self) -> Option<&'static str> {
-        Some(PARSER_REVISION)
+        Some(PI_AGENT_PARSER_REVISION)
     }
 
     fn inventory(&self, roots: &[PathBuf]) -> Result<crate::connectors::SourceInventory> {
@@ -656,6 +667,15 @@ impl Connector for PiAgentConnector {
 impl Connector for PiFamilyConnector {
     fn agent(&self) -> Agent {
         self.agent
+    }
+
+    fn auxiliary_read_roots(&self, _roots: &[PathBuf]) -> Vec<PathBuf> {
+        if self.deduplicate_standard_pi {
+            let helper = self.pi_helper();
+            helper.default_roots()
+        } else {
+            Vec::new()
+        }
     }
 
     fn detect(&self) -> bool {
@@ -1127,8 +1147,9 @@ fn parse_pi_family_session(path: &Path, agent: Agent) -> Result<Option<Conversat
 
     let source_files = vec![source_file];
     let fingerprint = format!(
-        "{}-v{PARSER_REVISION}:{}",
+        "{}-v{}:{}",
         agent.slug(),
+        parser_revision_for(agent),
         source_fingerprint(&source_files)
     );
 
