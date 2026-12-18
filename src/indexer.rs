@@ -1037,9 +1037,10 @@ impl Indexer {
         // Tantivy's writer lock serializes this command with every index/rebuild
         // writer before SQLite text can change.
         self.tantivy.start_writer()?;
+        let was_current = self.redaction_migration_is_current().unwrap_or(false);
         self.storage.set_redaction_migration_markers(None)?;
         let outcome = (|| -> Result<RedactionMigrationReport> {
-            if !self.redaction_migration_is_current()? {
+            if !was_current {
                 self.storage.delete_all_embeddings()?;
             }
             let mut report = RedactionMigrationReport::default();
@@ -1138,8 +1139,9 @@ impl Indexer {
             Ok(report)
         })();
         if outcome.is_err() {
-            self.storage
-                .delete_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY)?;
+            let _ = self
+                .storage
+                .delete_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY);
         }
         outcome
     }
@@ -2778,6 +2780,17 @@ mod tests {
 
         // Still only 1 doc in Tantivy
         assert_eq!(indexer.tantivy().doc_count().unwrap(), 1);
+        let id = indexer.storage().get_all_conversations().unwrap()[0].id;
+        indexer.migrate_redaction().unwrap();
+        indexer.storage().store_embedding(id, &[0.25, 0.5]).unwrap();
+        indexer.migrate_redaction().unwrap();
+        assert_eq!(
+            indexer.storage().get_embedding(id).unwrap().unwrap(),
+            vec![0.25, 0.5]
+        );
+        assert!(indexer.redaction_migration_is_current().unwrap());
+        let key = REDACTION_MIGRATION_IN_PROGRESS_KEY;
+        assert!(indexer.storage().get_meta(key).unwrap().is_none());
     }
 
     #[test]

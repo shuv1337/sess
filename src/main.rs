@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use session_search::{
-    cli, connectors, indexer, model, receipts, redaction, scope, search, sources, storage, tui, usage,
+    cli, connectors, indexer, model, receipts, redaction, scope, search, sources, storage, tui,
+    usage,
 };
 
 use cli::{AgentInfoOutput, Cli, Commands, DEFAULT_MAX_AGE, SearchOutput, StatsOutput};
