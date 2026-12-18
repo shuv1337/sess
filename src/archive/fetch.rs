@@ -9,9 +9,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    time::Duration,
 };
 
 pub const MAX_REQUEST_BYTES: u64 = 4096;
@@ -77,7 +78,25 @@ fn valid_physical(physical: &str, logical: &str) -> bool {
         && rest == logical
 }
 
-fn candidate(root: &Path, physical: &str, expected: &str) -> Result<Option<File>, FetchError> {
+fn open_dir_at(parent: &File, name: &str) -> Option<File> {
+    let name = CString::new(name).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+}
+
+// A mismatch carries the observed digest only when a stable-length read completed.
+fn candidate(
+    root: &Path,
+    host_dir: &File,
+    physical: &str,
+    expected: &str,
+) -> Result<Option<(File, u64)>, Option<String>> {
     let path = root.join(physical);
     // Both checks precede the no-follow open. The same fd is used for both passes.
     if ensure_contained(root, &path).is_err() {
@@ -85,30 +104,15 @@ fn candidate(root: &Path, physical: &str, expected: &str) -> Result<Option<File>
     }
     // Anchor traversal at the open host directory. No component can be swapped
     // to a symlink between the canonical-parent check and the leaf open.
-    let mut dir = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-    {
-        Ok(dir) => dir,
-        Err(_) => return Ok(None),
-    };
+    let mut dir = host_dir.try_clone().map_err(|_| None)?;
     let parts: Vec<_> = physical.split('/').collect();
     for component in &parts[..parts.len() - 1] {
-        let name = CString::new(*component).map_err(|_| FetchError::NotFound)?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+        dir = match open_dir_at(&dir, component) {
+            Some(next) => next,
+            None => return Ok(None),
         };
-        if fd < 0 {
-            return Ok(None);
-        }
-        dir = unsafe { File::from_raw_fd(fd) };
     }
-    let name = CString::new(parts[parts.len() - 1]).map_err(|_| FetchError::NotFound)?;
+    let name = CString::new(parts[parts.len() - 1]).map_err(|_| None)?;
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -120,18 +124,33 @@ fn candidate(root: &Path, physical: &str, expected: &str) -> Result<Option<File>
         return Ok(None);
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let meta = file.metadata().map_err(|_| FetchError::NotFound)?;
+    let meta = file.metadata().map_err(|_| None)?;
     if !meta.is_file() || meta.len() > MAX_FETCH_BYTES {
         return Ok(None);
     }
     let mut hash = Sha256::new();
-    let size = std::io::copy(&mut file, &mut hash).map_err(|_| FetchError::DigestMismatch)?;
-    if size != meta.len() || format!("{:x}", hash.finalize()) != expected {
-        return Err(FetchError::DigestMismatch);
+    let size = std::io::copy(
+        &mut (&mut file).take(meta.len().saturating_add(1)),
+        &mut hash,
+    )
+    .map_err(|_| None)?;
+    if size != meta.len() {
+        return Err(None);
     }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| FetchError::DigestMismatch)?;
-    Ok(Some(file))
+    let actual = format!("{:x}", hash.finalize());
+    if actual != expected {
+        return Err(Some(actual));
+    }
+    if file.metadata().map_err(|_| None)?.len() != size {
+        return Err(None);
+    }
+    if size > MAX_FETCH_BYTES {
+        return Err(None);
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return Err(None);
+    }
+    Ok(Some((file, size)))
 }
 
 pub fn run(
@@ -158,72 +177,97 @@ pub fn run(
     }
     guard.check().map_err(|_| FetchError::Guard)?;
     let root = layout.raw(&req.host);
-    if !root.is_dir() {
-        return Err(FetchError::NotFound);
-    }
-    let raw = layout.nas_root.join("raw");
-    if !std::fs::symlink_metadata(&raw).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        || !std::fs::symlink_metadata(&root)
-            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        || root
-            .canonicalize()
-            .ok()
-            .is_none_or(|p| !p.starts_with(layout.nas_root.canonicalize().unwrap_or_default()))
+    let nas_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&layout.nas_root)
+        .map_err(|_| FetchError::NotFound)?;
+    let raw_dir = open_dir_at(&nas_dir, "raw").ok_or(FetchError::NotFound)?;
+    let host_dir = open_dir_at(&raw_dir, &req.host).ok_or(FetchError::NotFound)?;
+    let device = nas_dir.metadata().map_err(|_| FetchError::NotFound)?.dev();
+    if raw_dir.metadata().map_err(|_| FetchError::NotFound)?.dev() != device
+        || host_dir.metadata().map_err(|_| FetchError::NotFound)?.dev() != device
     {
         return Err(FetchError::NotFound);
     }
     let mut mismatch = false;
+    let mut live_actual = None;
     let mut found = None;
-    match candidate(&root, &req.logical_path, &req.expected_sha256) {
+    match candidate(&root, &host_dir, &req.logical_path, &req.expected_sha256) {
         Ok(v) => found = v,
-        Err(FetchError::DigestMismatch) => mismatch = true,
-        Err(e) => return Err(e),
+        Err(actual) => {
+            mismatch = true;
+            live_actual = actual;
+        }
     }
+    let mut current_live = false;
+    let mut expected_live = false;
+    let mut version_corrupt = false;
     if found.is_none() {
         let db_path = layout.state.join("state/ledger.db");
         if let Ok(db) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            let mut stmt = db.prepare("SELECT physical_rel FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND storage_class IN ('raw_live','raw_versioned')").map_err(|_| FetchError::NotFound)?;
-            let rows = stmt
-                .query_map(
+            // Ledger failures are confined here; a real live mismatch remains visible.
+            let ledger_result = (|| -> rusqlite::Result<()> {
+                db.busy_timeout(Duration::from_millis(5000))?;
+                db.execute_batch("PRAGMA query_only = ON;")?;
+                if let Some(actual) = &live_actual {
+                    current_live = db.query_row("SELECT EXISTS(SELECT 1 FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND physical_rel=?2 AND storage_class='raw_live')", params![req.host, req.logical_path, actual], |r| r.get(0))?;
+                }
+                expected_live = db.query_row("SELECT EXISTS(SELECT 1 FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND physical_rel=?2 AND storage_class='raw_live')", params![req.host, req.logical_path, req.expected_sha256], |r| r.get(0))?;
+                let mut stmt = db.prepare("SELECT physical_rel FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND storage_class IN ('raw_live','raw_versioned')")?;
+                let rows = stmt.query_map(
                     params![req.host, req.logical_path, req.expected_sha256],
                     |r| r.get::<_, String>(0),
-                )
-                .map_err(|_| FetchError::NotFound)?;
-            for row in rows {
-                let physical = row.map_err(|_| FetchError::NotFound)?;
-                if !valid_physical(&physical, &req.logical_path) || physical == req.logical_path {
-                    continue;
-                }
-                match candidate(&root, &physical, &req.expected_sha256) {
-                    Ok(Some(file)) => {
-                        found = Some(file);
-                        break;
+                )?;
+                for row in rows {
+                    let physical = row?;
+                    if !valid_physical(&physical, &req.logical_path) || physical == req.logical_path
+                    {
+                        continue;
                     }
-                    Ok(None) => {}
-                    Err(FetchError::DigestMismatch) => mismatch = true,
-                    Err(e) => return Err(e),
+                    match candidate(&root, &host_dir, &physical, &req.expected_sha256) {
+                        Ok(Some(file)) => {
+                            found = Some(file);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => version_corrupt = true,
+                    }
                 }
+                Ok(())
+            })();
+            if ledger_result.is_err() {
+                current_live = false;
+                expected_live = false;
             }
         }
     }
-    let mut file = found.ok_or(if mismatch {
-        FetchError::DigestMismatch
-    } else {
-        FetchError::NotFound
-    })?;
+    let (mut file, expected_len) = found.ok_or(
+        if version_corrupt || expected_live || (mismatch && !current_live) {
+            FetchError::DigestMismatch
+        } else {
+            FetchError::NotFound
+        },
+    )?;
     // Recount and hash the same inode as bytes are emitted. A concurrent in-place
     // writer can still alter pass 2; callers must verify the received digest.
     let mut hash = Sha256::new();
     let mut count = 0u64;
-    let expected_len = file
+    if file
         .metadata()
         .map_err(|_| FetchError::DigestMismatch)?
-        .len();
+        .len()
+        != expected_len
+    {
+        return Err(FetchError::DigestMismatch);
+    }
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|_| FetchError::DigestMismatch)?;
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(FetchError::DigestMismatch),
+        };
         if n == 0 {
             break;
         }
@@ -239,5 +283,6 @@ pub fn run(
     if count != expected_len || format!("{:x}", hash.finalize()) != req.expected_sha256 {
         return Err(FetchError::DigestMismatch);
     }
+    output.flush().map_err(|_| FetchError::DigestMismatch)?;
     Ok(())
 }
