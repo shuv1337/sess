@@ -1,0 +1,101 @@
+use anyhow::{Result, bail};
+use std::{
+    fs::{self, OpenOptions},
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub trait NasGuard {
+    fn check(&self) -> Result<()>;
+}
+pub struct FakeNasGuard {
+    pub allowed: bool,
+}
+impl NasGuard for FakeNasGuard {
+    fn check(&self) -> Result<()> {
+        if self.allowed {
+            Ok(())
+        } else {
+            bail!("NAS guard rejected")
+        }
+    }
+}
+pub struct FindmntNasGuard {
+    pub mount: PathBuf,
+    pub archive: PathBuf,
+    pub source: String,
+    pub fstype: String,
+    pub marker: String,
+}
+impl NasGuard for FindmntNasGuard {
+    fn check(&self) -> Result<()> {
+        fs::metadata(&self.mount)?;
+        let mount_root = self.mount.canonicalize()?;
+        let archive_root = self.archive.canonicalize()?;
+        if !archive_root.starts_with(&mount_root) || archive_root == mount_root {
+            bail!("NAS archive escapes mount");
+        }
+        if fs::symlink_metadata(&self.archive)?
+            .file_type()
+            .is_symlink()
+        {
+            bail!("NAS archive symlink rejected");
+        }
+        let out = Command::new("/usr/bin/findmnt")
+            .args([
+                "--noheadings",
+                "--raw",
+                "--first-only",
+                "-o",
+                "SOURCE,FSTYPE",
+                "--target",
+            ])
+            .arg(&self.mount)
+            .output()?;
+        if !out.status.success() {
+            bail!("NAS mount check failed");
+        }
+        let output = String::from_utf8(out.stdout)?;
+        let mut fields = output.split_whitespace();
+        if fields.next() != Some(self.source.as_str())
+            || fields.next() != Some(self.fstype.as_str())
+            || fields.next().is_some()
+        {
+            bail!("NAS mount mismatch");
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.archive.join(".archive-marker"))?;
+        if !f.metadata()?.is_file() {
+            bail!("NAS marker not regular");
+        }
+        let mut actual = Vec::new();
+        f.take(256).read_to_end(&mut actual)?;
+        if actual.last() == Some(&b'\n') {
+            actual.pop();
+        }
+        let expected = self.marker.as_bytes();
+        let mut diff = actual.len() ^ expected.len();
+        for (a, b) in actual.iter().zip(expected) {
+            diff |= usize::from(a ^ b);
+        }
+        if diff != 0 {
+            bail!("NAS marker mismatch");
+        }
+        Ok(())
+    }
+}
+impl FindmntNasGuard {
+    pub fn new(mount: &Path, archive: &Path) -> Self {
+        Self {
+            mount: mount.to_owned(),
+            archive: archive.to_owned(),
+            source: "10.0.2.10:/var/nfs/shared/Backups".into(),
+            fstype: "nfs".into(),
+            marker: "sess-archive ef935060-a806-400b-bf7b-17fbc174d6ee".into(),
+        }
+    }
+}
