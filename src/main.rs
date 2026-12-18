@@ -38,16 +38,13 @@ fn maybe_auto_refresh(flags: &GlobalFlags, indexer: &mut Indexer) -> Result<()> 
         indexer.mark_tantivy_docs_current()?;
         return Ok(());
     }
-    if indexer.needs_connector_rescan()? {
+    let rescanned = indexer.needs_connector_rescan()?;
+    if rescanned {
         eprintln!("Connector data model changed. Refreshing source records...");
         indexer.incremental_index()?;
-        return Ok(());
     }
-    if indexer.needs_tantivy_doc_upgrade()? {
-        eprintln!("Search index document format changed. Rebuilding from local data (one-time)...");
-        indexer.rebuild()?;
-    }
-    if flags.no_refresh {
+    upgrade_tantivy_docs(indexer)?;
+    if rescanned || flags.no_refresh {
         return Ok(());
     }
     let max_age = effective_max_age(flags);
@@ -57,6 +54,15 @@ fn maybe_auto_refresh(flags: &GlobalFlags, indexer: &mut Indexer) -> Result<()> 
             max_age
         );
         indexer.incremental_index()?;
+    }
+    Ok(())
+}
+
+/// Rebuild Tantivy from SQLite once when its documents use an older format.
+fn upgrade_tantivy_docs(indexer: &mut Indexer) -> Result<()> {
+    if indexer.needs_tantivy_doc_upgrade()? {
+        eprintln!("Search index document format changed. Rebuilding from local data (one-time)...");
+        indexer.rebuild()?;
     }
     Ok(())
 }
@@ -190,15 +196,17 @@ fn run() -> Result<()> {
 
             let mut semantic_results = Vec::new();
             if let Some(semantic_idx) = indexer.semantic() {
-                let embeddings = indexer.storage().get_all_embeddings()?;
+                let mut embeddings = indexer.storage().get_all_embeddings()?;
+                // Filter before taking the nearest neighbours, so out-of-scope
+                // conversations cannot crowd in-scope ones out of the top 50.
+                if scope_roots.is_some() || host.is_some() {
+                    let allowed = indexer
+                        .storage()
+                        .scoped_conversation_ids(scope_roots.as_deref(), host.as_deref())?;
+                    embeddings.retain(|(id, _)| allowed.contains(id));
+                }
                 if !embeddings.is_empty() {
                     semantic_results = semantic_idx.search(&query, &embeddings, 50)?;
-                    if scope_roots.is_some() || host.is_some() {
-                        let allowed = indexer
-                            .storage()
-                            .scoped_conversation_ids(scope_roots.as_deref(), host.as_deref())?;
-                        semantic_results.retain(|(id, _)| allowed.contains(id));
-                    }
                 }
             }
 
@@ -320,6 +328,9 @@ fn run() -> Result<()> {
                 println!("Running incremental index...");
                 indexer.incremental_index()?
             };
+            if !rebuild {
+                upgrade_tantivy_docs(&mut indexer)?;
+            }
 
             println!(
                 "Indexed {} conversations ({} new, {} updated) with {} messages in {}ms",
@@ -553,41 +564,28 @@ fn run() -> Result<()> {
             default_host,
             json,
         }) => {
-            if let Some(host) = default_host.as_deref() {
-                model::validate_host(host)?;
-            }
             let mut storage = storage::Storage::new(&data_dir.join("sess.db"))?;
-            let archive_on = match archive_mode {
-                Some(toggle) => toggle == cli::Toggle::On,
-                None => storage.archive_mode_enabled()?,
-            };
-            if archive_on && stale_cleanup == Some(cli::Toggle::On) {
-                anyhow::bail!(
-                    "stale_cleanup cannot be turned on while archive_mode is on; an archive index never deletes sessions whose source disappeared"
+            let outcome = storage.apply_config(&storage::sqlite::ConfigUpdate {
+                archive_mode: archive_mode.map(|toggle| toggle == cli::Toggle::On),
+                stale_cleanup: stale_cleanup.map(|toggle| toggle == cli::Toggle::On),
+                default_host: default_host.as_deref(),
+            })?;
+            if outcome.stale_cleanup_forced_off {
+                eprintln!("stale_cleanup turned off because archive_mode is on");
+            }
+            if let Some(host) = default_host.as_deref()
+                && outcome.previous_host != host
+            {
+                eprintln!(
+                    "default_host changed from {} to {host}; relabelled {} conversations",
+                    outcome.previous_host, outcome.relabelled
                 );
             }
-            if let Some(value) = archive_mode {
-                storage.set_meta(storage::sqlite::ARCHIVE_MODE_KEY, value.as_str())?;
-                if value == cli::Toggle::On
-                    && storage.get_meta(indexer::STALE_CLEANUP_KEY)?.as_deref() == Some("on")
-                {
-                    storage.set_meta(indexer::STALE_CLEANUP_KEY, "off")?;
-                    eprintln!("stale_cleanup turned off because archive_mode is on");
-                }
-            }
-            if let Some(value) = stale_cleanup {
-                storage.set_meta(indexer::STALE_CLEANUP_KEY, value.as_str())?;
-            }
-            if let Some(host) = default_host.as_deref() {
-                let previous = storage.default_host()?;
-                let moved = storage.set_default_host(host)?;
-                if previous != host {
-                    // Search documents store each conversation's host.
-                    indexer::invalidate_tantivy_docs(&storage)?;
-                    eprintln!(
-                        "default_host changed from {previous} to {host}; relabelled {moved} conversations"
-                    );
-                }
+            if outcome.relabelled > 0 && data_dir.join("tantivy").exists() {
+                // Search documents store each conversation's host; rebuild
+                // now so `--no-auto-index` searches see the new label.
+                eprintln!("Rebuilding search index for the new host label...");
+                Indexer::new(&data_dir, false)?.rebuild()?;
             }
             let stale = indexer::stale_cleanup_enabled(&storage)?;
             let archive = storage.archive_mode_enabled()?;

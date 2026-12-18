@@ -11,7 +11,7 @@ use crate::redaction::{
     REDACTOR_VERSION, RedactionCounts, RedactionMigrationReport, RedactionMigrationState, Redactor,
 };
 use crate::search::{SemanticIndex, TantivyIndex};
-use crate::storage::sqlite::{MissingSource, StaleDeletionSummary};
+use crate::storage::sqlite::{MissingSource, StaleDeletionSummary, TANTIVY_DOC_VERSION_KEY};
 use crate::storage::{Storage, UpsertOutcome};
 
 pub const REDACTION_MIGRATION_STATE_KEY: &str = "redaction_migration_state";
@@ -45,7 +45,6 @@ pub struct IndexStats {
 /// an empty `workspace` term so project-scoped filters can match them; v3:
 /// every document carries its conversation's `host`).
 const TANTIVY_DOC_VERSION: &str = "3";
-const TANTIVY_DOC_VERSION_KEY: &str = "tantivy_doc_version";
 const SCAN_WATERMARK_SLACK_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,9 +189,12 @@ impl Indexer {
                     &roots,
                     plan.since_ts,
                     &|path| {
-                        storage
-                            .borrow()
-                            .has_source_key_at(&host, &path.to_string_lossy(), last_id)
+                        storage.borrow().has_source_key_at(
+                            &host,
+                            agent,
+                            &path.to_string_lossy(),
+                            last_id,
+                        )
                     },
                     &mut |mut conv| {
                         conv.host.clone_from(&host);
@@ -202,6 +204,7 @@ impl Indexer {
                         if !full
                             && !storage.needs_reindex(
                                 &conv.host,
+                                conv.agent,
                                 &conv.source_key(),
                                 &conv.source_fingerprint,
                             )?
@@ -707,7 +710,7 @@ impl Indexer {
                 scan_since_ts,
                 &|path| {
                     storage.map_or(Ok(false), |storage| {
-                        storage.has_source_key(&host, &path.to_string_lossy())
+                        storage.has_source_key(&host, connector.agent(), &path.to_string_lossy())
                     })
                 },
                 &mut |mut conv| {
@@ -716,11 +719,16 @@ impl Indexer {
                     report.redactions.merge(&redaction.counts);
                     let source_key = conv.source_key();
                     let needs_reindex = storage.map_or(Ok(true), |storage| {
-                        storage.needs_reindex(&conv.host, &source_key, &conv.source_fingerprint)
+                        storage.needs_reindex(
+                            &conv.host,
+                            conv.agent,
+                            &source_key,
+                            &conv.source_fingerprint,
+                        )
                     })?;
                     if needs_reindex {
                         let already_present = storage.map_or(Ok(false), |storage| {
-                            storage.has_source_key(&conv.host, &source_key)
+                            storage.has_source_key(&conv.host, conv.agent, &source_key)
                         })?;
                         if already_present {
                             report.would_update += 1;
@@ -998,11 +1006,6 @@ pub fn stale_cleanup_enabled(storage: &Storage) -> Result<bool> {
         storage.get_meta(STALE_CLEANUP_KEY)?.as_deref() == Some("on")
             && !storage.archive_mode_enabled()?,
     )
-}
-
-/// Force the next run to rebuild every Tantivy document from SQLite.
-pub fn invalidate_tantivy_docs(storage: &Storage) -> Result<()> {
-    storage.delete_meta(TANTIVY_DOC_VERSION_KEY)
 }
 
 /// Read-only preview for `sess redact --migrate --dry-run`.

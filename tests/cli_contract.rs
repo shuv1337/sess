@@ -1156,3 +1156,48 @@ fn cli_archive_mode_disables_and_refuses_stale_cleanup() {
         .assert()
         .failure();
 }
+
+#[test]
+fn cli_default_host_change_is_atomic_and_searchable_at_once() {
+    let path = "/tmp/sess/relabel.jsonl";
+    let (_tmp, data_dir, ids) = seed_hosts(&[
+        ("local", path, "relabel notes", 1_000),
+        ("shuvbot", path, "relabel notes", 2_000),
+    ]);
+    sess_command(&data_dir)
+        .args(["config", "--stale-cleanup", "on"])
+        .assert()
+        .success();
+
+    // Both hosts index the same source: nothing changes, not even archive_mode.
+    let failed = sess_command(&data_dir)
+        .args([
+            "config",
+            "--archive-mode",
+            "on",
+            "--default-host",
+            "shuvbot",
+        ])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&failed.get_output().stderr)
+            .contains("both hosts index the same source")
+    );
+    let config = json_stdout(sess_command(&data_dir).args(["config", "--json"]));
+    assert_eq!(config["archive_mode"], "off");
+    assert_eq!(config["stale_cleanup"], "on");
+    assert_eq!(config["default_host"], "local");
+
+    sess_command(&data_dir)
+        .args(["config", "--default-host", "shuvdev"])
+        .assert()
+        .success();
+    let hits = run_search(&data_dir, &["relabel", "--host", "shuvdev", "--json"]);
+    let hits = hits["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], ids[0]);
+    assert_eq!(hits[0]["host"], "shuvdev");
+    let stale = run_search(&data_dir, &["relabel", "--host", "local", "--json"]);
+    assert_eq!(stale["total_hits"], 0);
+}

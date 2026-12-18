@@ -49,6 +49,48 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ARCHIVE_MODE_KEY: &str = "archive_mode";
 /// Data-dir setting: host label stamped on locally scanned conversations.
 pub const DEFAULT_HOST_KEY: &str = "default_host";
+/// Doc format of the Tantivy documents; removing it forces a rebuild.
+pub const TANTIVY_DOC_VERSION_KEY: &str = "tantivy_doc_version";
+
+/// Existing-row lookup for a source on one host and agent.
+const SOURCE_KEY_LOOKUP_SQL: &str = "SELECT id, source_path, logical_source_key FROM conversations
+     WHERE host = ?1 AND agent = ?2 AND logical_source_key = ?3";
+/// s2code's header thread ID identifies its row on one host.
+const S2CODE_THREAD_LOOKUP_SQL: &str =
+    "SELECT id, source_path, logical_source_key FROM conversations
+     WHERE host = ?1 AND agent = 's2code' AND external_id = ?2
+     ORDER BY id LIMIT 1";
+
+/// Settings `sess config` changes together.
+#[derive(Debug, Default, Clone)]
+pub struct ConfigUpdate<'a> {
+    pub archive_mode: Option<bool>,
+    pub stale_cleanup: Option<bool>,
+    pub default_host: Option<&'a str>,
+}
+
+/// What `Storage::apply_config` changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfigOutcome {
+    /// Stale cleanup was on and archive mode turned it off.
+    pub stale_cleanup_forced_off: bool,
+    /// Default host before the update.
+    pub previous_host: String,
+    /// Conversations relabelled from the previous default host.
+    pub relabelled: usize,
+}
+
+fn archive_mode_on(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?",
+            [ARCHIVE_MODE_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        == Some("on"))
+}
 
 fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     let deadline = Instant::now() + BUSY_TIMEOUT;
@@ -621,31 +663,38 @@ impl Storage {
         }
     }
 
-    /// True if this host already has a row for the source key.
-    pub fn has_source_key(&self, host: &str, source_key: &str) -> Result<bool> {
+    /// True if this host already has a row for the agent's source key.
+    pub fn has_source_key(&self, host: &str, agent: Agent, source_key: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM conversations WHERE {} = ?1 AND {} = ?2)",
+                "SELECT EXISTS(SELECT 1 FROM conversations
+                 WHERE {} = ?1 AND agent = ?2 AND {} = ?3)",
                 self.host_expr(""),
                 self.source_key_expr("")
             ),
-            [host, source_key],
+            [host, agent.slug(), source_key],
             |row| row.get(0),
         )?)
     }
 
     /// Check if a host's conversation needs reindexing.
-    pub fn needs_reindex(&self, host: &str, source_key: &str, fingerprint: &str) -> Result<bool> {
+    pub fn needs_reindex(
+        &self,
+        host: &str,
+        agent: Agent,
+        source_key: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
         let existing: Option<String> = self
             .conn
             .query_row(
                 &format!(
                     "SELECT source_fingerprint FROM conversations
-                     WHERE {} = ?1 AND {} = ?2 ORDER BY id LIMIT 1",
+                     WHERE {} = ?1 AND agent = ?2 AND {} = ?3",
                     self.host_expr(""),
                     self.source_key_expr("")
                 ),
-                [host, source_key],
+                [host, agent.slug(), source_key],
                 |row| row.get(0),
             )
             .optional()?;
@@ -669,15 +718,16 @@ impl Storage {
     pub(crate) fn has_source_key_at(
         &self,
         host: &str,
+        agent: Agent,
         source_key: &str,
         last_id: i64,
     ) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM conversations
-                WHERE host = ?1 AND logical_source_key = ?2 AND id <= ?3
+                WHERE host = ?1 AND agent = ?2 AND logical_source_key = ?3 AND id <= ?4
              )",
-            rusqlite::params![host, source_key, last_id],
+            rusqlite::params![host, agent.slug(), source_key, last_id],
             |row| row.get(0),
         )?)
     }
@@ -724,32 +774,30 @@ impl Storage {
                         .is_some_and(|value| value.eq_ignore_ascii_case("faux"))
             });
 
-        // Check if conversation exists on this host. A source key names one
-        // row per host whichever connector reads it, as source_path did
-        // before v7. s2code's non-empty header thread ID is authoritative
-        // for s2code rows, including duplicate-file conflicts.
-        let existing: Option<(i64, String, String)> = tx
-            .query_row(
-                "SELECT id, source_path, logical_source_key FROM conversations
-                 WHERE host = ?1
-                   AND (logical_source_key = ?2
-                        OR (?3 = 's2code' AND agent = 's2code'
-                            AND ?4 IS NOT NULL AND ?4 != '' AND external_id = ?4))
-                 ORDER BY CASE
-                    WHEN ?3 = 's2code' AND agent = 's2code'
-                         AND ?4 IS NOT NULL AND ?4 != '' AND external_id = ?4 THEN 0
-                    ELSE 1
-                 END, id
-                 LIMIT 1",
-                rusqlite::params![
-                    host,
-                    &source_key,
-                    conv.agent.slug(),
-                    conv.external_id.as_deref()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        // Check if conversation exists under its (host, agent, source key)
+        // identity. s2code's non-empty header thread ID is authoritative for
+        // s2code rows on the same host, including duplicate-file conflicts.
+        // Each lookup is a single index seek.
+        let read_existing = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+        let s2code_thread = conv
+            .external_id
+            .as_deref()
+            .filter(|id| conv.agent == Agent::S2Code && !id.is_empty());
+        let mut existing: Option<(i64, String, String)> = match s2code_thread {
+            Some(thread_id) => tx
+                .query_row(S2CODE_THREAD_LOOKUP_SQL, [host, thread_id], read_existing)
+                .optional()?,
+            None => None,
+        };
+        if existing.is_none() {
+            existing = tx
+                .query_row(
+                    SOURCE_KEY_LOOKUP_SQL,
+                    [host, conv.agent.slug(), &source_key],
+                    read_existing,
+                )
+                .optional()?;
+        }
 
         let (conv_id, inserted, changed) =
             if let Some((id, existing_source_path, existing_source_key)) = existing {
@@ -764,9 +812,9 @@ impl Storage {
                     && tx.query_row(
                         "SELECT EXISTS(
                         SELECT 1 FROM conversations
-                        WHERE host = ? AND logical_source_key = ? AND id != ?
+                        WHERE host = ? AND agent = ? AND logical_source_key = ? AND id != ?
                      )",
-                        rusqlite::params![host, &source_key, id],
+                        rusqlite::params![host, conv.agent.slug(), &source_key, id],
                         |row| row.get(0),
                     )?;
                 let refresh_source = !target_key_occupied
@@ -1014,9 +1062,9 @@ impl Storage {
         // link_kind and scan every provider link before checking the hit IDs.
         // Every join stays on the hit's host: an s2code thread on one host
         // never claims a provider transcript indexed from another host.
-        let mut stmt = self.conn.prepare_cached(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "WITH hits AS MATERIALIZED (
-                SELECT c.id, c.host, c.agent, c.external_id
+                SELECT c.id, {c_host} AS host, c.agent, c.external_id
                 FROM json_each(?1) AS hit
                 CROSS JOIN conversations AS c ON c.id = hit.value
              ),
@@ -1030,7 +1078,7 @@ impl Storage {
                  AND claim.external_id = hit.external_id
                 CROSS JOIN conversations AS owner ON owner.id = claim.conversation_id
                 WHERE hit.agent != 's2code' AND owner.agent = 's2code'
-                  AND owner.host = hit.host
+                  AND {owner_host} = hit.host
                 UNION ALL
                 SELECT id, host, agent, NULL, id FROM hits WHERE agent = 's2code'
              ),
@@ -1044,7 +1092,7 @@ impl Storage {
                                                     AND link.link_kind = ?2
                 WHERE link.agent != 's2code'
                   AND (SELECT COUNT(*) FROM conversations AS provider
-                       WHERE provider.host = owner.owner_host
+                       WHERE {provider_host} = owner.owner_host
                          AND provider.agent = link.agent
                          AND provider.external_id = link.external_id) = 1
                   AND NOT EXISTS (
@@ -1052,13 +1100,13 @@ impl Storage {
                       JOIN conversations AS claimant ON claimant.id = rival.conversation_id
                       WHERE rival.link_kind = link.link_kind AND rival.agent = link.agent
                         AND rival.external_id = link.external_id AND claimant.agent = 's2code'
-                        AND claimant.host = owner.owner_host
+                        AND {claimant_host} = owner.owner_host
                         AND claimant.id != owner.owner_id
                   )
              )
              SELECT hit.id, link.link_kind, link.agent, link.external_id,
                     owner.id, owner.external_id, owner.title, owner.workspace, owner.started_at,
-                    hit.provider_external_id, owner.host
+                    hit.provider_external_id, {owner_host}
              FROM candidates AS hit
              CROSS JOIN conversations AS owner ON owner.id = hit.owner_id
              LEFT JOIN verified_links AS link ON link.conversation_id = owner.id
@@ -1068,7 +1116,11 @@ impl Storage {
                    AND matched.external_id = hit.provider_external_id
              )
              ORDER BY link.agent, link.external_id",
-        )?;
+            c_host = self.host_expr("c."),
+            owner_host = self.host_expr("owner."),
+            provider_host = self.host_expr("provider."),
+            claimant_host = self.host_expr("claimant."),
+        ))?;
         let ids = serde_json::to_string(hit_ids)?;
         let mut rows = stmt.query(rusqlite::params![ids, S2CODE_PROVIDER_LINK_KIND])?;
         while let Some(row) = rows.next()? {
@@ -1149,11 +1201,7 @@ impl Storage {
 
         let logical_source_key =
             (row.logical_source_key != row.source_path).then(|| row.logical_source_key.clone());
-        let source_digests = if self.has_host_columns {
-            self.source_digests(row.id)?
-        } else {
-            Vec::new()
-        };
+        let source_digests = self.source_digests(row.id)?;
 
         Ok(Some(Conversation {
             agent: row.agent,
@@ -1182,6 +1230,9 @@ impl Storage {
 
     /// Content digests recorded for a conversation's source files.
     pub fn source_digests(&self, conversation_id: i64) -> Result<Vec<SourceDigest>> {
+        if !self.has_host_columns {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT logical_path, sha256 FROM conversation_source_digests
              WHERE conversation_id = ? ORDER BY logical_path",
@@ -1225,19 +1276,38 @@ impl Storage {
         }
         let host_expr = self.host_expr("");
         let key_expr = self.source_key_expr("");
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, {host_expr} FROM conversations
-             WHERE (?1 IS NULL OR {host_expr} = ?1)
-               AND ({key_expr} IN (SELECT value FROM json_each(?2))
-                    OR source_path IN (SELECT value FROM json_each(?2)))
-             ORDER BY CASE WHEN {key_expr} IN (SELECT value FROM json_each(?2)) THEN 0 ELSE 1 END,
-                      id"
-        ))?;
         let candidates = serde_json::to_string(source_candidates)?;
-        let rows = stmt.query_map(rusqlite::params![host, candidates], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+        let Some(host) = host else {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT id, {host_expr} FROM conversations
+                 WHERE {key_expr} IN (SELECT value FROM json_each(?1))
+                    OR source_path IN (SELECT value FROM json_each(?1))
+                 ORDER BY CASE WHEN {key_expr} IN (SELECT value FROM json_each(?1))
+                          THEN 0 ELSE 1 END,
+                          id"
+            ))?;
+            let rows = stmt.query_map([&candidates], read)?;
+            return Ok(rows.collect::<Result<Vec<_>, _>>()?);
+        };
+        // One seek per branch: (host, logical_source_key) and
+        // (host, source_path). A row found by both is kept once, by key.
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, {host_expr}, 0 AS rank FROM conversations
+             WHERE {host_expr} = ?1 AND {key_expr} IN (SELECT value FROM json_each(?2))
+             UNION ALL
+             SELECT id, {host_expr}, 1 AS rank FROM conversations
+             WHERE {host_expr} = ?1 AND source_path IN (SELECT value FROM json_each(?2))
+             ORDER BY rank, id"
+        ))?;
+        let rows = stmt
+            .query_map(rusqlite::params![host, candidates], read)?
+            .collect::<Result<Vec<(i64, String)>, _>>()?;
+        let mut seen = HashSet::new();
+        Ok(rows
+            .into_iter()
+            .filter(|(id, _)| seen.insert(*id))
+            .collect())
     }
 
     /// Resolve `sess view --host <host> --source <path>`.
@@ -1271,50 +1341,103 @@ impl Storage {
 
     /// Change the default host, relabelling the rows the previous default
     /// host owned so local rescans keep matching them. Returns how many
-    /// conversations moved. Derived search documents must be rebuilt.
+    /// conversations moved; Tantivy documents are invalidated when any did.
+    #[allow(dead_code, reason = "Used by library consumers and tests")]
     pub fn set_default_host(&mut self, new_host: &str) -> Result<usize> {
-        validate_host(new_host)?;
-        let tx = self.conn.transaction()?;
-        let old_host = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?",
-                [DEFAULT_HOST_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .filter(|host| !host.is_empty())
-            .unwrap_or_else(crate::model::default_host);
-        if old_host == new_host {
-            return Ok(0);
+        Ok(self
+            .apply_config(&ConfigUpdate {
+                default_host: Some(new_host),
+                ..Default::default()
+            })?
+            .relabelled)
+    }
+
+    /// Apply `sess config` changes in one transaction: either every setting
+    /// changes or none does.
+    pub fn apply_config(&mut self, update: &ConfigUpdate<'_>) -> Result<ConfigOutcome> {
+        use crate::indexer::STALE_CLEANUP_KEY;
+
+        if let Some(host) = update.default_host {
+            validate_host(host)?;
         }
-        let moved = tx
-            .execute(
-                "UPDATE conversations SET host = ?1 WHERE host = ?2",
-                [new_host, &old_host],
-            )
-            .map_err(|error| {
-                if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) {
-                    anyhow::anyhow!(
-                        "Cannot relabel host {old_host} as {new_host}: both hosts index the same source"
-                    )
-                } else {
-                    error.into()
-                }
-            })?;
-        tx.execute(
-            "UPDATE conversation_source_digests SET host = ?1 WHERE host = ?2",
-            [new_host, &old_host],
-        )?;
-        tx.execute(
-            "UPDATE OR REPLACE host_scan_state SET host = ?1 WHERE host = ?2",
-            [new_host, &old_host],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            [DEFAULT_HOST_KEY, new_host],
-        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let get = |key: &str| -> Result<Option<String>> {
+            Ok(tx
+                .query_row("SELECT value FROM meta WHERE key = ?", [key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?)
+        };
+        let set = |key: &str, value: &str| -> Result<()> {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                [key, value],
+            )?;
+            Ok(())
+        };
+        let on_off = |enabled: bool| if enabled { "on" } else { "off" };
+
+        let archive_on = match update.archive_mode {
+            Some(enabled) => enabled,
+            None => get(ARCHIVE_MODE_KEY)?.as_deref() == Some("on"),
+        };
+        if archive_on && update.stale_cleanup == Some(true) {
+            anyhow::bail!(
+                "stale_cleanup cannot be turned on while archive_mode is on; an archive index never deletes sessions whose source disappeared"
+            );
+        }
+        let mut outcome = ConfigOutcome {
+            previous_host: get(DEFAULT_HOST_KEY)?
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(crate::model::default_host),
+            ..Default::default()
+        };
+        if let Some(enabled) = update.archive_mode {
+            set(ARCHIVE_MODE_KEY, on_off(enabled))?;
+            if enabled && get(STALE_CLEANUP_KEY)?.as_deref() == Some("on") {
+                set(STALE_CLEANUP_KEY, "off")?;
+                outcome.stale_cleanup_forced_off = true;
+            }
+        }
+        if let Some(enabled) = update.stale_cleanup {
+            set(STALE_CLEANUP_KEY, on_off(enabled))?;
+        }
+        if let Some(new_host) = update.default_host
+            && new_host != outcome.previous_host
+        {
+            let old_host = outcome.previous_host.as_str();
+            outcome.relabelled = tx
+                .execute(
+                    "UPDATE conversations SET host = ?1 WHERE host = ?2",
+                    [new_host, old_host],
+                )
+                .map_err(|error| {
+                    if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) {
+                        anyhow::anyhow!(
+                            "Cannot relabel host {old_host} as {new_host}: both hosts index the same source"
+                        )
+                    } else {
+                        error.into()
+                    }
+                })?;
+            tx.execute(
+                "UPDATE conversation_source_digests SET host = ?1 WHERE host = ?2",
+                [new_host, old_host],
+            )?;
+            tx.execute(
+                "UPDATE OR REPLACE host_scan_state SET host = ?1 WHERE host = ?2",
+                [new_host, old_host],
+            )?;
+            set(DEFAULT_HOST_KEY, new_host)?;
+            if outcome.relabelled > 0 {
+                // Search documents store each conversation's host.
+                tx.execute("DELETE FROM meta WHERE key = ?", [TANTIVY_DOC_VERSION_KEY])?;
+            }
+        }
         tx.commit()?;
-        Ok(moved)
+        Ok(outcome)
     }
 
     /// Get messages for a conversation
@@ -1520,8 +1643,9 @@ impl Storage {
     /// when empty). Coverage and indexed counts use the same restriction.
     pub fn usage_dataset_for_hosts(&self, hosts: &[String]) -> Result<UsageDataset> {
         let hosts = serde_json::to_string(hosts)?;
+        let host = self.host_expr("c.");
         let host_cond =
-            "(json_array_length(?1) = 0 OR c.host IN (SELECT value FROM json_each(?1)))";
+            format!("(json_array_length(?1) = 0 OR {host} IN (SELECT value FROM json_each(?1)))");
         let mut stmt = self.conn.prepare(&format!(
             "SELECT u.conversation_id, c.agent, c.workspace, c.logical_session_id,
                     c.record_kind, c.is_synthetic, u.timestamp, u.interval_start,
@@ -1534,7 +1658,7 @@ impl Storage {
                     u.total_tokens, u.reported_total_tokens, u.component_total_tokens,
                     u.token_semantics, u.actual_cost_usd, u.estimated_cost_usd,
                     u.cost_status, u.cost_source, u.cost_currency, u.pricing_version,
-                    u.idx, c.host
+                    u.idx, {host}
              FROM usage_events u
              JOIN conversations c ON c.id = u.conversation_id
              WHERE {host_cond}
@@ -1784,7 +1908,13 @@ impl Storage {
             return Ok(summary);
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Archive mode may have been enabled since the rows were classified.
+        if archive_mode_on(&tx)? {
+            return Ok(summary);
+        }
         for missing in &to_delete {
             tx.execute("DELETE FROM conversations WHERE id = ?", [missing.id])?;
             summary.deleted_ids.push(missing.id);
@@ -1891,7 +2021,12 @@ impl Storage {
         if moved.is_empty() {
             return Ok(summary);
         }
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if archive_mode_on(&tx)? {
+            return Ok(summary);
+        }
         for row in &moved {
             tx.execute("DELETE FROM conversations WHERE id = ?", [row.id])?;
             summary.deleted_ids.push(row.id);
@@ -2153,11 +2288,6 @@ impl Storage {
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             [key, value],
         )?;
-        Ok(())
-    }
-
-    pub fn delete_meta(&self, key: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM meta WHERE key = ?", [key])?;
         Ok(())
     }
 
@@ -3252,7 +3382,7 @@ mod tests {
 
         // Non-existent path always needs reindex
         let needs = storage
-            .needs_reindex(DEFAULT_HOST, "/new/path", "fp123")
+            .needs_reindex(DEFAULT_HOST, Agent::ClaudeCode, "/new/path", "fp123")
             .unwrap();
         assert!(needs);
     }
@@ -3266,7 +3396,12 @@ mod tests {
         storage.upsert_conversation(&conv).unwrap();
 
         let needs = storage
-            .needs_reindex(DEFAULT_HOST, &conv.source_key(), &conv.source_fingerprint)
+            .needs_reindex(
+                DEFAULT_HOST,
+                conv.agent,
+                &conv.source_key(),
+                &conv.source_fingerprint,
+            )
             .unwrap();
         assert!(!needs);
     }
@@ -3280,7 +3415,12 @@ mod tests {
         storage.upsert_conversation(&conv).unwrap();
 
         let needs = storage
-            .needs_reindex(DEFAULT_HOST, &conv.source_key(), "different_fingerprint")
+            .needs_reindex(
+                DEFAULT_HOST,
+                conv.agent,
+                &conv.source_key(),
+                "different_fingerprint",
+            )
             .unwrap();
         assert!(needs);
     }
@@ -3649,11 +3789,43 @@ mod tests {
         assert_eq!(legacy.get_conversation(2).unwrap().unwrap().host, "local");
         assert!(
             !legacy
-                .needs_reindex("local", "/oc/ses_1", "fp-provider")
+                .needs_reindex("local", Agent::OpenCode, "/oc/ses_1", "fp-provider")
                 .unwrap()
         );
-        assert!(legacy.has_source_key("local", "/oc/ses_1").unwrap());
-        assert!(!legacy.has_source_key("shuvbot", "/oc/ses_1").unwrap());
+        assert!(
+            legacy
+                .has_source_key("local", Agent::OpenCode, "/oc/ses_1")
+                .unwrap()
+        );
+        assert!(
+            !legacy
+                .has_source_key("shuvbot", Agent::OpenCode, "/oc/ses_1")
+                .unwrap()
+        );
+        assert!(legacy.source_digests(2).unwrap().is_empty());
+        let owners = legacy.linked_search_owners(&[2]).unwrap();
+        assert_eq!(
+            (owners[&2].conversation_id, owners[&2].host.as_str()),
+            (1, "local")
+        );
+        let usage = legacy.usage_dataset_for_hosts(&["local".into()]).unwrap();
+        assert_eq!(
+            (usage.events.len(), usage.events[0].host.as_str()),
+            (1, "local")
+        );
+        assert!(
+            legacy
+                .usage_dataset_for_hosts(&["shuvbot".into()])
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert_eq!(
+            legacy
+                .conversation_ids_by_source(Some("local"), &["/oc/ses_1".into()])
+                .unwrap(),
+            [(2, "local".to_string())]
+        );
         drop(legacy);
 
         let storage = Storage::new(temp_file.path()).unwrap();
@@ -3947,16 +4119,24 @@ mod tests {
                 .changed
         );
 
-        assert!(!storage.needs_reindex("shuvdev", path, "abc123").unwrap());
-        assert!(storage.needs_reindex("shuvmbp", path, "abc123").unwrap());
+        assert!(
+            !storage
+                .needs_reindex("shuvdev", Agent::ClaudeCode, path, "abc123")
+                .unwrap()
+        );
         assert!(
             storage
-                .has_source_key_at("shuvbot", path, bot.conversation_id)
+                .needs_reindex("shuvmbp", Agent::ClaudeCode, path, "abc123")
+                .unwrap()
+        );
+        assert!(
+            storage
+                .has_source_key_at("shuvbot", Agent::ClaudeCode, path, bot.conversation_id)
                 .unwrap()
         );
         assert!(
             !storage
-                .has_source_key_at("shuvbot", path, dev.conversation_id)
+                .has_source_key_at("shuvbot", Agent::ClaudeCode, path, dev.conversation_id)
                 .unwrap()
         );
 
@@ -4234,29 +4414,242 @@ mod tests {
         );
     }
 
+    fn query_plan(storage: &Storage, sql: &str, params: &[&str]) -> Vec<String> {
+        storage
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     #[test]
     fn host_scoped_upsert_lookup_uses_an_index() {
         let temp_file = NamedTempFile::new().unwrap();
         let storage = Storage::new(temp_file.path()).unwrap();
-        let plan: Vec<String> = storage
-            .conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id, source_path, logical_source_key FROM conversations
-                 WHERE host = ?1
-                   AND (logical_source_key = ?2
-                        OR (?3 = 's2code' AND agent = 's2code'
-                            AND ?4 IS NOT NULL AND ?4 != '' AND external_id = ?4))",
-            )
-            .unwrap()
-            .query_map(["local", "/x", "codex", ""], |row| row.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let plan = query_plan(&storage, SOURCE_KEY_LOOKUP_SQL, &["local", "codex", "/x"]);
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH conversations USING")
+                    && step.contains("host=? AND agent=? AND logical_source_key=?")),
+            "{plan:?}"
+        );
+        let plan = query_plan(&storage, S2CODE_THREAD_LOOKUP_SQL, &["local", "thread-1"]);
+        assert!(
+            plan.iter().any(|step| step.contains(
+                "idx_conv_host_agent_external_id (host=? AND agent=? AND external_id=?)"
+            )),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn host_scoped_source_resolution_seeks_both_indexes() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let mut keyed = hosted("shuvbot", "/view/a.jsonl");
+        keyed.logical_source_key = Some("home/a.jsonl".into());
+        let keyed = storage.upsert_conversation(&keyed).unwrap().conversation_id;
+        // The keyed row matches both by key and by path; it is listed once.
+        let mut other = hosted("shuvbot", "/view/b.jsonl");
+        other.agent = Agent::Codex;
+        let other = storage.upsert_conversation(&other).unwrap().conversation_id;
+        assert_eq!(
+            storage
+                .conversation_ids_by_source(
+                    Some("shuvbot"),
+                    &[
+                        "/view/b.jsonl".into(),
+                        "home/a.jsonl".into(),
+                        "/view/a.jsonl".into()
+                    ],
+                )
+                .unwrap(),
+            [
+                (keyed, "shuvbot".to_string()),
+                (other, "shuvbot".to_string())
+            ]
+        );
+
+        let plan = query_plan(
+            &storage,
+            "SELECT id, host, 0 AS rank FROM conversations
+             WHERE host = ?1 AND logical_source_key IN (SELECT value FROM json_each(?2))
+             UNION ALL
+             SELECT id, host, 1 AS rank FROM conversations
+             WHERE host = ?1 AND source_path IN (SELECT value FROM json_each(?2))
+             ORDER BY rank, id",
+            &["shuvbot", "[\"/x\"]"],
+        );
         assert!(
             plan.iter()
                 .all(|step| !step.starts_with("SCAN conversations")),
             "{plan:?}"
         );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_conv_host_source_key")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_conv_host_source_path")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn agents_sharing_a_source_key_stay_separate_across_a_relabel() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let path = "/shared/session.jsonl";
+        let mut claude = hosted("local", path);
+        let mut codex = hosted("local", path);
+        codex.agent = Agent::Codex;
+        codex.source_fingerprint = "codex-v1".into();
+        let claude_id = storage
+            .upsert_conversation(&claude)
+            .unwrap()
+            .conversation_id;
+        let codex_id = storage.upsert_conversation(&codex).unwrap().conversation_id;
+        assert_ne!(claude_id, codex_id);
+        assert!(
+            !storage
+                .needs_reindex("local", Agent::Codex, path, "codex-v1")
+                .unwrap()
+        );
+        assert!(
+            storage
+                .needs_reindex("local", Agent::ClaudeCode, path, "codex-v1")
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .has_source_key("local", Agent::OpenCode, path)
+                .unwrap()
+        );
+
+        assert_eq!(storage.set_default_host("shuvdev").unwrap(), 2);
+        claude.host = "shuvdev".into();
+        codex.host = "shuvdev".into();
+        codex.source_fingerprint = "codex-v2".into();
+        codex.messages[0].content = "codex only".into();
+        let outcome = storage.upsert_conversation(&codex).unwrap();
+        assert_eq!((outcome.conversation_id, outcome.changed), (codex_id, true));
+        assert!(!storage.upsert_conversation(&claude).unwrap().changed);
+        assert!(
+            storage
+                .has_source_key_at("shuvdev", Agent::ClaudeCode, path, claude_id)
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .has_source_key_at("shuvdev", Agent::Codex, path, claude_id)
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .get_conversation(claude_id)
+                .unwrap()
+                .unwrap()
+                .messages[0]
+                .content,
+            "Hello"
+        );
+        assert_eq!(storage.stats().unwrap().total_conversations, 2);
+    }
+
+    #[test]
+    fn a_failed_config_update_changes_nothing() {
+        use crate::indexer::STALE_CLEANUP_KEY;
+
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        storage
+            .upsert_conversation(&hosted("local", "/s1.jsonl"))
+            .unwrap();
+        storage
+            .upsert_conversation(&hosted("shuvbot", "/s1.jsonl"))
+            .unwrap();
+        storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        storage.set_meta(TANTIVY_DOC_VERSION_KEY, "3").unwrap();
+
+        let error = storage
+            .apply_config(&ConfigUpdate {
+                archive_mode: Some(true),
+                default_host: Some("shuvbot"),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("both hosts index the same source"));
+        assert!(!storage.archive_mode_enabled().unwrap());
+        assert_eq!(
+            storage.get_meta(STALE_CLEANUP_KEY).unwrap().as_deref(),
+            Some("on")
+        );
+        assert_eq!(storage.default_host().unwrap(), "local");
+        assert_eq!(
+            storage
+                .get_meta(TANTIVY_DOC_VERSION_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+
+        let outcome = storage
+            .apply_config(&ConfigUpdate {
+                archive_mode: Some(true),
+                default_host: Some("shuvdev"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ConfigOutcome {
+                stale_cleanup_forced_off: true,
+                previous_host: "local".into(),
+                relabelled: 1,
+            }
+        );
+        assert_eq!(
+            storage.get_meta(STALE_CLEANUP_KEY).unwrap().as_deref(),
+            Some("off")
+        );
+        assert_eq!(storage.get_meta(TANTIVY_DOC_VERSION_KEY).unwrap(), None);
+        assert!(
+            storage
+                .apply_config(&ConfigUpdate {
+                    stale_cleanup: Some(true),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deletion_rechecks_archive_mode_in_its_transaction() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut storage = Storage::new(temp_file.path()).unwrap();
+        let id = storage
+            .upsert_conversation(&hosted("local", "/missing/s1.jsonl"))
+            .unwrap()
+            .conversation_id;
+        let writer = Connection::open(temp_file.path()).unwrap();
+        // Archive mode turns on after the rows were classified as missing.
+        let summary = storage
+            .delete_missing_sources_with("local", &HashSet::from([Agent::ClaudeCode]), |_, _| {
+                writer
+                    .execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, 'on')",
+                        [ARCHIVE_MODE_KEY],
+                    )
+                    .unwrap();
+                Ok(false)
+            })
+            .unwrap();
+        assert!(summary.deleted_ids.is_empty());
+        assert!(storage.get_conversation(id).unwrap().is_some());
     }
 }

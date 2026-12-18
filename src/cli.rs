@@ -578,15 +578,6 @@ pub enum Toggle {
     Off,
 }
 
-impl Toggle {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Toggle::On => "on",
-            Toggle::Off => "off",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
