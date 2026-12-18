@@ -116,9 +116,10 @@ case "$LOCK_MODE" in
     ;;
   mkdir)
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      if mkdir_lock_is_stale; then
+      # Claim a stale lock by renaming it, so two runs cannot both remove it.
+      if mkdir_lock_is_stale && mv "$LOCK_DIR" "$LOCK_DIR.stale.$$" 2>/dev/null; then
         log "removing stale lock $LOCK_DIR"
-        rm -rf "$LOCK_DIR"
+        rm -rf "$LOCK_DIR.stale.$$"
         mkdir "$LOCK_DIR" 2>/dev/null || { log "another run holds the lock; skipping"; exit 0; }
       else
         log "another run holds the lock; skipping"
@@ -194,8 +195,10 @@ def plan(env):
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
     full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
+    prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
 
     degraded = []
+    incomplete = False
     extra_roots = {}  # (id, agent) -> entry
     links = {}  # stage-relative link -> absolute target
     if home:
@@ -210,24 +213,36 @@ def plan(env):
             continue
         if not agent.get("complete", False):
             degraded.append("incomplete inventory for %s: %s" % (name, agent.get("error") or "not every root was enumerated"))
+            incomplete = True
+            # Keep what the hub last learned about this agent's roots.
+            for entry in prior_roots:
+                if entry.get("agent") == name:
+                    extra_roots[(entry.get("id"), name)] = entry
             continue
         origins = {o["path"]: o.get("origin") for o in agent.get("root_origins", [])}
-        outside = sorted(
-            {r for r in agent.get("roots", []) if os.path.isabs(r) and not (home and under(r, home))},
-            key=len,
-        )
-        # Nested outside roots share their outermost root's ext/<id> tree.
-        outer = {}
+        roots = [r for r in agent.get("roots", []) if os.path.isabs(r)]
+        outside = sorted({r for r in roots if not (home and under(r, home))}, key=len)
+        # Nested outside roots share their outermost root's ext/<id> tree. A
+        # file-valued root (e.g. OPENCODE_DB) lives at ext/<id>/<file name>.
+        outer, base = {}, {}
         for r in outside:
             parent = next((o for o in outside if o != r and under(r, o)), None)
-            outer[r] = parent or r
-            rid = root_id(r)
-            top = outer[r]
-            view_rel = "ext/" + root_id(top) + ("/" + os.path.relpath(r, top) if r != top else "")
-            extra_roots[(rid, name)] = {
-                "id": rid, "agent": name, "origin": origins.get(r),
+            top = outer[r] = parent or r
+            base[top] = os.path.dirname(top) if os.path.isfile(top) else top
+            rel = os.path.relpath(r, base[top])
+            view_rel = "ext/" + root_id(top) + ("" if rel == "." else "/" + rel)
+            extra_roots[(root_id(r), name)] = {
+                "id": root_id(r), "agent": name, "origin": origins.get(r),
                 "sender_path": r, "view_rel": view_rel,
             }
+        # Roots under $HOME that the hub cannot find on its own.
+        for r in roots:
+            if home and under(r, home) and origins.get(r, "default") != "default":
+                rel = os.path.relpath(r, home)
+                extra_roots[(root_id(r), name)] = {
+                    "id": root_id(r), "agent": name, "origin": origins.get(r),
+                    "sender_path": r, "view_rel": "home" + ("" if rel == "." else "/" + rel),
+                }
         for src in agent.get("sources", []):
             path = src["path"]
             if path in seen:
@@ -240,13 +255,13 @@ def plan(env):
             if src.get("home_relative") is not None:
                 rel = "home/" + src["home_relative"]
             else:
-                root = next((r for r in outside if under(path, r) and r != path), None)
+                root = next((r for r in outside if under(path, r)), None)
                 if root is None:
                     degraded.append("%s is outside $HOME and every %s root; not pushed" % (path, name))
                     continue
                 top = outer[root]
-                links["ext/" + root_id(top)] = top
-                rel = "ext/" + root_id(top) + "/" + os.path.relpath(path, top)
+                links["ext/" + root_id(top)] = base[top]
+                rel = "ext/" + root_id(top) + "/" + os.path.relpath(path, base[top])
             if not safe_rel(rel):
                 degraded.append("unsafe archive path %r; not pushed" % rel)
                 continue
@@ -263,9 +278,14 @@ def plan(env):
                 ):
                     sqlites.append((path, rel, effective))
                 continue
-            stamp = [int(src.get("size") or 0), int(src.get("mtime_ms") or 0)]
-            if full or files_state.get(path) != stamp:
+            # The destination is part of the stamp, so a root remap re-sends.
+            stamp = [int(src.get("size") or 0), int(src.get("mtime_ms") or 0), rel]
+            changed = files_state.get(path) != stamp
+            if full or changed:
                 files.append((path, rel, stamp))
+            if changed:
+                # A full sweep re-checks unchanged files too; only new bytes
+                # count against SESS_PUSH_MAX_BATCH_BYTES.
                 batch_bytes += stamp[0]
 
     roots = {
@@ -296,8 +316,11 @@ def plan(env):
         for path, rel, effective in sqlites:
             for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective)):
                 f.write(field.encode("utf-8", "surrogateescape") + b"\0")
+    # An incomplete inventory is not evidence that files are gone or that a
+    # full sweep covered everything.
     save(os.path.join(work, "pending-files.json"), {
-        "full": full,
+        "full": full and not incomplete,
+        "prune": not incomplete,
         "inventory": sorted(seen),
         "files": {path: stamp for path, _, stamp in files},
     })
@@ -329,8 +352,9 @@ def commit_files(env):
     pending = load(os.path.join(work, "pending-files.json"), None)
     path = os.path.join(state_dir, "files-state.json")
     state = load(path, {})
-    keep = set(pending["inventory"])
-    state = {k: v for k, v in state.items() if k in keep}
+    if pending["prune"]:
+        keep = set(pending["inventory"])
+        state = {k: v for k, v in state.items() if k in keep}
     state.update(pending["files"])
     save(path, state)
     with open(os.path.join(work, "stage", ".sess-meta", "roots.json")) as f:
@@ -395,14 +419,21 @@ fi
 STATUS=0
 
 # --- transcript files -------------------------------------------------------
-# Never add --delete*, --append*, -a, -l/--links or --inplace: the hub keeps
-# every byte it has ever received, and the receiver refuses those options.
+# Never add --delete*, --append*, -a, -l/--links, --inplace or
+# --itemize-changes (it sends --log-format to the hub): the hub keeps every
+# byte it has ever received, and the receiver refuses those options.
+# rsync splits -e on whitespace; quote only when needed, since some rsync
+# builds (macOS openrsync) do not strip quotes.
+case "$RSH" in
+  *[[:space:]]*) RSH_ARG="'$RSH'" ;;
+  *) RSH_ARG=$RSH ;;
+esac
 if [ "$ENTRIES" -gt 0 ]; then
   planner set-backup-ts "$TS"
-  if "$RSYNC_BIN" -rt --checksum --no-links --no-implied-dirs --itemize-changes \
+  if "$RSYNC_BIN" -rt --checksum --no-links --no-implied-dirs \
       --from0 --files-from="$WORK/files.list" \
       --backup --backup-dir="versions/$TS" \
-      -e "'$RSH'" \
+      -e "$RSH_ARG" \
       "$WORK/stage/" "$DEST_HOST:."; then
     planner commit-files
     log "pushed $FILES files (backup dir versions/$TS)"

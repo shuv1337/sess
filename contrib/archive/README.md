@@ -33,7 +33,7 @@ Needs bash 3.2 or later, `python3` (standard library only), `rsync`, and
 | `SESS_PUSH_RECEIVE_BIN` | `sess-archive-receive` | receiver for local mode (`--local-rsh HOST`) |
 | `SESS_PUSH_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/sess-push` | lock and push state |
 | `SESS_PUSH_LOCK_MODE` | `auto` | `flock` where available, else an atomic `mkdir` lock |
-| `SESS_PUSH_MAX_BATCH_BYTES` | unset | refuse a transcript batch larger than this; leave unset for the first seed |
+| `SESS_PUSH_MAX_BATCH_BYTES` | unset | refuse a run whose new or changed transcript bytes exceed this (unchanged files re-checked by a full pass do not count); leave unset for the first seed |
 | `SESS_PUSH_FULL_INTERVAL` | `86400` | seconds between passes that re-check every file with `--checksum` |
 | `SESS_PUSH_SQLITE_INTERVAL` | `3600` | re-push an unchanged SQLite store after this many seconds |
 | `SESS_BIN`, `RSYNC_BIN`, `SQLITE3_RSYNC_BIN`, `PYTHON3_BIN` | on `PATH` | tool overrides |
@@ -54,9 +54,10 @@ Each run:
    (`sess-roots.v1`) describing them.
 5. Sends files whose size or mtime changed since the last successful push (or
    all of them once per `SESS_PUSH_FULL_INTERVAL`) with
-   `rsync -rt --checksum --no-links --no-implied-dirs --itemize-changes --from0
+   `rsync -rt --checksum --no-links --no-implied-dirs --from0
    --files-from=LIST --backup --backup-dir=versions/<UTC timestamp>`. It never
-   uses `--delete*`, `--append*`, `-a`, `-l`/`--links` or `--inplace`. Backup
+   uses `--delete*`, `--append*`, `-a`, `-l`/`--links`, `--inplace` or
+   `--itemize-changes` (which would send `--log-format` to the hub). Backup
    directory names strictly increase, even within one second.
 6. Pushes each SQLite store whose DB or `-wal` mtime changed, or that has not
    been pushed for `SESS_PUSH_SQLITE_INTERVAL`, with `sqlite3_rsync`. A store's
@@ -79,8 +80,11 @@ problem left data unpushed).
 5. `borg prune --keep-hourly=168 --keep-daily=90 --keep-weekly=-1 REPO`.
 
 The temp directory is removed on every exit. `SESS_SQLITE_BORG_REPO` defaults to
-`/mnt/nas/Backups/sess-archive/sqlite-borg`; the script refuses any repository
-under `Backups/borg`, which holds the host's own system backups.
+`$SESS_ARCHIVE_NAS_MOUNT/sess-archive/sqlite-borg` (mount default
+`/mnt/nas/Backups`). The script refuses a repository that is not inside
+`$SESS_ARCHIVE_NAS_MOUNT/sess-archive`, before and after resolving symlinks, so
+it can never write to the host's system Borg repository. `sqlite3` runs with
+`-init /dev/null`, so a `.sqliterc` cannot change `quick_check` output.
 
 ## Tests
 

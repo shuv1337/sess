@@ -8,8 +8,9 @@ Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
 [Service]
 Type=oneshot
 # BORG_PASSCOMMAND, SESS_SQLITE_BORG_REPO, SESS_ARCHIVE_EXPECTED_MARKER, ...
-EnvironmentFile=%h/.config/sess-archive/hub.env
+# Defaults first; the environment file overrides them.
 Environment=SESS_ARCHIVE_RECEIVE_BIN=%h/.cargo/bin/sess-archive-receive
+EnvironmentFile=%h/.config/sess-archive/hub.env
 ExecStart=%h/.local/bin/sess-sqlite-backup
 Nice=10
 IOSchedulingClass=idle

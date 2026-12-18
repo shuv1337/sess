@@ -338,13 +338,15 @@ fn push_keeps_key_named_project_dirs_and_drops_hermes_and_secret_basenames() {
         source(&outside, &home, "file", 1, None),
     ];
     sources.extend(secrets.iter().map(|p| source(p, &home, "file", 1, None)));
+    let mut claude = agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude/projects"), outside_root]),
+        sources,
+    );
+    claude["root_origins"][0]["origin"] = json!("default");
     env.set_inventory(json!([
-        agent(
-            "claude_code",
-            true,
-            json!([home.join(".claude/projects"), outside_root]),
-            sources
-        ),
+        claude,
         // The stub ignores --exclude-agent, so this also proves the script's
         // own Hermes filter.
         agent(
@@ -390,14 +392,7 @@ fn push_keeps_key_named_project_dirs_and_drops_hermes_and_secret_basenames() {
     );
 
     let args = env.rsync_args(0);
-    for flag in [
-        "-rt",
-        "--checksum",
-        "--no-links",
-        "--itemize-changes",
-        "--from0",
-        "--backup",
-    ] {
+    for flag in ["-rt", "--checksum", "--no-links", "--from0", "--backup"] {
         assert!(
             args.iter().any(|arg| arg == flag),
             "missing {flag}: {args:?}"
@@ -407,6 +402,8 @@ fn push_keeps_key_named_project_dirs_and_drops_hermes_and_secret_basenames() {
         assert!(
             !arg.starts_with("--delete")
                 && !arg.starts_with("--append")
+                && !arg.starts_with("--itemize")
+                && !arg.starts_with("--log-format")
                 && !arg.starts_with("--inplace")
                 && arg != "--links"
                 && !(arg.starts_with('-')
@@ -422,10 +419,13 @@ fn push_keeps_key_named_project_dirs_and_drops_hermes_and_secret_basenames() {
     );
     assert_eq!(args.last().unwrap(), "testhost:.");
     let rsh = args.iter().position(|arg| arg == "-e").unwrap();
-    assert_eq!(
-        args[rsh + 1],
-        format!("'{}'", contrib("sess-push-rsh").display())
-    );
+    let wrapper = contrib("sess-push-rsh").display().to_string();
+    if wrapper.contains(char::is_whitespace) {
+        assert_eq!(args[rsh + 1], format!("'{wrapper}'"));
+    } else {
+        // openrsync on macOS does not strip quotes, so plain paths stay bare.
+        assert_eq!(args[rsh + 1], wrapper);
+    }
 
     // Unchanged inventory: nothing to send.
     let output = env.run(&[]);
@@ -511,6 +511,194 @@ fn incomplete_inventory_exits_degraded_after_pushing_complete_agents() {
         env.rsync_list(0),
         [".sess-meta/roots.json", "home/.claude/projects/p/a.jsonl"]
     );
+}
+
+fn meta(env: &PushEnv) -> Value {
+    serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap()
+}
+
+fn files_state(env: &PushEnv) -> Value {
+    serde_json::from_str(&read(&env.state().join("files-state.json"))).unwrap()
+}
+
+#[test]
+fn batch_cap_counts_only_changed_bytes_during_a_full_sweep() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let a = env.file(".codex/sessions/a.jsonl", "0123456789");
+    let b = env.file(".codex/sessions/b.jsonl", "0123456789");
+    let set = |a_mtime: i64| {
+        env.set_inventory(json!([agent(
+            "codex",
+            true,
+            json!([home.join(".codex")]),
+            vec![
+                source(&a, &home, "file", a_mtime, None),
+                source(&b, &home, "file", 1, None)
+            ]
+        )]));
+    };
+    set(1);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Every run is a full sweep, and the 20-byte corpus is over the cap, but
+    // nothing changed, so the sweep proceeds and records its time.
+    let sweep = [
+        ("SESS_PUSH_FULL_INTERVAL", "0"),
+        ("SESS_PUSH_MAX_BATCH_BYTES", "15"),
+    ];
+    let before = meta(&env)["last_full_at"].clone();
+    std::thread::sleep(Duration::from_millis(1100));
+    let output = env.run(&sweep);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        env.rsync_list(1).len(),
+        3,
+        "full sweep re-checks both files"
+    );
+    assert_ne!(meta(&env)["last_full_at"], before, "sweep is not wedged");
+
+    set(2);
+    let output = env.run(&sweep);
+    assert!(
+        output.status.success(),
+        "10 changed bytes fit: {}",
+        stderr(&output)
+    );
+    set(3);
+    let output = env.run(&[
+        ("SESS_PUSH_FULL_INTERVAL", "0"),
+        ("SESS_PUSH_MAX_BATCH_BYTES", "5"),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+#[test]
+fn push_registers_custom_home_roots_and_file_valued_roots() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let codex_root = home.join("alt-codex");
+    let rollout = env.file("alt-codex/sessions/r.jsonl", "{}\n");
+    let claude = env.file(".claude/projects/p/a.jsonl", "{}\n");
+    let db = env.root().join("srv/opencode.db");
+    write(&db, "db");
+    let mut claude_agent = agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude")]),
+        vec![source(&claude, &home, "file", 1, None)],
+    );
+    claude_agent["root_origins"][0]["origin"] = json!("default");
+    env.set_inventory(json!([
+        claude_agent,
+        agent(
+            "codex",
+            true,
+            json!([&codex_root]),
+            vec![source(&rollout, &home, "file", 1, None)]
+        ),
+        agent(
+            "opencode",
+            true,
+            json!([&db]),
+            vec![source(&db, &home, "sqlite", 1, Some(2))]
+        ),
+    ]));
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let roots: Value = serde_json::from_str(&read(&env.log().join("roots.json.0"))).unwrap();
+    let extra = roots["extra_roots"].as_array().unwrap();
+    assert_eq!(extra.len(), 2, "default roots are not registered: {roots}");
+    let by_agent = |name: &str| extra.iter().find(|e| e["agent"] == name).unwrap();
+    assert_eq!(by_agent("codex")["view_rel"], "home/alt-codex");
+    assert_eq!(by_agent("codex")["sender_path"], json!(codex_root));
+    let opencode = by_agent("opencode");
+    let id = opencode["id"].as_str().unwrap();
+    assert_eq!(opencode["sender_path"], json!(db));
+    assert_eq!(opencode["view_rel"], format!("ext/{id}/opencode.db"));
+    assert!(
+        env.sqlite_calls()[0].ends_with(&format!("|opencode.db|testhost:ext/{id}/opencode.db")),
+        "{:?}",
+        env.sqlite_calls()
+    );
+}
+
+#[test]
+fn incomplete_inventory_keeps_roots_file_state_and_full_sweep_time() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let outside_root = env.root().join("work/claude");
+    let outside = outside_root.join("o.jsonl");
+    write(&outside, "{}\n");
+    let codex = env.file(".codex/sessions/r.jsonl", "{}\n");
+    let claude = |complete: bool| {
+        agent(
+            "claude_code",
+            complete,
+            json!([&outside_root]),
+            if complete {
+                vec![source(&outside, &home, "file", 1, None)]
+            } else {
+                vec![]
+            },
+        )
+    };
+    let codex_agent = |mtime: i64| {
+        agent(
+            "codex",
+            true,
+            json!([home.join(".codex")]),
+            vec![source(&codex, &home, "file", mtime, None)],
+        )
+    };
+    env.set_inventory(json!([claude(true), codex_agent(1)]));
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first: Value = serde_json::from_str(&read(&env.log().join("roots.json.0"))).unwrap();
+    let full_at = meta(&env)["last_full_at"].clone();
+    let key = outside.to_str().unwrap();
+    assert!(files_state(&env).get(key).is_some());
+
+    std::thread::sleep(Duration::from_millis(1100));
+    env.set_inventory(json!([claude(false), codex_agent(2)]));
+    let output = env.run(&[("SESS_PUSH_FULL_INTERVAL", "0")]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let second: Value = serde_json::from_str(&read(&env.log().join("roots.json.1"))).unwrap();
+    assert_eq!(second["extra_roots"], first["extra_roots"]);
+    assert!(
+        files_state(&env).get(key).is_some(),
+        "an incomplete agent's files are not pruned"
+    );
+    assert_eq!(meta(&env)["last_full_at"], full_at);
+}
+
+#[test]
+fn remapped_destination_re_sends_an_unchanged_file() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let outer = env.root().join("work");
+    let inner = outer.join("claude");
+    let file = inner.join("o.jsonl");
+    write(&file, "{}\n");
+    let set = |roots: Value| {
+        env.set_inventory(json!([agent(
+            "claude_code",
+            true,
+            roots,
+            vec![source(&file, &home, "file", 1, None)]
+        )]));
+    };
+    set(json!([&inner]));
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    set(json!([&inner, &outer]));
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2, "same size and mtime, new destination");
+    let rel = &env.rsync_list(1)[1];
+    assert!(rel.ends_with("/claude/o.jsonl"), "{rel}");
 }
 
 fn assert_overlapping_runs_skip(lock_mode: &str) {
@@ -694,7 +882,7 @@ fn push_round_trips_through_real_rsync_and_sqlite3_rsync() {
     }
     let dest = env.root().join("hub");
     fs::create_dir_all(&dest).unwrap();
-    let fake_ssh = env.bin().join("fake-ssh");
+    let fake_ssh = env.root().join("ssh dir/fake-ssh");
     write_exe(
         &fake_ssh,
         &format!(
@@ -806,6 +994,7 @@ exit "${BORG_EXIT:-0}"
         );
         fs::create_dir_all(env.root().join("log")).unwrap();
         fs::create_dir_all(env.tmp()).unwrap();
+        fs::create_dir_all(env.repo()).unwrap();
         env
     }
 
@@ -851,6 +1040,7 @@ exit "${BORG_EXIT:-0}"
             )
             .env("STUB_LOG", self.root().join("log"))
             .env("SESS_ARCHIVE_STATE_DIR", self.state())
+            .env("SESS_ARCHIVE_NAS_MOUNT", self.root().join("nas"))
             .env("SESS_SQLITE_BORG_REPO", self.repo());
         for (key, value) in extra {
             command.env(key, value);
@@ -898,7 +1088,21 @@ fn sqlite_backup_copies_checks_archives_prunes_and_cleans_up() {
     let env = BackupEnv::new();
     env.replica("shuvbot", "home/.local/share/opencode/opencode.db");
     env.replica("shuvmbp", "home/.cursor/store.db");
-    let output = env.run(&[]);
+    // An operator's sqliterc must not change what quick_check prints.
+    let rc = env.root().join("rc");
+    write(&rc.join(".sqliterc"), ".headers on\n");
+    write(&rc.join(".config/sqlite3/sqliterc"), ".headers on\n");
+    write(&rc.join("xdg/sqlite3/sqliterc"), ".headers on\n");
+    // Reached through a symlinked mount, borg still gets the resolved path.
+    let mount_link = env.root().join("nas-link");
+    std::os::unix::fs::symlink(env.root().join("nas"), &mount_link).unwrap();
+    let repo_via_link = mount_link.join("sess-archive/sqlite-borg");
+    let output = env.run(&[
+        ("HOME", rc.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", rc.join("xdg").to_str().unwrap()),
+        ("SESS_ARCHIVE_NAS_MOUNT", mount_link.to_str().unwrap()),
+        ("SESS_SQLITE_BORG_REPO", repo_via_link.to_str().unwrap()),
+    ]);
     assert!(output.status.success(), "{}", stderr(&output));
 
     assert_eq!(
@@ -916,7 +1120,7 @@ fn sqlite_backup_copies_checks_archives_prunes_and_cleans_up() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     let (create_dir, create) = calls[0].split_once('|').unwrap();
     assert!(Path::new(create_dir).starts_with(env.tmp()), "{create_dir}");
-    let repo = env.repo().display().to_string();
+    let repo = fs::canonicalize(env.repo()).unwrap().display().to_string();
     let prefix = format!("create --stats --compression zstd,3 {repo}::sqlite-");
     assert!(
         create.starts_with(&prefix) && create.ends_with(" ."),
@@ -940,7 +1144,8 @@ fn sqlite_backup_aborts_on_failed_quick_check_or_borg_and_cleans_up() {
     write_exe(
         &env.bin().join("sqlite3"),
         r#"#!/bin/sh
-case "$2" in "PRAGMA quick_check;") echo "*** in database main ***"; exit 0 ;; esac
+for last; do :; done
+case "$last" in "PRAGMA quick_check;") echo "*** in database main ***"; exit 0 ;; esac
 exec env PATH=/usr/bin:/bin:/usr/local/bin sqlite3 "$@"
 "#,
     );
@@ -988,9 +1193,34 @@ fn sqlite_backup_waits_for_the_host_receiver_lock() {
 }
 
 #[test]
-fn sqlite_backup_refuses_the_system_borg_repository() {
+fn sqlite_backup_refuses_repositories_outside_the_archive_root() {
     let env = BackupEnv::new();
-    let output = env.run(&[("SESS_SQLITE_BORG_REPO", "/mnt/nas/Backups/borg/archlinux")]);
+    let nas = env.root().join("nas");
+    for repo in [
+        "/mnt/nas/Backups/borg/archlinux".to_owned(),
+        "relative/sqlite-borg".to_owned(),
+        format!("{}/sess-archive/../borg", nas.display()),
+        format!("{}/sess-archive", nas.display()),
+    ] {
+        let output = env.run(&[("SESS_SQLITE_BORG_REPO", &repo)]);
+        assert_eq!(output.status.code(), Some(2), "{repo}: {}", stderr(&output));
+    }
+    assert!(
+        env.log("receive.calls").is_empty(),
+        "refused before the guard"
+    );
+
+    // Lexically inside, but a symlink that resolves elsewhere.
+    let elsewhere = env.root().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let escape = nas.join("sess-archive/escape");
+    std::os::unix::fs::symlink(&elsewhere, &escape).unwrap();
+    let output = env.run(&[("SESS_SQLITE_BORG_REPO", escape.to_str().unwrap())]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(env.log("receive.calls").is_empty());
+    assert!(
+        stderr(&output).contains("resolves to"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(env.log("borg.calls").is_empty());
 }
