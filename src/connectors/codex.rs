@@ -18,7 +18,7 @@ use crate::model::{
     parse_timestamp, source_fingerprint,
 };
 
-const CODEX_PARSER_REVISION: &str = "11";
+const CODEX_PARSER_REVISION: &str = "12";
 
 /// Per-turn fallback text. External-runtime rollouts (e.g. Pi reviewers driven
 /// through Codex) carry no `response_item` messages: the prompt survives only
@@ -469,26 +469,52 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
     let mut usage_forwarded_by_pi = false;
     let mut turn = TurnFallback::default();
 
-    for (line_num, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| {
+    let mut reader = reader;
+    let mut raw_line = Vec::new();
+    let mut line_num = 0usize;
+    let mut skipped_lines = 0usize;
+    let mut first_parse_error: Option<(usize, String)> = None;
+
+    loop {
+        raw_line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut raw_line).with_context(|| {
             format!(
                 "Failed to read line {} from {}",
                 line_num + 1,
                 path.display()
             )
         })?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_num += 1;
 
+        // A crash or power loss mid-write can leave NUL bytes or invalid
+        // UTF-8 in one line while the rest of the rollout stays valid. Skip
+        // malformed lines so the remaining messages (and the receipt cursor)
+        // still make progress instead of failing the entire file forever.
+        let line = String::from_utf8_lossy(&raw_line);
         if line.trim().is_empty() {
             continue;
         }
 
-        let value: Value = serde_json::from_str(&line).with_context(|| {
-            format!(
-                "Failed to parse JSON on line {} of {}",
-                line_num + 1,
-                path.display()
-            )
-        })?;
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(error) => {
+                skipped_lines += 1;
+                if first_parse_error.is_none() {
+                    first_parse_error = Some((line_num, error.to_string()));
+                }
+                tracing::debug!(
+                    agent = Agent::Codex.slug(),
+                    source_path = %path.display(),
+                    line = line_num,
+                    error = %error,
+                    "Skipping malformed JSON line in Codex rollout"
+                );
+                continue;
+            }
+        };
 
         let entry_type = value.get("type").and_then(|v| v.as_str());
 
@@ -748,6 +774,17 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
                 // Unknown type, skip
             }
         }
+    }
+
+    if let Some((first_line, first_error)) = first_parse_error {
+        tracing::warn!(
+            agent = Agent::Codex.slug(),
+            source_path = %path.display(),
+            skipped_lines,
+            first_line,
+            first_error = %first_error,
+            "Skipped malformed JSON lines in Codex rollout"
+        );
     }
 
     turn.flush(&mut messages, &mut timestamps, current_model.as_deref());
@@ -1691,6 +1728,91 @@ mod tests {
             .scan(&[PathBuf::from("/totally/nonexistent")], None)
             .unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn malformed_jsonl_line_is_skipped_and_surrounding_messages_are_kept() {
+        let mut content = Vec::new();
+        content.extend_from_slice(
+            br#"{"type":"session_meta","payload":{"id":"corrupt","cwd":"/project"}}
+{"type":"event_msg","timestamp":1705312800.5,"payload":{"type":"user_message","message":"before the corruption"}}
+"#,
+        );
+        content.extend_from_slice(b"\x00\x00{\"type\":\"event_msg\",\"payload\":");
+        content.extend_from_slice(b"\xff\xfe corrupted bytes\n");
+        content.extend_from_slice(
+            br#"{"type":"event_msg","timestamp":1705312805.5,"payload":{"type":"agent_message","message":"after the corruption"}}
+"#,
+        );
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(&content).unwrap();
+
+        let conv = parse_codex_jsonl(temp_file.path())
+            .unwrap()
+            .expect("valid lines around a corrupt line remain indexable");
+        let messages: Vec<_> = conv
+            .messages
+            .iter()
+            .map(|message| (message.role.clone(), message.content.as_str()))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (Role::User, "before the corruption"),
+                (Role::Assistant, "after the corruption"),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_jsonl_line_is_skipped_in_zstd_rollout() {
+        let content = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"zst-corrupt\",\"cwd\":\"/project\"}}\n\
+{\"type\":\"event_msg\",\"timestamp\":1705312800.5,\"payload\":{\"type\":\"user_message\",\"message\":\"before zst corruption\"}}\n\
+\x00\x00\xff\xfe corrupt line\n\
+{\"type\":\"event_msg\",\"timestamp\":1705312805.5,\"payload\":{\"type\":\"agent_message\",\"message\":\"after zst corruption\"}}\n";
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("rollout-zst-corrupt.jsonl.zst");
+        let compressed = zstd::encode_all(&content[..], 3).unwrap();
+        std::fs::write(&path, compressed).unwrap();
+
+        let conv = parse_codex_session(&path)
+            .unwrap()
+            .expect("compressed rollout with a corrupt line is still parsed");
+        let messages: Vec<_> = conv
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(messages, ["before zst corruption", "after zst corruption"]);
+    }
+
+    #[test]
+    fn scan_paths_streaming_with_corrupt_codex_line_is_complete() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let rollout = root.join("rollout-corrupt.jsonl");
+        let content = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"corrupt-scan\",\"cwd\":\"/project\"}}\n\
+{\"type\":\"event_msg\",\"timestamp\":1705312800.5,\"payload\":{\"type\":\"user_message\",\"message\":\"before scan corruption\"}}\n\
+\x00\x00corrupt\n\
+{\"type\":\"event_msg\",\"timestamp\":1705312805.5,\"payload\":{\"type\":\"agent_message\",\"message\":\"after scan corruption\"}}\n";
+        std::fs::write(&rollout, content).unwrap();
+
+        let connector = CodexConnector::with_homes(Some(temp.path().to_path_buf()), None);
+        let targets = HashSet::from([rollout]);
+        let mut seen = Vec::new();
+        let summary = connector
+            .scan_paths_streaming(&[root], &targets, &mut |conversation| {
+                seen.push(conversation);
+                Ok(())
+            })
+            .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.conversations, 1);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].messages.len(), 2);
+        assert_eq!(seen[0].messages[0].content, "before scan corruption");
+        assert_eq!(seen[0].messages[1].content, "after scan corruption");
     }
 
     #[cfg(unix)]
