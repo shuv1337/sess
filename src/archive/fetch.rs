@@ -4,9 +4,13 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::Path,
 };
 
@@ -79,14 +83,43 @@ fn candidate(root: &Path, physical: &str, expected: &str) -> Result<Option<File>
     if ensure_contained(root, &path).is_err() {
         return Ok(None);
     }
-    let mut file = match OpenOptions::new()
+    // Anchor traversal at the open host directory. No component can be swapped
+    // to a symlink between the canonical-parent check and the leaf open.
+    let mut dir = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
     {
-        Ok(file) => file,
+        Ok(dir) => dir,
         Err(_) => return Ok(None),
     };
+    let parts: Vec<_> = physical.split('/').collect();
+    for component in &parts[..parts.len() - 1] {
+        let name = CString::new(*component).map_err(|_| FetchError::NotFound)?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Ok(None);
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+    let name = CString::new(parts[parts.len() - 1]).map_err(|_| FetchError::NotFound)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(|_| FetchError::NotFound)?;
     if !meta.is_file() || meta.len() > MAX_FETCH_BYTES {
         return Ok(None);
