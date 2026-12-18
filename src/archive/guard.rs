@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use std::{
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -31,7 +31,13 @@ pub struct FindmntNasGuard {
 }
 impl NasGuard for FindmntNasGuard {
     fn check(&self) -> Result<()> {
+        if self.marker.is_empty() {
+            bail!("empty NAS marker");
+        }
         fs::metadata(&self.mount)?;
+        if fs::symlink_metadata(&self.mount)?.file_type().is_symlink() {
+            bail!("NAS mount symlink rejected");
+        }
         let mount_root = self.mount.canonicalize()?;
         let archive_root = self.archive.canonicalize()?;
         if !archive_root.starts_with(&mount_root) || archive_root == mount_root {
@@ -47,33 +53,34 @@ impl NasGuard for FindmntNasGuard {
             .args([
                 "--noheadings",
                 "--raw",
+                "--direction",
+                "backward",
                 "--first-only",
                 "-o",
                 "SOURCE,FSTYPE",
                 "--target",
             ])
-            .arg(&self.mount)
+            .arg(&archive_root)
             .output()?;
         if !out.status.success() {
             bail!("NAS mount check failed");
         }
         let output = String::from_utf8(out.stdout)?;
-        let mut fields = output.split_whitespace();
-        if fields.next() != Some(self.source.as_str())
-            || fields.next() != Some(self.fstype.as_str())
-            || fields.next().is_some()
-        {
+        if !mount_matches(&output, &self.source, &self.fstype) {
             bail!("NAS mount mismatch");
         }
         let f = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.archive.join(".archive-marker"))?;
-        if !f.metadata()?.is_file() {
+        if !f.metadata()?.is_file() || f.metadata()?.dev() != fs::metadata(&archive_root)?.dev() {
             bail!("NAS marker not regular");
         }
         let mut actual = Vec::new();
-        f.take(256).read_to_end(&mut actual)?;
+        f.take(257).read_to_end(&mut actual)?;
+        if actual.len() > 256 {
+            bail!("NAS marker too large");
+        }
         if actual.last() == Some(&b'\n') {
             actual.pop();
         }
@@ -97,5 +104,33 @@ impl FindmntNasGuard {
             fstype: "nfs".into(),
             marker: "sess-archive ef935060-a806-400b-bf7b-17fbc174d6ee".into(),
         }
+    }
+}
+
+fn mount_matches(output: &str, source: &str, fstype: &str) -> bool {
+    let mut fields = output.split_whitespace();
+    fields.next() == Some(source) && fields.next() == Some(fstype) && fields.next().is_none()
+}
+#[cfg(test)]
+mod tests {
+    use super::mount_matches;
+    #[test]
+    fn stacked_mount_and_overmount_fixtures() {
+        // --direction backward --first-only selects the final NFS layer, not autofs.
+        assert!(mount_matches(
+            "10.0.2.10:/var/nfs/shared/Backups nfs\n",
+            "10.0.2.10:/var/nfs/shared/Backups",
+            "nfs"
+        ));
+        assert!(!mount_matches(
+            "systemd-1 autofs\n",
+            "10.0.2.10:/var/nfs/shared/Backups",
+            "nfs"
+        ));
+        assert!(!mount_matches(
+            "tmpfs tmpfs\n",
+            "10.0.2.10:/var/nfs/shared/Backups",
+            "nfs"
+        ));
     }
 }

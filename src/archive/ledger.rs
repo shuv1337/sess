@@ -13,7 +13,10 @@ pub fn open(state: &Path) -> Result<Connection> {
     Ok(db)
 }
 pub fn upsert(db: &Connection, r: &Receipt) -> Result<()> {
-    db.execute("INSERT INTO archive_entries VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8) ON CONFLICT(host,logical_path,sha256,physical_rel) DO UPDATE SET last_verified_at=excluded.last_verified_at, size_bytes=excluded.size_bytes", params![r.host,r.logical_path,r.sha256,r.physical_rel,r.storage_class,r.size_bytes,r.received_at,r.source])?;
+    db.execute("INSERT INTO archive_entries VALUES (?1,?2,?3,?4,?5,?6,COALESCE((SELECT MIN(first_verified_at) FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3),?7),?7,?8) ON CONFLICT(host,logical_path,sha256,physical_rel) DO UPDATE SET first_verified_at=MIN(archive_entries.first_verified_at,excluded.first_verified_at),last_verified_at=excluded.last_verified_at,size_bytes=excluded.size_bytes", params![r.host,r.logical_path,r.sha256,r.physical_rel,r.storage_class,r.size_bytes,r.received_at,r.source])?;
+    if r.storage_class == "raw_live" || r.storage_class == "sqlite_replica" {
+        db.execute("DELETE FROM archive_entries WHERE host=?1 AND physical_rel=?2 AND storage_class=?3 AND sha256!=?4", params![r.host,r.physical_rel,r.storage_class,r.sha256])?;
+    }
     Ok(())
 }
 pub fn exists(db: &Connection, r: &Receipt) -> Result<bool> {

@@ -27,6 +27,9 @@ fn adversarial_command_matrix() {
         "rsync --server -rt . home/../x",
         "rsync --server -rt . .;touch /tmp/x",
         "rsync --server -rt . $(id)",
+        "rsync --server - . .",
+        "rsync --server -rpt . .",
+        "rsync --server -rt --backup-dir=versions/20261217T000000Z --backup-dir=versions/20261217T000001Z . .",
         "sqlite3_rsync --origin home/x.db",
         "sqlite3_rsync --replica --ssh evil home/x.db",
         "sqlite3_rsync --replica home/../x.db",
@@ -106,8 +109,8 @@ fn ledger_age_and_reconcile() {
         "rsync",
     )
     .unwrap();
-    reconcile::publish(&l, &live).unwrap();
     reconcile::publish(&l, &old).unwrap();
+    reconcile::publish(&l, &live).unwrap();
     assert_ne!(live.sha256, old.sha256);
     assert_eq!(
         db.query_row(
@@ -116,8 +119,16 @@ fn ledger_age_and_reconcile() {
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
-        3
+        2
     );
+    let version_age: i64 = db
+        .query_row(
+            "SELECT first_verified_at FROM archive_entries WHERE storage_class='raw_versioned'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version_age, 1);
     assert_eq!(
         fs::read_link(l.view("host").join("home/a.jsonl")).unwrap(),
         p
@@ -126,13 +137,13 @@ fn ledger_age_and_reconcile() {
     fs::remove_file(l.state.join("receipts/host.jsonl")).unwrap();
     assert_eq!(
         reconcile::run(&l, &FakeNasGuard { allowed: true }, "host").unwrap(),
-        2
+        1
     );
     assert_eq!(
         reconcile::run(&l, &FakeNasGuard { allowed: true }, "host").unwrap(),
         0
     );
-    assert_eq!(receipt::read(&l.state, "host").unwrap().len(), 2);
+    assert_eq!(receipt::read(&l.state, "host").unwrap().len(), 1);
 }
 #[test]
 fn nofollow_rejects_symlink() {
@@ -212,9 +223,18 @@ fn real_rsync_receiver_roundtrip() {
     push();
     let receipts = receipt::read(&l.state, "host").unwrap();
     assert!(
-        receipts.iter().any(|r| r.storage_class == "raw_versioned"),
+        receipts.iter().all(|r| r.storage_class != "raw_versioned"),
         "{receipts:?}"
     );
+    let ledger = ledger::open(&l.state).unwrap();
+    let versions: i64 = ledger
+        .query_row(
+            "SELECT count(*) FROM archive_entries WHERE storage_class='raw_versioned'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(versions, 1);
     assert_eq!(
         fs::read(l.raw("host").join("home/a.jsonl")).unwrap(),
         b"second"
@@ -391,4 +411,197 @@ fn local_mode_rejects_ssh_context_and_bad_assignment() {
         .unwrap();
     assert_eq!(out.status.code(), Some(126));
     assert!(!l.state.exists());
+}
+#[test]
+fn hostile_versions_filelist_never_reaches_raw() {
+    if !std::path::Path::new("/usr/bin/rsync").exists() {
+        return;
+    }
+    let t = TempDir::new().unwrap();
+    let l = layout(&t);
+    fs::create_dir_all(&l.nas_root).unwrap();
+    fs::write(l.nas_root.join(".archive-marker"), b"test marker\n").unwrap();
+    let out = std::process::Command::new("/usr/bin/findmnt")
+        .args([
+            "--direction",
+            "backward",
+            "--noheadings",
+            "--raw",
+            "--first-only",
+            "-o",
+            "SOURCE,FSTYPE",
+            "--target",
+        ])
+        .arg(&l.nas_root)
+        .output()
+        .unwrap();
+    let mount = String::from_utf8(out.stdout).unwrap();
+    let fields: Vec<_> = mount.split_whitespace().collect();
+    assert_eq!(fields.len(), 2);
+    let source = t.path().join("sender");
+    let malicious = source.join("versions/20261217T000000Z/home/a.jsonl");
+    fs::create_dir_all(malicious.parent().unwrap()).unwrap();
+    fs::write(&malicious, b"hostile").unwrap();
+    let bin = env!("CARGO_BIN_EXE_sess-archive-receive");
+    let mut child = std::process::Command::new("/usr/bin/rsync")
+        .args([
+            "-rtcb",
+            "--checksum",
+            "--no-links",
+            "--files-from=-",
+            "--from0",
+            "--backup-dir=versions/20261217T000000Z",
+            "-e",
+        ])
+        .arg(format!("{bin} --local-rsh host"))
+        .arg(format!("{}/", source.display()))
+        .arg("dummy:.")
+        .env("SESS_ARCHIVE_NAS_MOUNT", t.path())
+        .env("SESS_ARCHIVE_STATE_DIR", &l.state)
+        .env("SESS_ARCHIVE_EXPECTED_SOURCE", fields[0])
+        .env("SESS_ARCHIVE_EXPECTED_FSTYPE", fields[1])
+        .env("SESS_ARCHIVE_EXPECTED_MARKER", "test marker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        b"versions/20261217T000000Z/home/a.jsonl\0",
+    )
+    .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "malicious transfer accepted");
+    assert!(!l.raw("host").join("versions").exists());
+    assert!(receipt::read(&l.state, "host").unwrap().is_empty());
+}
+#[test]
+fn torn_receipt_tail_is_truncated_before_append() {
+    use session_search::archive::HostLock;
+    let t = TempDir::new().unwrap();
+    let l = layout(&t);
+    let _lock = HostLock::take(&l.state, "host").unwrap();
+    let r = receipt::Receipt {
+        schema: "sess-receipt.v1".into(),
+        host: "host".into(),
+        logical_path: "home/a".into(),
+        physical_rel: "home/a".into(),
+        storage_class: "raw_live".into(),
+        size_bytes: 1,
+        sha256: "0".repeat(64),
+        received_at: 1,
+        source: "test".into(),
+    };
+    receipt::append(&l.state, &r).unwrap();
+    let path = l.state.join("receipts/host.jsonl");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"partial\":")
+        .unwrap();
+    receipt::append(&l.state, &r).unwrap();
+    assert_eq!(receipt::read(&l.state, "host").unwrap().len(), 2);
+    assert_eq!(
+        fs::read(path)
+            .unwrap()
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count(),
+        2
+    );
+}
+#[test]
+fn view_replaces_stale_symlink_ancestor_without_touching_target() {
+    let t = TempDir::new().unwrap();
+    let l = layout(&t);
+    let raw = l.raw("host").join("home/a.jsonl");
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    fs::write(&raw, b"safe").unwrap();
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("sentinel"), b"untouched").unwrap();
+    fs::create_dir_all(l.view("host")).unwrap();
+    std::os::unix::fs::symlink(&outside, l.view("host").join("home")).unwrap();
+    session_search::archive::view::publish(&l, "host", "home/a.jsonl", false).unwrap();
+    assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+    assert!(
+        l.view("host")
+            .join("home")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(
+        fs::read(l.view("host").join("home/a.jsonl")).unwrap(),
+        b"safe"
+    );
+}
+#[test]
+fn reconcile_reemits_reverted_digest() {
+    let t = TempDir::new().unwrap();
+    let l = layout(&t);
+    let p = l.raw("host").join("home/a.jsonl");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, b"H1").unwrap();
+    let h1 = reconcile::record(&l, "host", "home/a.jsonl", false, "rsync").unwrap();
+    reconcile::publish(&l, &h1).unwrap();
+    fs::write(&p, b"H2").unwrap();
+    let h2 = reconcile::record(&l, "host", "home/a.jsonl", false, "rsync").unwrap();
+    reconcile::publish(&l, &h2).unwrap();
+    fs::write(&p, b"H1").unwrap();
+    assert_eq!(
+        reconcile::run(&l, &FakeNasGuard { allowed: true }, "host").unwrap(),
+        1
+    );
+    let receipts = receipt::read(&l.state, "host").unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[2].sha256, h1.sha256);
+    assert_eq!(
+        reconcile::run(&l, &FakeNasGuard { allowed: true }, "host").unwrap(),
+        0
+    );
+}
+#[test]
+fn ssh_context_ignores_environment_guard_overrides() {
+    let t = TempDir::new().unwrap();
+    let l = layout(&t);
+    fs::create_dir_all(&l.nas_root).unwrap();
+    fs::write(l.nas_root.join(".archive-marker"), b"test marker\n").unwrap();
+    let out = std::process::Command::new("/usr/bin/findmnt")
+        .args([
+            "--direction",
+            "backward",
+            "--noheadings",
+            "--raw",
+            "--first-only",
+            "-o",
+            "SOURCE,FSTYPE",
+            "--target",
+        ])
+        .arg(&l.nas_root)
+        .output()
+        .unwrap();
+    let mount = String::from_utf8(out.stdout).unwrap();
+    let fields: Vec<_> = mount.split_whitespace().collect();
+    assert_eq!(fields.len(), 2);
+    let cfg = t.path().join("receiver.toml");
+    fs::write(&cfg,format!("nas_mount = {:?}\nnas_root = {:?}\nstate_dir = {:?}\nexpected_source = {:?}\nexpected_fstype = {:?}\nexpected_marker = \"test marker\"\n",t.path().display().to_string(),l.nas_root.display().to_string(),l.state.display().to_string(),fields[0],fields[1])).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sess-archive-receive"))
+        .arg("--config")
+        .arg(cfg)
+        .arg("check-nas-guard")
+        .env("SSH_CONNECTION", "fake")
+        .env("SESS_ARCHIVE_EXPECTED_MARKER", "wrong")
+        .env("SESS_ARCHIVE_EXPECTED_SOURCE", "wrong")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

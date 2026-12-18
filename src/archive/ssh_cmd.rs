@@ -67,6 +67,9 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
                 continue;
             }
             if w == "--backup-dir" {
+                if saw_backup {
+                    bail!("duplicate backup-dir");
+                }
                 i += 1;
                 let val = words
                     .get(i)
@@ -79,6 +82,9 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
                 continue;
             }
             if let Some(val) = w.strip_prefix("--backup-dir=") {
+                if saw_backup {
+                    bail!("duplicate backup-dir");
+                }
                 check_backup(val)?;
                 saw_backup = true;
             } else if w == "--files-from=-" {
@@ -106,6 +112,8 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
                 ) {
                     bail!("rsync option not allowed: {w}");
                 }
+            } else if w == "-" {
+                bail!("bare rsync dash rejected");
             } else if let Some(cluster) = w.strip_prefix('-') {
                 let chars: Vec<_> = cluster.chars().collect();
                 let mut j = 0;
@@ -126,7 +134,7 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
                     if c == 'b' {
                         saw_backup_flag = true;
                     }
-                    if !"rtcbivzRdp".contains(c) {
+                    if !"rtcbivzRd".contains(c) {
                         bail!("rsync short option not allowed: {c}");
                     }
                     j += 1;
@@ -136,7 +144,7 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
             }
             args.push(w.into());
         } else {
-            if w != "." && !valid_rel(w) {
+            if w != "." {
                 bail!("invalid rsync destination");
             }
             args.push(w.into());
@@ -144,7 +152,7 @@ fn parse_rsync(words: &[&str]) -> Result<Transfer> {
         }
         i += 1;
     }
-    if !saw_dot || dest_count == 0 {
+    if !saw_dot || dest_count != 1 {
         bail!("missing rsync destination");
     }
     if saw_from0 && !saw_files {

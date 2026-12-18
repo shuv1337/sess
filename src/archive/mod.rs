@@ -59,7 +59,7 @@ pub fn hash_file(root: &Path, path: &Path) -> Result<(String, u64)> {
     ensure_contained(root, path)?;
     let mut f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !f.metadata()?.is_file() {
         bail!("not a regular file");
