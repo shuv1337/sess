@@ -1,4 +1,5 @@
 //! Hub archive ingestion. All paths crossing this boundary are validated here.
+pub mod fetch;
 pub mod guard;
 pub mod import_recovery;
 pub mod ledger;

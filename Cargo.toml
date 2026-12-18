@@ -19,6 +19,10 @@ name = "sess-archive-receive"
 path = "src/bin/sess-archive-receive.rs"
 
 [[bin]]
+name = "sess-archive-fetch"
+path = "src/bin/sess-archive-fetch.rs"
+
+[[bin]]
 name = "sess"
 path = "src/main.rs"
 
