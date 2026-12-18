@@ -2,6 +2,11 @@
 
 Use `sess-recall` when an agent needs to find prior work, decisions, or what happened “last time.” Send a JSON request on stdin to `sess-recall search --json`, then inspect a returned corpus-bound ID with `sess-recall view --json`. Include `projectPath` for project scope; use `scope: "all"` only when fleet-wide recall is intended.
 
+```sh
+printf '%s\n' '{"query":"deployment decision","projectPath":"/home/shuv/repos/example"}' | sess-recall search --json
+printf '%s\n' '{"corpus":"central","conversationId":"central:123","projectPath":"/home/shuv/repos/example"}' | sess-recall view --json
+```
+
 The local and central search/view surfaces serve only indexes that passed the redaction migration gate. Responses are redacted again before emission and never include `source_path`. Central IDs start with `central:` and cannot be replayed against the local corpus.
 
 For offload eviction, send `{ "host": "...", "logicalPath": "home/...", "sha256": "<64 lowercase hex>" }` to `sess-recall verify --json`. A true `verified` means the hub checked the NAS guard, ledger claim, and current file digest. `indexedDigestMatch` is informational and does not replace archive verification.

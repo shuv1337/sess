@@ -1,6 +1,5 @@
-use rusqlite::Connection;
 use session_search::{
-    archive::guard::FakeNasGuard,
+    archive::{Layout, guard::FakeNasGuard, reconcile},
     recall::{VerifyRequest, verify_with_guard},
 };
 use sha2::{Digest, Sha256};
@@ -19,21 +18,26 @@ fn verify_rehashes_live_and_versions_and_fails_closed() {
     let live = raw.join(logical);
     fs::create_dir_all(live.parent().unwrap()).unwrap();
     fs::write(&live, bytes).unwrap();
-    let version = raw.join("versions/old.jsonl");
+    let version = raw.join("versions/20261217T120000Z").join(logical);
+    fs::create_dir_all(version.parent().unwrap()).unwrap();
     fs::write(&version, bytes).unwrap();
-    let ledger = t.path().join("ledger.db");
-    let db = Connection::open(&ledger).unwrap();
-    db.execute_batch("CREATE TABLE archive_entries(host TEXT,logical_path TEXT,sha256 TEXT,physical_rel TEXT,storage_class TEXT,first_verified_at INTEGER);").unwrap();
-    for (rel, class) in [
-        (format!("raw/{host}/{logical}"), "raw_live"),
-        (format!("raw/{host}/versions/old.jsonl"), "raw_versioned"),
-    ] {
-        db.execute(
-            "INSERT INTO archive_entries VALUES (?1,?2,?3,?4,?5,1734480000)",
-            rusqlite::params![host, logical, digest, rel, class],
-        )
-        .unwrap();
-    }
+    let layout = Layout {
+        nas_mount: t.path().to_path_buf(),
+        nas_root: archive.clone(),
+        state: t.path().join("state"),
+    };
+    let live_receipt = reconcile::record(&layout, host, logical, false, "test").unwrap();
+    reconcile::publish(&layout, &live_receipt).unwrap();
+    let version_receipt = reconcile::record(
+        &layout,
+        host,
+        &format!("versions/20261217T120000Z/{logical}"),
+        false,
+        "test",
+    )
+    .unwrap();
+    reconcile::publish(&layout, &version_receipt).unwrap();
+    let ledger = layout.state.join("state/ledger.db");
     let req = VerifyRequest {
         host: host.into(),
         logical_path: logical.into(),
@@ -45,6 +49,19 @@ fn verify_rehashes_live_and_versions_and_fails_closed() {
     let result = check(&ok);
     assert!(result.verified);
     assert_eq!(result.location, Some("live"));
+    assert_eq!(
+        result.first_verified_at.as_deref(),
+        chrono::DateTime::from_timestamp_millis(live_receipt.received_at)
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .as_deref()
+    );
+    assert!(
+        result
+            .first_verified_at
+            .as_ref()
+            .unwrap()
+            .starts_with("202")
+    );
     assert!(!result.indexed_digest_match);
     let json = serde_json::to_string(&result).unwrap();
     assert!(!json.contains("private transcript"));
@@ -107,10 +124,15 @@ fn central_search_view_scope_and_corpus() {
     let live = archive.join("raw/hubhost/home/session.jsonl");
     fs::create_dir_all(live.parent().unwrap()).unwrap();
     fs::write(&live, b"archive bytes").unwrap();
-    let ledger = t.path().join("ledger.db");
-    let db = Connection::open(&ledger).unwrap();
-    db.execute_batch("CREATE TABLE archive_entries(host TEXT,logical_path TEXT,sha256 TEXT,physical_rel TEXT,storage_class TEXT,first_verified_at INTEGER);").unwrap();
-    db.execute("INSERT INTO archive_entries VALUES ('hubhost','home/session.jsonl',?1,'raw/hubhost/home/session.jsonl','raw_live',1734480000)",[&digest]).unwrap();
+    let layout = Layout {
+        nas_mount: t.path().to_path_buf(),
+        nas_root: archive.clone(),
+        state: t.path().join("state"),
+    };
+    let receipt =
+        reconcile::record(&layout, "hubhost", "home/session.jsonl", false, "test").unwrap();
+    reconcile::publish(&layout, &receipt).unwrap();
+    let ledger = layout.state.join("state/ledger.db");
     let verified = verify_with_guard(
         &VerifyRequest {
             host: "hubhost".into(),
@@ -181,6 +203,7 @@ fn central_search_view_scope_and_corpus() {
     );
     assert!(!ok);
     assert_eq!(replay["error"]["code"], "corpus_mismatch");
+    fs::write(&config,format!("backend='central'\n[central]\ntransport='ssh'\nssh_target='must-not-be-used'\ndata_dir={:?}\n",data.to_str().unwrap())).unwrap();
     let rpc = serde_json::json!({"schema":"sess-recall-rpc.v1","op":"search","request":{"query":"needle","scope":"all"}});
     let served = Command::cargo_bin("sess-recall")
         .unwrap()
@@ -321,4 +344,90 @@ fn ssh_rpc_rejects_oversize_stdout_and_timeout() {
     assert!(!timeout.status.success());
     let value: serde_json::Value = serde_json::from_slice(&timeout.stdout).unwrap();
     assert_eq!(value["error"]["code"], "timeout");
+}
+
+#[test]
+fn forced_command_rejects_fetch_and_client_paths_and_ignores_env() {
+    use assert_cmd::Command;
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("hub.toml");
+    fs::write(&config,"backend='central'\n[central]\ntransport='ssh'\nssh_target='must-not-be-used'\ndata_dir='/nonexistent/index'\n").unwrap();
+    let call = |body: &str, configured: bool| {
+        let mut cmd = Command::cargo_bin("sess-recall").unwrap();
+        if configured {
+            cmd.args(["--config", config.to_str().unwrap(), "--serve-stdin"]);
+        } else {
+            cmd.arg("--serve-stdin");
+        }
+        cmd.env("SSH_CONNECTION", "mock")
+            .env("SSH_CLIENT", "mock")
+            .env("SESS_RECALL_CONFIG", "/nonexistent/attacker.toml")
+            .env("SESS_ARCHIVE_NAS_ROOT", "/nonexistent/attacker-nas")
+            .env("XDG_CONFIG_HOME", t.path())
+            .write_stdin(body)
+            .output()
+            .unwrap()
+    };
+    for body in [
+        r#"{"schema":"sess-recall-rpc.v1","op":"fetch","request":{}}"#,
+        r#"{"schema":"sess-recall-rpc.v1","op":"search","request":{"query":"x","scope":"all","data_dir":"/tmp/evil"}}"#,
+        r#"{"schema":"sess-recall-rpc.v1","op":"search","request":{"query":"x","scope":"all"},"data_dir":"/tmp/evil"}"#,
+    ] {
+        let out = call(body, true);
+        assert!(!out.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_request");
+    }
+    let body =
+        r#"{"schema":"sess-recall-rpc.v1","op":"search","request":{"query":"x","scope":"all"}}"#;
+    let no_config = call(body, false);
+    assert!(!no_config.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&no_config.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "backend_unavailable");
+    let forced = call(body, true);
+    assert!(!forced.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "backend_unavailable");
+    let wrong = Command::cargo_bin("sess-recall")
+        .unwrap()
+        .args(["--config", config.to_str().unwrap(), "search", "--json"])
+        .write_stdin(r#"{"query":"x","scope":"all"}"#)
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+}
+
+#[test]
+fn ssh_rpc_preserves_closed_errors_and_rejects_false_success() {
+    use assert_cmd::Command;
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let shim = t.path().join("ssh-shim");
+    let cfg = t.path().join("recall.toml");
+    fs::write(&cfg,format!("backend='central'\n[central]\ntransport='ssh'\nssh_target='user@hub'\nssh_binary={:?}\n",shim.to_str().unwrap())).unwrap();
+    let invoke = |script: &str, op: &str, body: &str| {
+        fs::write(&shim, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::cargo_bin("sess-recall")
+            .unwrap()
+            .args([op, "--json"])
+            .env("SESS_RECALL_CONFIG", &cfg)
+            .write_stdin(body)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let error = invoke(
+        "echo '{\"error\":{\"code\":\"scope_denied\",\"message\":\"remote detail\"}}'; exit 1",
+        "search",
+        r#"{"query":"x","scope":"all"}"#,
+    );
+    assert_eq!(error["error"]["code"], "scope_denied");
+    let invalid = invoke(
+        "echo '{\"schema\":\"sess-verify.v1\",\"corpus\":\"central\",\"verified\":false}'",
+        "verify",
+        &serde_json::json!({"host":"h","logicalPath":"home/x","sha256":"a".repeat(64)}).to_string(),
+    );
+    assert_eq!(invalid["error"]["code"], "backend_unavailable");
 }
