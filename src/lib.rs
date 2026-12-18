@@ -3,6 +3,7 @@ pub mod connectors;
 pub mod indexer;
 pub mod model;
 pub mod receipts;
+pub mod recall;
 pub mod redaction;
 pub mod scope;
 pub mod search;

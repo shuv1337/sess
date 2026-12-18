@@ -4,18 +4,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-mod cli;
-mod connectors;
-mod indexer;
-mod model;
-mod receipts;
-mod redaction;
-mod scope;
-mod search;
-mod sources;
-mod storage;
-mod tui;
-mod usage;
+use session_search::{
+    cli, connectors, indexer, model, receipts, redaction, scope, search, sources, storage, tui, usage,
+};
 
 use cli::{AgentInfoOutput, Cli, Commands, DEFAULT_MAX_AGE, SearchOutput, StatsOutput};
 use indexer::Indexer;

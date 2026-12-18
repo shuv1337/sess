@@ -25,6 +25,35 @@ a different location.
 
 ## Usage
 
+### Agent recall JSON
+
+`sess-recall` reads one JSON request from stdin and writes one JSON response to
+stdout. Its fixed commands are `sess-recall search --json` and
+`sess-recall view --json`. Configure it with
+`$XDG_CONFIG_HOME/sess/recall.toml` (or set `SESS_RECALL_CONFIG`):
+
+```toml
+backend = "local"
+[local]
+data_dir = "/home/user/.local/share/sess"
+host = "my-machine"
+```
+
+An absent configuration selects the unavailable central backend. Local recall
+requires a completed `sess redact --migrate` and an existing search index.
+It opens SQLite and Tantivy read-only. A WAL database needs existing `-wal`
+and `-shm` files; an offline snapshot can be checkpointed before recall.
+Hybrid search is unavailable until it can use a cached model without writes.
+
+```sh
+printf '%s\n' '{"query":"migration","projectPath":"/home/user/project"}' | sess-recall search --json
+printf '%s\n' '{"corpus":"local","conversationId":"local:12","projectPath":"/home/user/project","offset":0,"limit":20}' | sess-recall view --json
+```
+
+Project scope is the default for both commands and requires an absolute
+`projectPath`; use `"scope":"all"` to request the global corpus explicitly.
+Errors are typed JSON on stdout with a nonzero exit status.
+
 Run the built binary without a subcommand to open the interactive terminal UI.
 It shows a query field, results, and the selected conversation's full message
 stream.

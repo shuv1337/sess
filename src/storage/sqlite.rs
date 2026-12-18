@@ -530,6 +530,10 @@ impl Storage {
     /// journal state, or applying migrations. This is used by index previews
     /// whose contract is filesystem read-only, including against an older schema.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        Self::open_read_only_with_timeout(path, 5000)
+    }
+
+    pub fn open_read_only_with_timeout(path: &Path, busy_timeout_ms: u64) -> Result<Option<Self>> {
         if !path
             .try_exists()
             .with_context(|| format!("Failed to inspect database path {}", path.display()))?
@@ -542,12 +546,9 @@ impl Storage {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("Failed to open database read-only at {}", path.display()))?;
-        conn.execute_batch(
-            "PRAGMA query_only = ON;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )
-        .context("Failed to configure read-only database connection")?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")
+            .context("Failed to configure read-only database connection")?;
         ensure_supported_schema_version(&conn)?;
         let has_conversation_links = conn.query_row(
             "SELECT EXISTS(
@@ -2456,6 +2457,11 @@ impl Storage {
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             [key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key = ?", [key])?;
         Ok(())
     }
 

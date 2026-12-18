@@ -22,6 +22,7 @@ use crate::storage::sqlite::{
 };
 use crate::storage::{Storage, UpsertOutcome};
 
+pub const REDACTION_MIGRATION_IN_PROGRESS_KEY: &str = "redaction_migration_in_progress";
 pub const REDACTION_MIGRATION_STATE_KEY: &str = "redaction_migration_state";
 const REDACTION_MIGRATION_BATCH_SIZE: usize = 250;
 
@@ -1036,6 +1037,8 @@ impl Indexer {
         // Tantivy's writer lock serializes this command with every index/rebuild
         // writer before SQLite text can change.
         self.tantivy.start_writer()?;
+        self.storage
+            .set_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY, "1")?;
         if !self.redaction_migration_is_current()? {
             self.storage.delete_all_embeddings()?;
         }
@@ -1135,6 +1138,8 @@ impl Indexer {
             &serde_json::to_string(&state)?,
         )?;
 
+        self.storage
+            .delete_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY)?;
         Ok(report)
     }
 

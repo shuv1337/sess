@@ -19,7 +19,7 @@ pub struct TantivyIndex {
 
     // Field handles
     field_agent: tantivy::schema::Field,
-    field_host: tantivy::schema::Field,
+    field_host: Option<tantivy::schema::Field>,
     field_workspace: tantivy::schema::Field,
     field_source_path: tantivy::schema::Field,
     field_title: tantivy::schema::Field,
@@ -64,6 +64,53 @@ impl Clone for TantivyIndex {
 }
 
 impl TantivyIndex {
+    pub fn open_existing_read_only(path: &Path) -> Result<Self> {
+        let index = Index::open(tantivy::directory::MmapDirectory::open(path)?)?;
+        let schema = index.schema();
+        anyhow::ensure!(
+            path.join("schema_hash.json").is_file(),
+            "missing schema hash"
+        );
+        anyhow::ensure!(
+            fs::read_to_string(path.join("schema_hash.json"))? == schema_hash(&schema),
+            "schema mismatch"
+        );
+
+        let field_agent = schema.get_field("agent")?;
+        let field_host = schema.get_field("host").ok();
+        let field_workspace = schema.get_field("workspace")?;
+        let field_source_path = schema.get_field("source_path")?;
+        let field_title = schema.get_field("title")?;
+        let field_content = schema.get_field("content")?;
+        let field_preview = schema.get_field("preview")?;
+        let field_created_at = schema.get_field("created_at")?;
+        let field_conv_db_id = schema.get_field("conv_db_id")?;
+
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+
+        // Reload reader to ensure we see any existing index data
+        reader.reload()?;
+
+        Ok(Self {
+            index,
+            schema,
+            writer: None,
+            reader,
+            field_agent,
+            field_host,
+            field_workspace,
+            field_source_path,
+            field_title,
+            field_content,
+            field_preview,
+            field_created_at,
+            field_conv_db_id,
+        })
+    }
+
     pub fn open_or_create(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
 
@@ -95,7 +142,7 @@ impl TantivyIndex {
         fs::write(hash_path, current_hash)?;
 
         let field_agent = schema.get_field("agent")?;
-        let field_host = schema.get_field("host")?;
+        let field_host = Some(schema.get_field("host")?);
         let field_workspace = schema.get_field("workspace")?;
         let field_source_path = schema.get_field("source_path")?;
         let field_title = schema.get_field("title")?;
@@ -147,7 +194,9 @@ impl TantivyIndex {
         let mut doc = Document::default();
 
         doc.add_text(self.field_agent, conv.agent.slug());
-        doc.add_text(self.field_host, &conv.host);
+        if let Some(field_host) = self.field_host {
+            doc.add_text(field_host, &conv.host);
+        }
 
         // Always index the workspace field ("" when unknown) so scoped
         // queries can positively match missing-workspace conversations.
@@ -254,7 +303,9 @@ impl TantivyIndex {
             let mut doc = Document::default();
 
             doc.add_text(self.field_agent, row.agent.slug());
-            doc.add_text(self.field_host, &row.host);
+            if let Some(field_host) = self.field_host {
+                doc.add_text(field_host, &row.host);
+            }
 
             doc.add_text(self.field_workspace, row.workspace.as_deref().unwrap_or(""));
 
@@ -336,6 +387,30 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn read_only_open_accepts_v6_schema_without_host() {
+        let temp = TempDir::new().unwrap();
+        let mut builder = Schema::builder();
+        builder.add_text_field("agent", STRING | STORED);
+        builder.add_text_field("workspace", STRING | STORED);
+        builder.add_text_field("source_path", STORED);
+        builder.add_text_field("title", TEXT | STORED);
+        builder.add_text_field("content", TEXT | STORED);
+        builder.add_text_field("preview", STORED);
+        builder.add_i64_field("created_at", INDEXED | STORED | FAST);
+        builder.add_u64_field("conv_db_id", INDEXED | STORED);
+        let schema = builder.build();
+        let _index = Index::create_in_dir(temp.path(), schema.clone()).unwrap();
+        fs::write(temp.path().join("schema_hash.json"), schema_hash(&schema)).unwrap();
+        let before = fs::read(temp.path().join("schema_hash.json")).unwrap();
+        let opened = TantivyIndex::open_existing_read_only(temp.path()).unwrap();
+        assert!(opened.field_host.is_none());
+        assert_eq!(
+            before,
+            fs::read(temp.path().join("schema_hash.json")).unwrap()
+        );
+    }
 
     fn create_test_conversation() -> Conversation {
         Conversation {
