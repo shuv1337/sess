@@ -157,7 +157,7 @@ fn nofollow_rejects_symlink() {
 }
 #[test]
 fn real_rsync_receiver_roundtrip() {
-    if !std::path::Path::new("/usr/bin/rrsync").exists() {
+    if !std::path::Path::new("/usr/bin/rsync").exists() {
         return;
     }
     let t = TempDir::new().unwrap();
@@ -182,6 +182,12 @@ fn real_rsync_receiver_roundtrip() {
     let src = t.path().join("src");
     fs::create_dir_all(src.join("home")).unwrap();
     fs::write(src.join("home/a.jsonl"), b"first").unwrap();
+    fs::create_dir_all(src.join(".sess-meta")).unwrap();
+    fs::write(
+        src.join(".sess-meta/roots.json"),
+        br#"{"schema":"sess-roots.v1","host":"host","sender_home":"/first","extra_roots":[]}"#,
+    )
+    .unwrap();
     let bin = env!("CARGO_BIN_EXE_sess-archive-receive");
     let push = || {
         let mut cmd = std::process::Command::new("/usr/bin/rsync");
@@ -206,7 +212,11 @@ fn real_rsync_receiver_roundtrip() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().unwrap();
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"home/a.jsonl\0").unwrap();
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            b"home/a.jsonl\0.sess-meta/roots.json\0",
+        )
+        .unwrap();
         drop(child.stdin.take());
         let out = child.wait_with_output().unwrap();
         assert!(
@@ -220,7 +230,17 @@ fn real_rsync_receiver_roundtrip() {
     assert_eq!(receipts.len(), 1, "{receipts:?}");
     assert_eq!(receipts[0].logical_path, "home/a.jsonl");
     fs::write(src.join("home/a.jsonl"), b"second").unwrap();
+    fs::write(
+        src.join(".sess-meta/roots.json"),
+        br#"{"schema":"sess-roots.v1","host":"host","sender_home":"/second","extra_roots":[]}"#,
+    )
+    .unwrap();
     push();
+    reconcile::run(&l, &FakeNasGuard { allowed: true }, "host").unwrap();
+    let roots: serde_json::Value =
+        serde_json::from_slice(&fs::read(l.view("host").join(".sess-meta/roots.json")).unwrap())
+            .unwrap();
+    assert_eq!(roots["sender_home"], "/second");
     let receipts = receipt::read(&l.state, "host").unwrap();
     assert!(
         receipts.iter().all(|r| r.storage_class != "raw_versioned"),
@@ -474,6 +494,8 @@ fn hostile_versions_filelist_never_reaches_raw() {
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "malicious transfer accepted");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid staged"));
+    assert_eq!(fs::read_dir(l.raw("host")).unwrap().count(), 0);
     assert!(!l.raw("host").join("versions").exists());
     assert!(receipt::read(&l.state, "host").unwrap().is_empty());
 }

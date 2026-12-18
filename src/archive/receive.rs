@@ -106,8 +106,6 @@ fn rsync(layout: &Layout, guard: &dyn NasGuard, host: &str, args: &[String]) -> 
     let mut command = vec!["rsync".to_owned(), "--server".to_owned()];
     command.extend(server);
     command.extend([
-        "--drop-D".into(),
-        format!("--confine-root={}", stage.display()),
         "--munge-links".into(),
         format!("--compare-dest={}", root.display()),
         ".".into(),
@@ -158,6 +156,10 @@ fn rsync(layout: &Layout, guard: &dyn NasGuard, host: &str, args: &[String]) -> 
             let (new_sha, _) = super::hash_file(&stage, &src)?;
             if old_sha == new_sha {
                 fs::remove_file(src)?;
+                continue;
+            }
+            if rel == ".sess-meta/roots.json" {
+                fs::rename(&src, &target)?;
                 continue;
             }
             let version = format!(
