@@ -24,6 +24,9 @@ const UNKNOWN_KEY: &str = "__unknown__";
 const UNKNOWN_LABEL: &str = "Unknown";
 pub const LIST_PRICE_CATALOG_VERSION: &str = "public-list-2026-07-21";
 pub const SOURCE_COVERAGE_SCOPE: &str = "full_corpus_raw_pre_report_dedup";
+/// `source_coverage_scope` when the report is limited to `--host` values; the
+/// dataset's coverage then covers only those hosts' transcripts.
+pub const HOST_SOURCE_COVERAGE_SCOPE: &str = "host_corpus_raw_pre_report_dedup";
 
 /// Calendar granularity used for the report timeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +130,8 @@ pub struct UsageEventRow {
     /// timestamp or lack one.
     #[serde(default)]
     pub idx: i64,
+    #[serde(default = "crate::model::default_host")]
+    pub host: String,
 }
 
 /// Indexed-data coverage by source harness. These are transcript-record facts,
@@ -171,6 +176,11 @@ pub struct UsageFilters {
     /// underneath one, or is unrecorded. Ignored when `workspace` is set.
     #[serde(default)]
     pub scope_roots: Option<Vec<String>>,
+    /// Hosts whose transcripts are included (all when empty). Pair with a
+    /// dataset from `Storage::usage_dataset_for_hosts` so coverage and
+    /// indexed counts share the restriction.
+    #[serde(default)]
+    pub hosts: Vec<String>,
     pub variants: Vec<String>,
     pub tasks: Vec<String>,
     pub exclude_synthetic: bool,
@@ -943,7 +953,12 @@ pub fn build_report(dataset: &UsageDataset, filters: &UsageFilters) -> UsageRepo
         trend,
         indexed_conversations: dataset.indexed_conversations,
         indexed_messages: dataset.indexed_messages,
-        source_coverage_scope: SOURCE_COVERAGE_SCOPE.to_string(),
+        source_coverage_scope: if filters.hosts.is_empty() {
+            SOURCE_COVERAGE_SCOPE
+        } else {
+            HOST_SOURCE_COVERAGE_SCOPE
+        }
+        .to_string(),
         source_coverage: dataset.source_coverage.clone(),
         list_price_catalog_version: filters
             .estimate_list_costs
@@ -1111,6 +1126,9 @@ fn event_matches_dimensions(event: &UsageEventRow, filters: &UsageFilters) -> bo
 /// turn sequence.
 fn event_matches_context(event: &UsageEventRow, filters: &UsageFilters) -> bool {
     if !filters.agents.is_empty() && !filters.agents.contains(&event.agent) {
+        return false;
+    }
+    if !filters.hosts.is_empty() && !filters.hosts.contains(&event.host) {
         return false;
     }
     if filters.exclude_synthetic && event.is_synthetic {
@@ -3003,6 +3021,9 @@ fn format_filters(filters: &UsageFilters) -> String {
                 .join(", ")
         ));
     }
+    if !filters.hosts.is_empty() {
+        dimensions.push(format!("Host {}", filters.hosts.join(", ")));
+    }
     if !filters.providers.is_empty() {
         dimensions.push(format!("Provider {}", filters.providers.join(", ")));
     }
@@ -3240,6 +3261,7 @@ mod tests {
             cost_currency: None,
             pricing_version: None,
             idx: 0,
+            host: crate::model::default_host(),
         }
     }
 

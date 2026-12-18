@@ -47,6 +47,9 @@ fn make_conversation(
         usage: vec![],
         metadata: Default::default(),
         links: vec![],
+        host: session_search::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }
 }
 

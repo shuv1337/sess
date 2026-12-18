@@ -407,6 +407,9 @@ fn parse_cursor_transcript(
             ),
             is_synthetic: false,
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }))
 }
 

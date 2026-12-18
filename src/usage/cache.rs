@@ -1363,6 +1363,7 @@ mod tests {
             cost_currency: None,
             pricing_version: None,
             idx,
+            host: crate::model::default_host(),
         }
     }
 

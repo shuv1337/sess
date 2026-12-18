@@ -113,7 +113,8 @@ unknown buckets remain visible instead of being guessed away. Source coverage
 also shows assistant-bearing transcript records that have no normalized usage.
 Because those records cannot be filtered by provider/model/time, the source
 coverage table is explicitly full-corpus, unfiltered, and pre-report-dedup; its
-scope is machine-readable as `full_corpus_raw_pre_report_dedup`.
+scope is machine-readable as `full_corpus_raw_pre_report_dedup`
+(`host_corpus_raw_pre_report_dedup` when `--host` limits the corpus).
 
 The report also separates source completeness from analytical quality. It
 shows provider/model attribution, token-semantics provenance, component-total
@@ -178,6 +179,23 @@ under a path that still exists (Codex archiving or compressing a rollout), the
 old row is removed. `sess config --stale-cleanup on` restores the previous
 behaviour of deleting every row whose source is gone; `sess config` shows the
 current setting for the data directory.
+
+### Hosts
+
+Every indexed conversation belongs to a host. A data directory stamps the
+sessions it scans with its default host (`local` unless
+`sess config --default-host <host>` changes it; changing it relabels the rows
+the previous default host owned). The same source path can be indexed once per
+host, and s2code thread/provider grouping never links across hosts.
+`search --host`, `stats --host`, and `usage --host` (repeatable) restrict to one
+or more hosts; the search filter applies before ranking, grouping, and
+`--limit`. `sess view --host <host> --source <path>` opens one host's copy of a
+source; a bare `sess view <path>` that matches several hosts asks for `--host`.
+Stale cleanup only ever inspects rows from the default host.
+
+`sess config --archive-mode on` marks an archive index: no row is ever deleted
+because its source disappeared, moved-session cleanup is skipped, and stale
+cleanup is turned off and cannot be turned back on until archive mode is off.
 
 Use `index --full` to rescan all supported transcript roots, or combine it with
 `--dry-run` to inspect the full prospective update without creating files,

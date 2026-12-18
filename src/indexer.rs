@@ -42,8 +42,9 @@ pub struct IndexStats {
 ///
 /// Bump when the per-document field layout changes in a way that requires a
 /// rebuild of derived documents (e.g. v2: missing workspaces are indexed as
-/// an empty `workspace` term so project-scoped filters can match them).
-const TANTIVY_DOC_VERSION: &str = "2";
+/// an empty `workspace` term so project-scoped filters can match them; v3:
+/// every document carries its conversation's `host`).
+const TANTIVY_DOC_VERSION: &str = "3";
 const TANTIVY_DOC_VERSION_KEY: &str = "tantivy_doc_version";
 const SCAN_WATERMARK_SLACK_MS: i64 = 2_000;
 
@@ -60,6 +61,8 @@ pub struct Indexer {
     semantic: Option<SemanticIndex>,
     data_dir: PathBuf,
     redactor: Redactor,
+    /// Host stamped on every conversation this indexer scans locally.
+    host: String,
 }
 
 impl Indexer {
@@ -78,6 +81,7 @@ impl Indexer {
         let tantivy_path = data_dir.join("tantivy");
 
         let storage = Storage::new(&db_path)?;
+        let host = storage.default_host()?;
         // Don't start writer here - only start it when actually indexing
         // This avoids holding an exclusive file lock when just reading
         let tantivy = TantivyIndex::open_or_create(&tantivy_path)?;
@@ -106,6 +110,7 @@ impl Indexer {
             semantic,
             data_dir: data_dir.to_path_buf(),
             redactor,
+            host,
         })
     }
 
@@ -144,6 +149,7 @@ impl Indexer {
         let mut observed_root_fingerprints = HashMap::new();
         let mut completed_agents = HashSet::new();
         let mut changed_ids = Vec::new();
+        let host = self.host.clone();
 
         let ingest = (|| -> Result<()> {
             for connector in connectors {
@@ -183,14 +189,22 @@ impl Indexer {
                     connector.as_ref(),
                     &roots,
                     plan.since_ts,
-                    &|path| storage.borrow().has_source_path_at(path, last_id),
+                    &|path| {
+                        storage
+                            .borrow()
+                            .has_source_key_at(&host, &path.to_string_lossy(), last_id)
+                    },
                     &mut |mut conv| {
+                        conv.host.clone_from(&host);
                         let redaction = self.redactor.redact_conversation(&mut conv);
                         stats.redactions.merge(&redaction.counts);
                         let mut storage = storage.borrow_mut();
                         if !full
-                            && !storage
-                                .needs_reindex(&conv.source_path, &conv.source_fingerprint)?
+                            && !storage.needs_reindex(
+                                &conv.host,
+                                &conv.source_key(),
+                                &conv.source_fingerprint,
+                            )?
                         {
                             return Ok(());
                         }
@@ -656,6 +670,10 @@ impl Indexer {
         full: bool,
     ) -> Result<IndexDryRunReport> {
         let mut report = IndexDryRunReport::default();
+        let host = match storage {
+            Some(storage) => storage.default_host()?,
+            None => crate::model::default_host(),
+        };
 
         let since_ts = Self::scan_since_ts_from(storage, full)?;
 
@@ -687,16 +705,22 @@ impl Indexer {
                 connector.as_ref(),
                 &roots,
                 scan_since_ts,
-                &|path| storage.map_or(Ok(false), |storage| storage.has_source_path(path)),
+                &|path| {
+                    storage.map_or(Ok(false), |storage| {
+                        storage.has_source_key(&host, &path.to_string_lossy())
+                    })
+                },
                 &mut |mut conv| {
+                    conv.host.clone_from(&host);
                     let redaction = redactor.redact_conversation(&mut conv);
                     report.redactions.merge(&redaction.counts);
+                    let source_key = conv.source_key();
                     let needs_reindex = storage.map_or(Ok(true), |storage| {
-                        storage.needs_reindex(&conv.source_path, &conv.source_fingerprint)
+                        storage.needs_reindex(&conv.host, &source_key, &conv.source_fingerprint)
                     })?;
                     if needs_reindex {
                         let already_present = storage.map_or(Ok(false), |storage| {
-                            storage.has_source_path(&conv.source_path)
+                            storage.has_source_key(&conv.host, &source_key)
                         })?;
                         if already_present {
                             report.would_update += 1;
@@ -721,13 +745,19 @@ impl Indexer {
             Some(storage) => stale_cleanup_enabled(storage)?,
             None => false,
         };
-        if let Some(storage) = storage {
+        report.archive_mode = match storage {
+            Some(storage) => storage.archive_mode_enabled()?,
+            None => false,
+        };
+        if let Some(storage) = storage
+            && !report.archive_mode
+        {
             let exists =
                 |agent, path: &Path| Self::connector_source_exists(connectors, agent, path);
             let (would_delete, uncertain) = if report.stale_cleanup_enabled {
-                storage.classify_missing_sources(&completed_agents, exists)?
+                storage.classify_missing_sources(&host, &completed_agents, exists)?
             } else {
-                storage.classify_moved_sources(&completed_agents, exists)?
+                storage.classify_moved_sources(&host, &completed_agents, exists)?
             };
             report.would_delete = would_delete;
             report.uncertain_paths = uncertain;
@@ -908,13 +938,17 @@ impl Indexer {
         connectors: &[Box<dyn Connector>],
         completed_agents: &HashSet<Agent>,
     ) -> Result<StaleDeletionSummary> {
+        // An archive index keeps every row it was given.
+        if self.storage.archive_mode_enabled()? {
+            return Ok(StaleDeletionSummary::default());
+        }
         let exists = |agent, path: &Path| Self::connector_source_exists(connectors, agent, path);
         let summary = if stale_cleanup_enabled(&self.storage)? {
             self.storage
-                .delete_missing_sources_with(completed_agents, exists)?
+                .delete_missing_sources_with(&self.host, completed_agents, exists)?
         } else {
             self.storage
-                .delete_moved_sources_with(completed_agents, exists)?
+                .delete_moved_sources_with(&self.host, completed_agents, exists)?
         };
         if !summary.deleted_ids.is_empty() {
             self.tantivy.delete_conversations(&summary.deleted_ids)?;
@@ -949,6 +983,7 @@ pub struct IndexDryRunReport {
     pub would_delete: Vec<MissingSource>,
     pub uncertain_paths: Vec<(i64, PathBuf, String)>,
     pub stale_cleanup_enabled: bool,
+    pub archive_mode: bool,
     pub redactions: RedactionCounts,
 }
 
@@ -959,7 +994,15 @@ pub struct IndexDryRunReport {
 pub const STALE_CLEANUP_KEY: &str = "stale_cleanup";
 
 pub fn stale_cleanup_enabled(storage: &Storage) -> Result<bool> {
-    Ok(storage.get_meta(STALE_CLEANUP_KEY)?.as_deref() == Some("on"))
+    Ok(
+        storage.get_meta(STALE_CLEANUP_KEY)?.as_deref() == Some("on")
+            && !storage.archive_mode_enabled()?,
+    )
+}
+
+/// Force the next run to rebuild every Tantivy document from SQLite.
+pub fn invalidate_tantivy_docs(storage: &Storage) -> Result<()> {
+    storage.delete_meta(TANTIVY_DOC_VERSION_KEY)
 }
 
 /// Read-only preview for `sess redact --migrate --dry-run`.
@@ -1053,6 +1096,9 @@ mod tests {
                 usage: vec![],
                 metadata: Default::default(),
                 links: vec![],
+                host: crate::model::default_host(),
+                logical_source_key: None,
+                source_digests: Vec::new(),
             }
         }
     }
@@ -1664,6 +1710,9 @@ mod tests {
             }],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         let mut prepared = conversation;
@@ -1729,6 +1778,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         index_conversation(&mut indexer, &conv, &mut IndexStats::default()).unwrap();
         indexer.tantivy.commit().unwrap();
@@ -1743,6 +1795,117 @@ mod tests {
         assert!(indexer.storage.has_source_path(&missing).unwrap());
 
         indexer.storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        let summary = indexer.delete_missing(&connectors, &completed).unwrap();
+        assert_eq!(summary.deleted_ids.len(), 1);
+    }
+
+    #[test]
+    fn local_scans_stamp_the_default_host_and_stay_on_it() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        Storage::new(&data_dir.join("sess.db"))
+            .unwrap()
+            .set_default_host("shuvdev")
+            .unwrap();
+        let mut indexer = Indexer::new(&data_dir, false).unwrap();
+        let mut other_host = crate::model::Conversation {
+            host: "shuvbot".into(),
+            ..StreamingConnector {
+                root: dir.path().to_path_buf(),
+                rows: &[],
+                recover: false,
+            }
+            .conversation("original", "from shuvbot")
+        };
+        other_host.source_fingerprint = "shuvbot-fp".into();
+        let other_id = indexer
+            .storage
+            .upsert_conversation(&other_host)
+            .unwrap()
+            .conversation_id;
+
+        let connectors: [Box<dyn Connector>; 1] = [Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[("original", "before")],
+            recover: false,
+        })];
+        indexer.index_with_connectors(&connectors, true).unwrap();
+        indexer.index_with_connectors(&connectors, true).unwrap();
+        let rows = indexer.storage.get_all_conversations().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.host.as_str()))
+                .collect::<Vec<_>>(),
+            [(other_id, "shuvbot"), (other_id + 1, "shuvdev")]
+        );
+        let hits = crate::search::query::execute(
+            &crate::search::SearchQuery {
+                host_filter: Some("shuvdev".into()),
+                ..Default::default()
+            },
+            &indexer.tantivy,
+        )
+        .unwrap()
+        .hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].host, "shuvdev");
+
+        // Stale cleanup on this host never touches another host's rows.
+        indexer.storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        let summary = indexer
+            .delete_missing(&connectors, &HashSet::from([Agent::Codex]))
+            .unwrap();
+        assert_eq!(summary.deleted_ids, [other_id + 1]);
+        assert!(
+            indexer
+                .storage
+                .get_conversation(other_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn archive_mode_keeps_rows_whose_sources_disappeared() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&temp_dir.path().to_path_buf(), false).unwrap();
+        indexer.tantivy.start_writer().unwrap();
+        let mut conv = StreamingConnector {
+            root: temp_dir.path().to_path_buf(),
+            rows: &[],
+            recover: false,
+        }
+        .conversation("pruned", "keep me");
+        conv.agent = Agent::ClaudeCode;
+        index_conversation(&mut indexer, &conv, &mut IndexStats::default()).unwrap();
+        indexer.tantivy.commit().unwrap();
+        indexer.storage.set_meta(STALE_CLEANUP_KEY, "on").unwrap();
+        indexer
+            .storage
+            .set_meta(crate::storage::sqlite::ARCHIVE_MODE_KEY, "on")
+            .unwrap();
+        assert!(!stale_cleanup_enabled(&indexer.storage).unwrap());
+
+        let connectors: Vec<Box<dyn Connector>> = vec![Box::new(
+            crate::connectors::claude_code::ClaudeCodeConnector::with_homes(None, None, None),
+        )];
+        let completed = HashSet::from([Agent::ClaudeCode]);
+        let preview = Indexer::index_dry_run_with_connectors(
+            Some(&indexer.storage),
+            &[],
+            &indexer.redactor,
+            false,
+        )
+        .unwrap();
+        assert!(preview.archive_mode && preview.would_delete.is_empty());
+        let summary = indexer.delete_missing(&connectors, &completed).unwrap();
+        assert!(summary.deleted_ids.is_empty());
+        assert_eq!(indexer.storage.stats().unwrap().total_conversations, 1);
+
+        indexer
+            .storage
+            .set_meta(crate::storage::sqlite::ARCHIVE_MODE_KEY, "off")
+            .unwrap();
         let summary = indexer.delete_missing(&connectors, &completed).unwrap();
         assert_eq!(summary.deleted_ids.len(), 1);
     }
@@ -1779,6 +1942,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         let mut stats = IndexStats::default();
@@ -1829,6 +1995,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         // Index twice with same fingerprint

@@ -42,6 +42,9 @@ fn make_conv(agent: Agent, path: &std::path::Path, content: &str, ts: i64) -> Co
         usage: vec![],
         metadata: Default::default(),
         links: vec![],
+        host: session_search::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }
 }
 
@@ -210,7 +213,7 @@ fn moved_session_rows_are_removed_but_pruned_and_subagent_rows_are_kept() {
 
     let detected = HashSet::from([Agent::Codex, Agent::ClaudeCode]);
     let summary = storage
-        .delete_moved_sources_with(&detected, |_, path| Ok(path.try_exists()?))
+        .delete_moved_sources_with("local", &detected, |_, path| Ok(path.try_exists()?))
         .unwrap();
     assert_eq!(summary.deleted_paths, vec![old_rollout]);
     assert!(storage.has_source_path(&pruned).unwrap());

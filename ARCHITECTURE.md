@@ -149,12 +149,19 @@ Responsibilities:
 - embedding read/write
 
 Schema tables:
-- `conversations`
+- `conversations` (identity: `UNIQUE(host, agent, logical_source_key)`)
 - `messages`
 - `usage_events`
 - `embeddings`
+- `conversation_links`
+- `conversation_source_digests` (per-host source file SHA-256s)
+- `host_scan_state`, `receipt_cursors` (multi-host archive cursors)
 - `meta`
 - `schema_migrations`
+
+Migrations that recreate a parent table set `requires_table_rebuild`; the
+runner applies them with `foreign_keys` off and `legacy_alter_table` on, and
+commits only when `PRAGMA foreign_key_check` is empty.
 
 ## 5.4 Search index (`src/search/index.rs`)
 Tantivy wrapper:
@@ -165,7 +172,7 @@ Tantivy wrapper:
 
 ## 5.5 Query execution (`src/search/query.rs`)
 - builds boolean/term/range queries
-- applies filters (agent/workspace/time)
+- applies filters (agent/host/workspace/time) inside the Tantivy query
 - supports ranking modes (recent/balanced/relevance/newest/oldest)
 - snippet generation
 - RRF fusion for hybrid mode

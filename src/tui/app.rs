@@ -168,6 +168,7 @@ impl App {
             text: self.query.clone(),
             agent_filter: self.agent_filter,
             workspace_filter: None,
+            host_filter: None,
             scope_roots: if self.scope_enabled {
                 self.scope.as_ref().map(|s| s.roots.clone())
             } else {
@@ -589,6 +590,7 @@ mod tests {
         SearchResult {
             conversation_id: id,
             agent: Agent::PiAgent,
+            host: crate::model::default_host(),
             title: Some("test".to_string()),
             workspace: Some("/tmp".to_string()),
             source_path: "/tmp/session.jsonl".to_string(),
@@ -659,6 +661,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         let upsert = storage.upsert_conversation(&conv).unwrap();

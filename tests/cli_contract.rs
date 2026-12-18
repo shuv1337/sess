@@ -88,6 +88,9 @@ fn make_conversation(
         }],
         metadata: Default::default(),
         links: vec![],
+        host: session_search::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }
 }
 
@@ -950,4 +953,206 @@ fn cli_usage_reports_prompt_cache_health_in_every_format() {
     assert!(html.contains("Cache &lt;heavy&gt; session"));
     assert!(!html.contains("Cache <heavy> session"));
     assert!(!html.contains("https://"));
+}
+
+fn sess_command(data_dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("sess").expect("sess binary");
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("--no-auto-index")
+        .arg("--no-semantic")
+        .arg("--all");
+    cmd
+}
+
+fn json_stdout(cmd: &mut Command) -> Value {
+    let assert = cmd.assert().success();
+    serde_json::from_slice(&assert.get_output().stdout).expect("json output")
+}
+
+fn seed_hosts(rows: &[(&str, &str, &str, i64)]) -> (TempDir, PathBuf, Vec<i64>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let mut storage = Storage::new(&data_dir.join("sess.db")).expect("storage");
+    let mut tantivy = TantivyIndex::open_or_create(&data_dir.join("tantivy")).expect("tantivy");
+    tantivy.start_writer().expect("writer");
+    let mut ids = Vec::new();
+    for (host, source_path, content, started_at) in rows {
+        let mut conv = make_conversation(
+            Agent::Codex,
+            "/home/user/repos/fleet",
+            source_path,
+            content,
+            content,
+            *started_at,
+        );
+        conv.host = host.to_string();
+        let id = storage
+            .upsert_conversation(&conv)
+            .expect("upsert")
+            .conversation_id;
+        tantivy.add_conversation(&conv, id).expect("index");
+        ids.push(id);
+    }
+    tantivy.commit().expect("commit");
+    (tmp, data_dir, ids)
+}
+
+#[test]
+fn cli_host_filter_applies_before_ranking_and_limit() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut rows = Vec::new();
+    let paths: Vec<String> = (0..35)
+        .map(|n| format!("/tmp/sess/fleet-{n}.jsonl"))
+        .collect();
+    for (n, path) in paths.iter().enumerate() {
+        let (host, started_at) = if n < 30 {
+            ("shuvdev", now - n as i64)
+        } else {
+            ("shuvbot", now - 1_000_000 - n as i64)
+        };
+        rows.push((host, path.as_str(), "fleet rollout notes", started_at));
+    }
+    let (_tmp, data_dir, ids) = seed_hosts(&rows);
+
+    let bot = run_search(
+        &data_dir,
+        &[
+            "fleet",
+            "--host",
+            "shuvbot",
+            "--limit",
+            "5",
+            "--ranking",
+            "newest",
+            "--json",
+        ],
+    );
+    assert_eq!(bot["total_hits"], 5);
+    let hits = bot["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 5);
+    assert!(hits.iter().all(|hit| hit["host"] == "shuvbot"));
+    let mut hit_ids: Vec<i64> = hits.iter().map(|hit| hit["id"].as_i64().unwrap()).collect();
+    hit_ids.sort_unstable();
+    assert_eq!(hit_ids, ids[30..]);
+
+    let unfiltered = run_search(
+        &data_dir,
+        &["fleet", "--limit", "5", "--ranking", "newest", "--json"],
+    );
+    assert_eq!(unfiltered["total_hits"], 35);
+    assert!(
+        unfiltered["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["host"] == "shuvdev")
+    );
+
+    let stats = json_stdout(sess_command(&data_dir).args(["stats", "--host", "shuvbot", "--json"]));
+    assert_eq!(stats["host"], "shuvbot");
+    assert_eq!(stats["total_conversations"], 5);
+    assert_eq!(stats["hosts"]["shuvbot"]["conversations"], 5);
+    assert!(stats["hosts"].get("shuvdev").is_none());
+
+    let usage = run_usage_json(&data_dir, &["--host", "shuvbot"]);
+    assert_eq!(usage["indexed_conversations"], 5);
+    assert_eq!(usage["filters"]["hosts"], serde_json::json!(["shuvbot"]));
+    assert_eq!(
+        usage["source_coverage_scope"],
+        "host_corpus_raw_pre_report_dedup"
+    );
+    assert_eq!(usage["totals"]["api_calls"], 5);
+
+    sess_command(&data_dir)
+        .args(["search", "fleet", "--host", "../etc"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn cli_view_resolves_a_source_on_the_requested_host() {
+    let path = "/home/shuv/.claude/projects/-repo/shared.jsonl";
+    let (_tmp, data_dir, ids) = seed_hosts(&[
+        ("shuvdev", path, "dev copy", 1_000),
+        ("shuvbot", path, "bot copy", 2_000),
+    ]);
+
+    for (host, id, content) in [
+        ("shuvdev", ids[0], "dev copy"),
+        ("shuvbot", ids[1], "bot copy"),
+    ] {
+        let view = json_stdout(
+            sess_command(&data_dir).args(["view", "--host", host, "--source", path, "--json"]),
+        );
+        assert_eq!(view["host"], host);
+        assert_eq!(view["messages"][0]["content"], content, "{id}");
+        let positional =
+            json_stdout(sess_command(&data_dir).args(["view", "--host", host, path, "--json"]));
+        assert_eq!(positional["host"], host);
+    }
+
+    let ambiguous = sess_command(&data_dir)
+        .args(["view", path])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&ambiguous.get_output().stderr).into_owned();
+    assert!(stderr.contains("shuvbot, shuvdev"), "{stderr}");
+
+    // The default host (local) has no copy of this source.
+    sess_command(&data_dir)
+        .args(["view", "--source", path])
+        .assert()
+        .failure();
+    // A conversation ID on another host is not this host's conversation.
+    sess_command(&data_dir)
+        .args(["view", "--host", "shuvdev", &ids[1].to_string()])
+        .assert()
+        .failure();
+    sess_command(&data_dir)
+        .args(["view", &ids[0].to_string(), "--source", path])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn cli_archive_mode_disables_and_refuses_stale_cleanup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+
+    let config = json_stdout(sess_command(&data_dir).args(["config", "--json"]));
+    assert_eq!(config["archive_mode"], "off");
+    assert_eq!(config["default_host"], "local");
+
+    sess_command(&data_dir)
+        .args(["config", "--stale-cleanup", "on"])
+        .assert()
+        .success();
+    let config =
+        json_stdout(sess_command(&data_dir).args(["config", "--archive-mode", "on", "--json"]));
+    assert_eq!(config["archive_mode"], "on");
+    assert_eq!(config["stale_cleanup"], "off");
+
+    let refused = sess_command(&data_dir)
+        .args(["config", "--stale-cleanup", "on"])
+        .assert()
+        .failure();
+    assert!(String::from_utf8_lossy(&refused.get_output().stderr).contains("archive_mode"));
+    sess_command(&data_dir)
+        .args(["config", "--archive-mode", "off", "--stale-cleanup", "on"])
+        .assert()
+        .success();
+
+    let config = json_stdout(sess_command(&data_dir).args([
+        "config",
+        "--default-host",
+        "shuvdev",
+        "--json",
+    ]));
+    assert_eq!(config["default_host"], "shuvdev");
+    assert_eq!(config["stale_cleanup"], "on");
+    sess_command(&data_dir)
+        .args(["config", "--default-host", "has space"])
+        .assert()
+        .failure();
 }

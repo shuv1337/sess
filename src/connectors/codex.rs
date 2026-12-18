@@ -749,6 +749,9 @@ fn parse_codex_jsonl(path: &Path) -> Result<Option<Conversation>> {
             record_kind: Some(record_kind.to_string()),
             is_synthetic: false,
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }))
 }
 
@@ -952,6 +955,9 @@ fn parse_codex_json(path: &Path) -> Result<Option<Conversation>> {
             record_kind: Some("top_level".to_string()),
             ..ConversationMetadata::default()
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }))
 }
 

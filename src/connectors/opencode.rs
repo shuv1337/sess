@@ -1159,6 +1159,9 @@ fn scan_legacy_storage(
                             // retains its organic-only contract.
                             is_synthetic: session.recovered,
                         },
+                        host: crate::model::default_host(),
+                        logical_source_key: None,
+                        source_digests: Vec::new(),
                     }),
                     complete,
                 ))
@@ -1577,6 +1580,9 @@ fn scan_opencode_database_matching(
                 }),
                 is_synthetic: false,
             },
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         });
     }
     Ok(conversations)

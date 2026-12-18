@@ -686,6 +686,9 @@ fn build_conversation(
             parent_external_id: parent,
             is_synthetic: false,
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     };
     (has_chunks, conversation)
 }

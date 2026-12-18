@@ -426,6 +426,9 @@ fn scan_database(root: &Path, db_path: &Path) -> Result<Vec<Conversation>> {
             usage,
             links: vec![],
             metadata,
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         });
     }
     Ok(conversations)
