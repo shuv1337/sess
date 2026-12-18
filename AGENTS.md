@@ -15,6 +15,8 @@
 - Codex CLI active and archived rollouts live under `$CODEX_HOME/{sessions,archived_sessions}` (default `~/.codex`). Modern rollout timestamps are RFC 3339 strings; use `model::parse_timestamp` rather than numeric-only parsing.
 - Claude Code `source_path` is the transcript's canonical path, so symlinked or re-spelled roots (`CLAUDE_CONFIG_DIR`, `S2CODE_HOME`, s2code manifests) never index one file twice; subagent files keep their own paths.
 - Antigravity reads WAL-mode summary databases from a private temp copy so SQLite never creates `-wal`/`-shm` files beside the source. Never open a changing source database with `immutable=1`.
+- Connectors read ambient env (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `S2CODE_HOME`, Pi/OpenCode overrides) only in `new()`. Source-home constructors (`for_view`, `with_homes`) must never consult env or the process home; `tests/source_home_and_receipts.rs` guards this with canaries.
+- Source-home rows are keyed by archive-relative `home/...`/`ext/<id>/...` paths; any read outside the view or a backing root is refused and leaves the host's agent scan incomplete.
 - Keep connector scan telemetry structured with agent, root, discovered/parsed counts, and parse errors.
 
 ## Validation

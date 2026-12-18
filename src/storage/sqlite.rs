@@ -13,11 +13,13 @@ use rusqlite::{
 #[cfg(test)]
 use rusqlite::types::Value as SqliteValue;
 
+use crate::connectors::source_home::SourceHomeConfig;
 use crate::model::{
     Agent, Conversation, ConversationLink, ConversationMetadata, DEFAULT_HOST, Message, Role,
     S2CODE_PROVIDER_LINK_KIND, SourceDigest, SourceFile, UsageGrain, UsageMetadata, UsageRecord,
     validate_host,
 };
+use crate::receipts::ReceiptCursor;
 use crate::usage::{ConversationLabel, SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
 /// A DB row whose backing source file is missing on disk.
@@ -60,6 +62,21 @@ const S2CODE_THREAD_LOOKUP_SQL: &str =
     "SELECT id, source_path, logical_source_key FROM conversations
      WHERE host = ?1 AND agent = 's2code' AND external_id = ?2
      ORDER BY id LIMIT 1";
+
+/// Data-dir setting: JSON array of source homes (`SourceHomeConfig`). When
+/// non-empty, indexing reads these hosts' archived homes instead of the
+/// local home.
+pub const SOURCE_HOMES_KEY: &str = "source_homes_json";
+
+/// Scan cursor of one `(host, agent)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostScanState {
+    pub parser_revision: Option<String>,
+    pub redactor_fingerprint: Option<String>,
+    pub root_fingerprint: Option<String>,
+    pub last_scan_ts: Option<i64>,
+    pub complete: bool,
+}
 
 /// Settings `sess config` changes together.
 #[derive(Debug, Default, Clone)]
@@ -1337,6 +1354,133 @@ impl Storage {
     /// rows because a source disappeared.
     pub fn archive_mode_enabled(&self) -> Result<bool> {
         Ok(self.get_meta(ARCHIVE_MODE_KEY)?.as_deref() == Some("on"))
+    }
+
+    /// Source homes this data directory indexes instead of the local home.
+    pub fn source_homes(&self) -> Result<Vec<SourceHomeConfig>> {
+        match self.get_meta(SOURCE_HOMES_KEY)? {
+            Some(value) if !value.trim().is_empty() => {
+                serde_json::from_str(&value).context("Invalid persisted source_homes_json")
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub fn set_source_homes(&self, homes: &[SourceHomeConfig]) -> Result<()> {
+        for home in homes {
+            validate_host(&home.host)?;
+        }
+        self.set_meta(SOURCE_HOMES_KEY, &serde_json::to_string(homes)?)
+    }
+
+    /// Scan cursor for one host's agent.
+    pub fn host_scan_state(&self, host: &str, agent: Agent) -> Result<Option<HostScanState>> {
+        if !self.has_host_columns {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT parser_revision, redactor_fingerprint, root_fingerprint, last_scan_ts,
+                        complete
+                 FROM host_scan_state WHERE host = ?1 AND agent = ?2",
+                [host, agent.slug()],
+                |row| {
+                    Ok(HostScanState {
+                        parser_revision: row.get(0)?,
+                        redactor_fingerprint: row.get(1)?,
+                        root_fingerprint: row.get(2)?,
+                        last_scan_ts: row.get(3)?,
+                        complete: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Record a completed scan of one host's agent.
+    pub fn record_host_scan(&self, host: &str, agent: Agent, state: &HostScanState) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO host_scan_state
+                 (host, agent, parser_revision, redactor_fingerprint, root_fingerprint,
+                  last_scan_ts, complete, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (host, agent) DO UPDATE SET
+                 parser_revision = excluded.parser_revision,
+                 redactor_fingerprint = excluded.redactor_fingerprint,
+                 root_fingerprint = excluded.root_fingerprint,
+                 last_scan_ts = excluded.last_scan_ts,
+                 complete = excluded.complete,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![
+                host,
+                agent.slug(),
+                state.parser_revision,
+                state.redactor_fingerprint,
+                state.root_fingerprint,
+                state.last_scan_ts,
+                state.complete,
+                chrono::Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mark one host's agent for an unbounded rescan, keeping its cursor.
+    pub fn mark_host_scan_incomplete(&self, host: &str, agent: Agent) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO host_scan_state (host, agent, complete, updated_at)
+             VALUES (?1, ?2, 0, ?3)
+             ON CONFLICT (host, agent) DO UPDATE SET
+                 complete = 0, updated_at = excluded.updated_at",
+            rusqlite::params![host, agent.slug(), chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// How far `host`'s receipt log has been indexed.
+    pub fn receipt_cursor(&self, host: &str) -> Result<Option<ReceiptCursor>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT receipts_path, file_inode, file_offset, last_seq
+                 FROM receipt_cursors WHERE host = ?",
+                [host],
+                |row| {
+                    Ok(ReceiptCursor {
+                        receipts_path: row.get(0)?,
+                        file_inode: row.get(1)?,
+                        file_offset: row.get(2)?,
+                        last_seq: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Advance `host`'s receipt cursor. Call only after the batch it covers
+    /// is committed to SQLite and Tantivy.
+    pub fn set_receipt_cursor(&self, host: &str, cursor: &ReceiptCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO receipt_cursors
+                 (host, receipts_path, file_inode, file_offset, last_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (host) DO UPDATE SET
+                 receipts_path = excluded.receipts_path,
+                 file_inode = excluded.file_inode,
+                 file_offset = excluded.file_offset,
+                 last_seq = excluded.last_seq,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![
+                host,
+                cursor.receipts_path,
+                cursor.file_inode,
+                cursor.file_offset,
+                cursor.last_seq,
+                chrono::Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Change the default host, relabelling the rows the previous default

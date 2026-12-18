@@ -127,6 +127,34 @@ pub enum Commands {
         /// Show what would change without writing to SQLite or Tantivy.
         #[arg(long, conflicts_with = "rebuild")]
         dry_run: bool,
+
+        /// Index another host's archived home instead of this machine's
+        /// (repeatable, saved in the data directory). DIR is the host's view
+        /// directory, holding `home/`, optional `ext/<id>/`, and
+        /// `.sess-meta/roots.json`.
+        #[arg(long = "source-home", value_name = "HOST=DIR")]
+        source_home: Vec<String>,
+
+        /// A directory a source home's view may link into, e.g. the host's raw
+        /// archive or SQLite replica (repeatable, saved). Reads that resolve
+        /// anywhere else are refused.
+        #[arg(long = "backing-root", value_name = "HOST=DIR")]
+        backing_root: Vec<String>,
+
+        /// Only index this configured source home
+        #[arg(long, value_name = "HOST", conflicts_with = "rebuild")]
+        host: Option<String>,
+
+        /// Index only the files named in this `sess-receipt.v1` receipt log
+        /// past the host's saved cursor; the cursor advances only after
+        /// everything is committed
+        #[arg(
+            long,
+            value_name = "RECEIPTS_JSONL",
+            requires = "host",
+            conflicts_with_all = ["full", "rebuild", "dry_run"]
+        )]
+        paths_from: Option<PathBuf>,
     },
 
     /// Redact secrets already stored in the index
@@ -245,6 +273,19 @@ pub enum Commands {
         /// host are relabelled.
         #[arg(long, value_name = "HOST")]
         default_host: Option<String>,
+
+        /// Index another host's archived home instead of this machine's
+        /// (repeatable). See `sess index --source-home`.
+        #[arg(long = "source-home", value_name = "HOST=DIR")]
+        source_home: Vec<String>,
+
+        /// A directory a source home's view may link into (repeatable)
+        #[arg(long = "backing-root", value_name = "HOST=DIR")]
+        backing_root: Vec<String>,
+
+        /// Stop indexing a source home; its indexed sessions are kept
+        #[arg(long = "remove-source-home", value_name = "HOST")]
+        remove_source_home: Vec<String>,
 
         /// Output as JSON
         #[arg(long)]
@@ -623,6 +664,7 @@ mod tests {
                 dry_run,
                 full,
                 rebuild,
+                ..
             }) => {
                 assert!(dry_run);
                 assert!(!full);
@@ -640,6 +682,7 @@ mod tests {
                 dry_run,
                 full,
                 rebuild,
+                ..
             }) => {
                 assert!(dry_run);
                 assert!(full);
@@ -647,6 +690,47 @@ mod tests {
             }
             _ => panic!("expected Index"),
         }
+    }
+
+    #[test]
+    fn cli_parses_receipt_indexing_and_requires_a_host() {
+        let cli = Cli::try_parse_from([
+            "sess",
+            "index",
+            "--source-home",
+            "shuvdev=/view/shuvdev",
+            "--host",
+            "shuvdev",
+            "--paths-from",
+            "/receipts/shuvdev.jsonl",
+        ])
+        .expect("parse");
+        match cli.command {
+            Some(Commands::Index {
+                source_home,
+                host,
+                paths_from,
+                ..
+            }) => {
+                assert_eq!(source_home, ["shuvdev=/view/shuvdev"]);
+                assert_eq!(host.as_deref(), Some("shuvdev"));
+                assert_eq!(paths_from, Some(PathBuf::from("/receipts/shuvdev.jsonl")));
+            }
+            _ => panic!("expected Index"),
+        }
+        assert!(Cli::try_parse_from(["sess", "index", "--paths-from", "r.jsonl"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "sess",
+                "index",
+                "--full",
+                "--host",
+                "h",
+                "--paths-from",
+                "r.jsonl"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

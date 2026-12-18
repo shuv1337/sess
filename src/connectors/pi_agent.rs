@@ -11,15 +11,16 @@ use walkdir::WalkDir;
 
 use crate::connectors::s2code_homes::path_identity;
 use crate::connectors::{
-    Connector, ConnectorScan, RootOrigin, SourceRoot, file_modified_since, json_f64, json_u64,
-    normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
+    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, file_modified_since, json_f64,
+    json_u64, normalized_token_total, parse_role, root_paths, s2code_homes, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, UsageMetadata, UsageRecord,
     pi_session_id_from_path, source_fingerprint,
 };
 
-const PARSER_REVISION: &str = "6";
+/// Revision 7: legacy `.clawdbot/agents/` sessions are `automation` records.
+const PARSER_REVISION: &str = "7";
 
 const PI_STANDARD_TOKEN_SEMANTICS: &str = "pi.reported-total-with-additive-components.v1";
 const PI_CURSOR_TOKEN_SEMANTICS: &str = "pi.cursor-sdk.cumulative-reported-total.v1";
@@ -28,12 +29,40 @@ const PI_GOOGLE_TOKEN_SEMANTICS: &str = "pi.google.input-includes-cache-read.v1"
 pub struct PiAgentConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
+    env: PiEnv,
+    /// Relocated roots already discovered by the caller (source home views).
+    relocated: Option<s2code_homes::ProviderRoots>,
+    /// Roots registered explicitly (a source home's `roots.json`). Kept out
+    /// of default discovery, e.g. a legacy `.clawdbot` session directory.
+    extra_session_roots: Vec<PathBuf>,
+}
+
+/// Pi root overrides read from the environment once, at construction.
+#[derive(Debug, Clone, Default)]
+struct PiEnv {
+    legacy_dir: Option<PathBuf>,
+    additional_dirs: Option<OsString>,
+    shiv_agent_dir: Option<String>,
+    openclaw_home: Option<String>,
+}
+
+impl PiEnv {
+    fn from_process() -> Self {
+        Self {
+            legacy_dir: std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from),
+            additional_dirs: std::env::var_os("SESS_PI_AGENT_DIRS"),
+            shiv_agent_dir: std::env::var("SHIV_AGENT_DIR").ok(),
+            openclaw_home: std::env::var("OPENCLAW_HOME").ok(),
+        }
+    }
 }
 
 pub(crate) struct PiFamilyConnector {
     agent: Agent,
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
+    env: PiEnv,
+    relocated: Option<s2code_homes::ProviderRoots>,
     root_suffix: &'static str,
     accept_any_jsonl: bool,
     deduplicate_standard_pi: bool,
@@ -66,9 +95,26 @@ impl PiFamilyConnector {
             agent,
             home_dir: dirs::home_dir(),
             s2code_home: s2code_homes::env_home(),
+            env: PiEnv::from_process(),
+            relocated: None,
             root_suffix,
             accept_any_jsonl,
             deduplicate_standard_pi,
+        }
+    }
+
+    /// The same connector over an archived home, without the environment.
+    pub(crate) fn for_view(
+        self,
+        home_dir: PathBuf,
+        relocated: s2code_homes::ProviderRoots,
+    ) -> Self {
+        Self {
+            home_dir: Some(home_dir),
+            s2code_home: None,
+            env: PiEnv::default(),
+            relocated: Some(relocated),
+            ..self
         }
     }
 
@@ -80,7 +126,11 @@ impl PiFamilyConnector {
     }
 
     fn pi_helper(&self) -> PiAgentConnector {
-        PiAgentConnector::with_homes(self.home_dir.clone(), self.s2code_home.clone())
+        PiAgentConnector {
+            env: self.env.clone(),
+            relocated: self.relocated.clone(),
+            ..PiAgentConnector::with_homes(self.home_dir.clone(), self.s2code_home.clone())
+        }
     }
 
     fn excluded_session_ids(&self) -> HashSet<String> {
@@ -94,20 +144,45 @@ impl PiFamilyConnector {
 
 impl PiAgentConnector {
     pub fn new() -> Self {
-        Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+        Self {
+            env: PiEnv::from_process(),
+            ..Self::with_homes(dirs::home_dir(), s2code_homes::env_home())
+        }
     }
 
+    /// A connector over these homes that never consults the environment.
     pub(crate) fn with_homes(home_dir: Option<PathBuf>, s2code_home: Option<PathBuf>) -> Self {
         Self {
             home_dir,
             s2code_home,
+            env: PiEnv::default(),
+            relocated: None,
+            extra_session_roots: Vec::new(),
         }
     }
 
+    /// A connector over an archived home that never consults the environment.
+    pub(crate) fn for_view(home_dir: PathBuf, relocated: s2code_homes::ProviderRoots) -> Self {
+        Self {
+            relocated: Some(relocated),
+            ..Self::with_homes(Some(home_dir), None)
+        }
+    }
+
+    /// Also scan these explicitly registered roots. A root holding
+    /// `sessions/` or `agents/` uses the usual layouts; any other root is a
+    /// session directory itself.
+    pub(crate) fn with_extra_session_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.extra_session_roots = roots;
+        self
+    }
+
     fn pi_dirs(&self) -> Vec<SourceRoot> {
-        let legacy_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
-        let additional_dirs = std::env::var_os("SESS_PI_AGENT_DIRS");
-        Self::pi_dirs_for(self.home_dir.as_deref(), legacy_dir, additional_dirs)
+        Self::pi_dirs_for(
+            self.home_dir.as_deref(),
+            self.env.legacy_dir.clone(),
+            self.env.additional_dirs.clone(),
+        )
     }
 
     fn pi_dirs_for(
@@ -136,9 +211,8 @@ impl PiAgentConnector {
         roots
     }
 
-    fn agent_dir(&self, env: &str, default: &str) -> Option<SourceRoot> {
-        std::env::var(env)
-            .ok()
+    fn agent_dir(&self, configured: Option<&String>, default: &str) -> Option<SourceRoot> {
+        configured
             .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
             .or_else(|| {
                 self.home_dir
@@ -148,8 +222,19 @@ impl PiAgentConnector {
     }
 
     fn manifest_sessions(&self) -> Vec<SourceRoot> {
-        s2code_homes::discover_with(self.home_dir.as_deref(), self.s2code_home.as_deref())
-            .pi_sessions
+        s2code_homes::resolve(
+            self.relocated.as_ref(),
+            self.home_dir.as_deref(),
+            self.s2code_home.as_deref(),
+        )
+        .pi_sessions
+    }
+
+    /// Explicit roots that are session directories themselves.
+    fn direct_extra_session_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.extra_session_roots
+            .iter()
+            .filter(|root| !root.join("sessions").is_dir() && !root.join("agents").is_dir())
     }
 
     fn session_roots_for_scan(
@@ -333,6 +418,8 @@ impl PiAgentConnector {
         Ok(ConnectorScan::new(conversations, complete))
     }
 
+    /// Roots scanned as session directories themselves: s2code manifest
+    /// sessions and explicit session roots.
     fn manifest_session_paths(&self, agent: Agent) -> HashSet<PathBuf> {
         if agent != Agent::PiAgent {
             return HashSet::new();
@@ -340,7 +427,71 @@ impl PiAgentConnector {
         self.manifest_sessions()
             .iter()
             .map(|root| path_identity(&root.path))
+            .chain(
+                self.direct_extra_session_roots()
+                    .map(|root| path_identity(root)),
+            )
             .collect()
+    }
+
+    /// Parse only `targets` that a scan of `roots` would select.
+    fn scan_targets(
+        &self,
+        roots: &[PathBuf],
+        agent: Agent,
+        accept_any_jsonl: bool,
+        excluded_session_ids: &HashSet<String>,
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let manifest_sessions = self.manifest_session_paths(agent);
+        let mut summary = ScanSummary {
+            conversations: 0,
+            complete: true,
+        };
+        let mut session_roots = Vec::new();
+        for root in roots {
+            let (found, complete) = self.session_roots_for_scan(root, agent, &manifest_sessions);
+            summary.complete &= complete;
+            session_roots.extend(found);
+        }
+        let mut targets: Vec<_> = targets
+            .iter()
+            .filter(|path| session_roots.iter().any(|root| path.starts_with(root)))
+            .filter(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+                    && (accept_any_jsonl || is_supported_session_filename(name))
+            })
+            .collect();
+        targets.sort();
+        for path in targets {
+            if session_id_from_header(path).is_some_and(|id| excluded_session_ids.contains(&id)) {
+                continue;
+            }
+            match parse_pi_family_session(path, agent) {
+                Ok(Some(conv)) => {
+                    summary.conversations += 1;
+                    visitor(conv)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    summary.complete = false;
+                    tracing::warn!(
+                        agent = agent.slug(),
+                        source_path = %path.display(),
+                        scan_kind = "paths",
+                        error = %error,
+                        "Failed to parse Pi Agent session"
+                    );
+                }
+            }
+        }
+        Ok(summary)
     }
 }
 
@@ -398,10 +549,16 @@ impl Connector for PiAgentConnector {
         let mut roots = self.pi_dirs();
         s2code_homes::merge_roots(
             &mut roots,
-            self.agent_dir("SHIV_AGENT_DIR", ".local/share/shiv")
+            self.agent_dir(self.env.shiv_agent_dir.as_ref(), ".local/share/shiv")
                 .into_iter()
-                .chain(self.agent_dir("OPENCLAW_HOME", ".openclaw"))
+                .chain(self.agent_dir(self.env.openclaw_home.as_ref(), ".openclaw"))
                 .filter(|root| !root.path.as_os_str().is_empty()),
+        );
+        s2code_homes::merge_roots(
+            &mut roots,
+            self.extra_session_roots
+                .iter()
+                .map(|root| SourceRoot::new(root.clone(), RootOrigin::Explicit)),
         );
         let manifest_sessions = self.manifest_sessions();
         if manifest_sessions.is_empty() {
@@ -459,6 +616,22 @@ impl Connector for PiAgentConnector {
                 }
                 Ok(!is_indexed(path)?)
             },
+        )
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        self.scan_targets(
+            roots,
+            Agent::PiAgent,
+            false,
+            &HashSet::new(),
+            targets,
+            visitor,
         )
     }
 
@@ -530,6 +703,22 @@ impl Connector for PiFamilyConnector {
                 }
                 Ok(!is_indexed(path)?)
             },
+        )
+    }
+
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        self.pi_helper().scan_targets(
+            roots,
+            self.agent,
+            self.accept_any_jsonl,
+            &self.excluded_session_ids(),
+            targets,
+            visitor,
         )
     }
 
@@ -972,7 +1161,9 @@ fn parse_pi_family_session(path: &Path, agent: Agent) -> Result<Option<Conversat
         "test"
     } else if hierarchy_child {
         "child_agent"
-    } else if path_has_segment(path, "/.openclaw/agents/") {
+    } else if path_has_segment(path, "/.openclaw/agents/")
+        || path_has_segment(path, "/.clawdbot/agents/")
+    {
         "automation"
     } else {
         "top_level"
@@ -1703,6 +1894,8 @@ mod tests {
             agent: Agent::Factory,
             home_dir: Some(home.path().to_path_buf()),
             s2code_home: None,
+            env: PiEnv::default(),
+            relocated: None,
             root_suffix: ".factory",
             accept_any_jsonl: false,
             deduplicate_standard_pi: false,
@@ -1738,6 +1931,8 @@ mod tests {
             agent: Agent::OhMyPi,
             home_dir: Some(home.path().to_path_buf()),
             s2code_home: None,
+            env: PiEnv::default(),
+            relocated: None,
             root_suffix: ".omp/agent",
             accept_any_jsonl: false,
             deduplicate_standard_pi: true,
@@ -1793,6 +1988,8 @@ mod tests {
             agent: Agent::Shuvlr,
             home_dir: Some(home.path().to_path_buf()),
             s2code_home: None,
+            env: PiEnv::default(),
+            relocated: None,
             root_suffix: ".shuvlr",
             accept_any_jsonl: true,
             deduplicate_standard_pi: false,

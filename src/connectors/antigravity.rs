@@ -52,6 +52,8 @@ const HARNESS_PREVIEW_PREFIX: &str = "<t3_code_instructions>";
 pub struct AntigravityConnector {
     home_dir: Option<PathBuf>,
     s2code_home: Option<PathBuf>,
+    /// Relocated roots already discovered by the caller (source home views).
+    relocated: Option<s2code_homes::ProviderRoots>,
     sources: Mutex<ScanSources>,
 }
 
@@ -82,7 +84,16 @@ impl AntigravityConnector {
         Self {
             home_dir,
             s2code_home,
+            relocated: None,
             sources: Mutex::default(),
+        }
+    }
+
+    /// A connector over an archived home that never consults the environment.
+    pub(crate) fn for_view(home_dir: PathBuf, relocated: s2code_homes::ProviderRoots) -> Self {
+        Self {
+            relocated: Some(relocated),
+            ..Self::with_homes(Some(home_dir), None)
         }
     }
 
@@ -96,7 +107,12 @@ impl AntigravityConnector {
             .to_vec();
         s2code_homes::merge_roots(
             &mut roots,
-            s2code_homes::discover_with(Some(home), self.s2code_home.as_deref()).antigravity,
+            s2code_homes::resolve(
+                self.relocated.as_ref(),
+                Some(home),
+                self.s2code_home.as_deref(),
+            )
+            .antigravity,
         );
         roots
     }

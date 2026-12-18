@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -97,6 +98,8 @@ pub enum RootOrigin {
     Env,
     S2codeManifest,
     Glob,
+    /// Registered explicitly, e.g. by a source home's `roots.json`.
+    Explicit,
 }
 
 impl RootOrigin {
@@ -106,6 +109,7 @@ impl RootOrigin {
             Self::Env => "env",
             Self::S2codeManifest => "s2code-manifest",
             Self::Glob => "glob",
+            Self::Explicit => "explicit",
         }
     }
 }
@@ -238,6 +242,36 @@ pub trait Connector: Send + Sync {
     ) -> Result<ScanSummary> {
         self.scan_unindexed_sources(roots, since_ts, is_indexed)?
             .visit(visitor)
+    }
+
+    /// Visit only conversations read from `targets`, files under `roots`
+    /// named by archive receipts. File-backed connectors override this to
+    /// parse just those files. The default parses every source under
+    /// `roots` and keeps conversations that read a target, which is correct
+    /// for connectors whose conversations span several files.
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut conversations = 0;
+        let summary = self.scan_streaming(roots, None, &mut |conversation| {
+            let touched = targets.contains(&conversation.source_path)
+                || conversation
+                    .source_files
+                    .iter()
+                    .any(|file| targets.contains(&file.path));
+            if touched {
+                conversations += 1;
+                visitor(conversation)?;
+            }
+            Ok(())
+        })?;
+        Ok(ScanSummary {
+            conversations,
+            complete: summary.complete,
+        })
     }
 
     /// Revision of the connector's normalized output format. Bumping this
@@ -458,6 +492,7 @@ pub mod opencode;
 pub mod pi_agent;
 pub mod s2code;
 pub mod s2code_homes;
+pub mod source_home;
 
 #[cfg(test)]
 mod tests {

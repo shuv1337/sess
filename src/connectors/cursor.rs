@@ -9,7 +9,7 @@
 //! timestamps, so times come from the
 //! chat's `~/.cursor/chats/*/<id>/meta.json` when present, else the file mtime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -17,16 +17,16 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, SourceInventory, SourceKind, SourceRole, file_modified_since,
-    inventory_files, source_file,
+    Connector, ConnectorScan, ScanSummary, SourceInventory, SourceKind, SourceRole,
+    file_modified_since, inventory_files, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, cursor_chat_id, source_fingerprint,
 };
 
 const PARSER_REVISION: &str = "2";
-const COMPACTION_DIR: &str = "compaction";
-const TRANSCRIPTS_DIR: &str = "agent-transcripts";
+pub(crate) const COMPACTION_DIR: &str = "compaction";
+pub(crate) const TRANSCRIPTS_DIR: &str = "agent-transcripts";
 const MAX_TOOL_INPUT_CHARS: usize = 2_000;
 
 pub struct CursorConnector {
@@ -35,9 +35,11 @@ pub struct CursorConnector {
 
 impl CursorConnector {
     pub fn new() -> Self {
-        Self {
-            home_dir: dirs::home_dir(),
-        }
+        Self::with_homes(dirs::home_dir())
+    }
+
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>) -> Self {
+        Self { home_dir }
     }
 
     fn projects_dir(&self) -> Option<PathBuf> {
@@ -140,6 +142,55 @@ impl Connector for CursorConnector {
         })
     }
 
+    fn scan_paths_streaming(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        let mut summary = ScanSummary {
+            conversations: 0,
+            complete: true,
+        };
+        for root in roots {
+            let mut owned: Vec<_> = targets
+                .iter()
+                .filter(|path| {
+                    path.starts_with(root)
+                        && path.extension().is_some_and(|ext| ext == "jsonl")
+                        && path
+                            .components()
+                            .any(|part| part.as_os_str() == TRANSCRIPTS_DIR)
+                })
+                .collect();
+            if owned.is_empty() {
+                continue;
+            }
+            owned.sort();
+            let chats = load_chat_meta(&chats_dir_for(root));
+            for path in owned {
+                match parse_cursor_transcript(path, &chats) {
+                    Ok(Some(conversation)) => {
+                        summary.conversations += 1;
+                        visitor(conversation)?;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        summary.complete = false;
+                        tracing::warn!(
+                            agent = Agent::Cursor.slug(),
+                            source_path = %path.display(),
+                            scan_kind = "paths",
+                            error = %error,
+                            "Failed to parse Cursor transcript"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(summary)
+    }
+
     fn parser_revision(&self) -> Option<&'static str> {
         Some(PARSER_REVISION)
     }
@@ -182,7 +233,7 @@ impl Connector for CursorConnector {
 }
 
 /// `~/.cursor/projects` → `~/.cursor/chats`.
-fn chats_dir_for(projects_root: &Path) -> PathBuf {
+pub(crate) fn chats_dir_for(projects_root: &Path) -> PathBuf {
     projects_root
         .parent()
         .unwrap_or(projects_root)
@@ -414,7 +465,7 @@ fn parse_cursor_transcript(
 }
 
 /// `<chat>/compaction/segment_*.md` for a top-level transcript, in order.
-fn compaction_segments(transcript: &Path) -> Vec<PathBuf> {
+pub(crate) fn compaction_segments(transcript: &Path) -> Vec<PathBuf> {
     let Some(dir) = transcript.parent().map(|chat| chat.join(COMPACTION_DIR)) else {
         return Vec::new();
     };

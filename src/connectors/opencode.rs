@@ -57,34 +57,50 @@ const FORK_DATA_DIRS: &[&str] = &[".local/share/shuvcode"];
 
 impl OpenCodeConnector {
     pub fn new() -> Self {
-        let home = dirs::home_dir();
+        Self::build(
+            dirs::home_dir(),
+            std::env::var("OPENCODE_STORAGE_ROOT")
+                .ok()
+                .map(PathBuf::from),
+            std::env::var_os("OPENCODE_DB")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+        )
+    }
+
+    /// A connector over `home_dir` that never consults the environment.
+    pub(crate) fn with_homes(home_dir: Option<PathBuf>) -> Self {
+        Self::build(home_dir, None, None)
+    }
+
+    fn build(
+        home: Option<PathBuf>,
+        storage_root_override: Option<PathBuf>,
+        db_override: Option<PathBuf>,
+    ) -> Self {
         let data_root = home.as_ref().map(|home| home.join(".local/share/opencode"));
         let fork_data_roots = home
             .as_ref()
             .map(|home| FORK_DATA_DIRS.iter().map(|dir| home.join(dir)).collect())
             .unwrap_or_default();
-        // Check OPENCODE_STORAGE_ROOT env var first for the legacy JSON tree.
-        let storage_root = std::env::var("OPENCODE_STORAGE_ROOT")
-            .ok()
-            .map(|path| SourceRoot::new(PathBuf::from(path), RootOrigin::Env))
+        // OPENCODE_STORAGE_ROOT overrides the legacy JSON tree.
+        let storage_root = storage_root_override
+            .map(|path| SourceRoot::new(path, RootOrigin::Env))
             .or_else(|| {
                 data_root
                     .as_ref()
                     .map(|root| SourceRoot::new(root.join("storage"), RootOrigin::Default))
             });
-        let db_override = std::env::var_os("OPENCODE_DB")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .map(|path| {
-                if path.is_absolute() {
-                    path
-                } else {
-                    data_root
-                        .as_ref()
-                        .map(|root| root.join(&path))
-                        .unwrap_or(path)
-                }
-            });
+        let db_override = db_override.map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                data_root
+                    .as_ref()
+                    .map(|root| root.join(&path))
+                    .unwrap_or(path)
+            }
+        });
 
         Self {
             storage_root,

@@ -8,6 +8,7 @@ mod cli;
 mod connectors;
 mod indexer;
 mod model;
+mod receipts;
 mod redaction;
 mod scope;
 mod search;
@@ -273,7 +274,19 @@ fn run() -> Result<()> {
             full,
             rebuild,
             dry_run,
+            source_home,
+            backing_root,
+            host,
+            paths_from,
         }) => {
+            let source_home = parse_host_dirs(&source_home)?;
+            let backing_root = parse_host_dirs(&backing_root)?;
+            if let Some(host) = host.as_deref() {
+                model::validate_host(host)?;
+            }
+            if dry_run && (!source_home.is_empty() || !backing_root.is_empty() || host.is_some()) {
+                anyhow::bail!("--dry-run does not support source homes yet");
+            }
             if dry_run {
                 let kind = if full { "full" } else { "incremental" };
                 println!("Running dry-run {kind} index (no writes)...");
@@ -317,10 +330,50 @@ fn run() -> Result<()> {
             }
 
             let mut indexer = Indexer::new(&data_dir, !flags.no_semantic)?;
+            if !source_home.is_empty() || !backing_root.is_empty() {
+                let storage = indexer.storage();
+                let mut homes = storage.source_homes()?;
+                connectors::source_home::merge_source_homes(
+                    &mut homes,
+                    &source_home,
+                    &backing_root,
+                )?;
+                storage.set_source_homes(&homes)?;
+            }
+
+            if let (Some(host), Some(receipts)) = (host.as_deref(), paths_from.as_deref()) {
+                println!(
+                    "Indexing receipts for {host} from {}...",
+                    receipts.display()
+                );
+                let report = indexer.index_receipts(host, receipts)?;
+                upgrade_tantivy_docs(&mut indexer)?;
+                println!(
+                    "Read {} receipts ({} files, {} not indexed by any connector); bytes {}..{}",
+                    report.receipts,
+                    report.files,
+                    report.unrouted,
+                    report.start_offset,
+                    report.end_offset
+                );
+                println!(
+                    "Indexed {} conversations ({} new, {} updated) with {} messages in {}ms",
+                    report.stats.conversations_indexed,
+                    report.stats.conversations_inserted,
+                    report.stats.conversations_updated,
+                    report.stats.messages_indexed,
+                    report.stats.time_ms
+                );
+                print_redaction_counts(&report.stats.redactions);
+                return Ok(());
+            }
 
             let stats = if rebuild {
                 println!("Rebuilding index from SQLite...");
                 indexer.rebuild()?
+            } else if let Some(host) = host.as_deref() {
+                println!("Indexing source home {host}...");
+                indexer.index_source_homes(full, Some(host))?
             } else if full {
                 println!("Running full index...");
                 indexer.full_index()?
@@ -562,9 +615,30 @@ fn run() -> Result<()> {
             stale_cleanup,
             archive_mode,
             default_host,
+            source_home,
+            backing_root,
+            remove_source_home,
             json,
         }) => {
+            let source_home = parse_host_dirs(&source_home)?;
+            let backing_root = parse_host_dirs(&backing_root)?;
             let mut storage = storage::Storage::new(&data_dir.join("sess.db"))?;
+            if !source_home.is_empty() || !backing_root.is_empty() || !remove_source_home.is_empty()
+            {
+                let mut homes = storage.source_homes()?;
+                for host in &remove_source_home {
+                    if !homes.iter().any(|home| &home.host == host) {
+                        anyhow::bail!("No source home is configured for host {host}");
+                    }
+                    homes.retain(|home| &home.host != host);
+                }
+                connectors::source_home::merge_source_homes(
+                    &mut homes,
+                    &source_home,
+                    &backing_root,
+                )?;
+                storage.set_source_homes(&homes)?;
+            }
             let outcome = storage.apply_config(&storage::sqlite::ConfigUpdate {
                 archive_mode: archive_mode.map(|toggle| toggle == cli::Toggle::On),
                 stale_cleanup: stale_cleanup.map(|toggle| toggle == cli::Toggle::On),
@@ -590,6 +664,7 @@ fn run() -> Result<()> {
             let stale = indexer::stale_cleanup_enabled(&storage)?;
             let archive = storage.archive_mode_enabled()?;
             let host = storage.default_host()?;
+            let homes = storage.source_homes()?;
             let on_off = |enabled: bool| if enabled { "on" } else { "off" };
             if json {
                 println!(
@@ -599,6 +674,7 @@ fn run() -> Result<()> {
                         "stale_cleanup": on_off(stale),
                         "archive_mode": on_off(archive),
                         "default_host": host,
+                        "source_homes": homes,
                     })
                 );
             } else {
@@ -606,6 +682,12 @@ fn run() -> Result<()> {
                 println!("stale_cleanup: {}", on_off(stale));
                 println!("archive_mode: {}", on_off(archive));
                 println!("default_host: {host}");
+                for home in &homes {
+                    println!("source_home: {}={}", home.host, home.view_dir.display());
+                    for root in &home.backing_roots {
+                        println!("  backing_root: {}", root.display());
+                    }
+                }
             }
         }
 
@@ -662,7 +744,15 @@ fn run() -> Result<()> {
                         Some(host) => host,
                         None => storage.default_host()?,
                     };
-                    storage.get_conversation_by_host_and_source(&host, &[source])?
+                    // A source home's rows are keyed relative to its archive;
+                    // accept the sender's original absolute path too.
+                    let candidates = storage
+                        .source_homes()?
+                        .into_iter()
+                        .find(|home| home.host == host)
+                        .map(|home| home.source_candidates(&source))
+                        .unwrap_or_else(|| vec![source]);
+                    storage.get_conversation_by_host_and_source(&host, &candidates)?
                 }
                 (None, _) => {
                     let matches = storage.conversation_ids_by_source(
@@ -734,6 +824,13 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_host_dirs(values: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    values
+        .iter()
+        .map(|value| connectors::source_home::parse_host_dir(value))
+        .collect()
 }
 
 fn print_redaction_counts(counts: &redaction::RedactionCounts) {
