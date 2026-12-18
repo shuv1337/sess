@@ -1,5 +1,6 @@
 //! Hub archive ingestion. All paths crossing this boundary are validated here.
 pub mod guard;
+pub mod import_recovery;
 pub mod ledger;
 pub mod receipt;
 pub mod receive;
@@ -43,6 +44,15 @@ pub fn valid_rel(s: &str) -> bool {
         }
         _ => false,
     }
+}
+/// Prefix of the sibling temp files an import installs from.
+pub const IMPORT_TMP_PREFIX: &str = ".sess-import-";
+/// A sanitized Borg archive id, as used in `versions/recovered-<id>/`.
+pub fn valid_archive_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 pub fn ensure_contained(root: &Path, path: &Path) -> Result<()> {
     if !path.starts_with(root) || path.components().any(|c| matches!(c, Component::ParentDir)) {

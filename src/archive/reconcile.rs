@@ -28,14 +28,21 @@ pub fn record(
         let (version, logical) = rest
             .split_once('/')
             .ok_or_else(|| anyhow::anyhow!("invalid version"))?;
-        // Receiver-generated names add a UUID after the UTC timestamp.
-        let ts = if let Some((ts, id)) = version.split_once('-') {
-            uuid::Uuid::parse_str(id)?;
-            ts
+        if let Some(archive) = version.strip_prefix("recovered-") {
+            // Track R imports keep displaced recovered copies per Borg archive.
+            if !super::valid_archive_id(archive) {
+                anyhow::bail!("invalid version");
+            }
         } else {
-            version
-        };
-        super::ssh_cmd::check_backup(&format!("versions/{ts}"))?;
+            // Receiver-generated names add a UUID after the UTC timestamp.
+            let ts = if let Some((ts, id)) = version.split_once('-') {
+                uuid::Uuid::parse_str(id)?;
+                ts
+            } else {
+                version
+            };
+            super::ssh_cmd::check_backup(&format!("versions/{ts}"))?;
+        }
         (layout.raw(host), logical.to_owned(), "raw_versioned")
     } else {
         (layout.raw(host), physical.to_owned(), "raw_live")
@@ -93,7 +100,10 @@ pub fn run(layout: &Layout, guard: &dyn NasGuard, host: &str) -> Result<usize> {
         let walker = WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with(".sess-stage-"));
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                !name.starts_with(".sess-stage-") && !name.starts_with(super::IMPORT_TMP_PREFIX)
+            });
         for entry in walker {
             let entry = entry?;
             if !entry.file_type().is_file() {

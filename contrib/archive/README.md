@@ -86,7 +86,47 @@ The temp directory is removed on every exit. `SESS_SQLITE_BORG_REPO` defaults to
 it can never write to the host's system Borg repository. `sqlite3` runs with
 `-init /dev/null`, so a `.sqliterc` cannot change `quick_check` output.
 
+## One-shot imports
+
+Both run on the hub, never under SSH, take `--dry-run` and `--json`, and
+verify every source before writing anything: one bad record fails the batch
+with nothing written. A real run requires the NAS guard and the host lock; a
+dry run reports `nas_guard_ok` instead. The guard is checked again once the
+lock is held, before any directory or ledger is created. Installs use
+`link(2)` (or `renameat2(RENAME_NOREPLACE)`) and fail rather than replace. Neither ever replaces an archive file,
+and a rerun only restores a missing ledger row, receipt or view link.
+
+```sh
+sess-archive-receive import-recovery --manifest recovery.jsonl \
+  --staging-root /path/to/recovered/staging --host shuvdev --sender-home /home/shuv
+sess-archive-receive import-legacy-dir --host shuvbot-legacy \
+  --source-dir /path/to/.clawdbot/agents/main/sessions \
+  --logical-prefix home/.clawdbot/agents/main/sessions --agent pi_agent \
+  [--sender-home /Users/old]
+```
+
+`import-recovery` reads Track R's `recovery.jsonl`. Each `staged` file must be
+a regular file inside `--staging-root` whose size and SHA-256 match its line;
+`path` must be under `--sender-home` and lands at `raw/<host>/home/<rel>` with
+the staged file's mtime, `source = "recovery"`. When a different live file is
+already there, the recovered copy goes to
+`raw/<host>/versions/recovered-<archive>/home/<rel>`, recorded in the ledger
+only (no live receipt or view link) and listed as a collision. A successful
+run keeps the manifest at `state/recovery.jsonl` with
+`state/recovery.jsonl.sha256`.
+
+`import-legacy-dir` copies only the top-level `*.jsonl` regular files of
+`--source-dir` (never symlinks, subdirectories, `oauth*`, `auth*`, `telegram-*`,
+dotfiles, or names containing `credential`, `secret`, `token` or `_key`) to
+`raw/<host>/<logical-prefix>/`, with `source = "legacy_import"`, and registers
+the prefix as an explicit `--agent` root in `raw/<host>/.sess-meta/roots.json`
+(published to the view before any receipt names a file under it).
+It never changes `--source-dir`.
+
 ## Tests
+
+`cargo test --test recovery_import` covers both imports against a synthetic
+staging tree and legacy directory.
 
 `cargo test --test archive_scripts` checks every script with `bash -n` and runs
 them in temp directories against stub `sess`, `rsync`, `sqlite3_rsync`,
