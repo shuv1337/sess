@@ -73,6 +73,9 @@ fn conversation(agent: Agent, external_id: &str, body: &str, started_at: i64) ->
         usage: vec![],
         metadata: Default::default(),
         links: vec![],
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }
 }
 
@@ -386,4 +389,121 @@ fn hybrid_ranks_members_before_grouping_and_pagination() {
         fixture.search(&query, &neighbors).hits[0].conversation_id,
         other_id
     );
+}
+
+fn on_host(mut conv: Conversation, host: &str) -> Conversation {
+    conv.host = host.to_string();
+    conv
+}
+
+#[test]
+fn identical_threads_on_two_hosts_group_only_within_their_host() {
+    let mut fixture = Fixture::new();
+    let mut owners = Vec::new();
+    let mut providers = Vec::new();
+    for host in ["shuvdev", "shuvbot"] {
+        let (owner, provider) = pair(1);
+        owners.push(fixture.add(&on_host(owner, host)));
+        providers.push(fixture.add(&on_host(provider, host)));
+    }
+    fixture.index.commit().unwrap();
+
+    let query = SearchQuery {
+        text: "provider".into(),
+        ranking: RankingMode::Newest,
+        ..Default::default()
+    };
+    let result = fixture.search(&query, &[]);
+    let mut grouped: Vec<_> = result
+        .hits
+        .iter()
+        .map(|hit| {
+            let thread = hit
+                .linked_thread
+                .as_ref()
+                .expect("each host verifies its own link");
+            (
+                hit.host.clone(),
+                hit.conversation_id,
+                thread.conversation_id,
+            )
+        })
+        .collect();
+    grouped.sort();
+    assert_eq!(
+        grouped,
+        [
+            ("shuvbot".to_string(), providers[1], owners[1]),
+            ("shuvdev".to_string(), providers[0], owners[0]),
+        ]
+    );
+
+    let shuvbot_only = SearchQuery {
+        host_filter: Some("shuvbot".into()),
+        ..query
+    };
+    let result = fixture.search(&shuvbot_only, &[]);
+    assert_eq!(result.total_hits, 1);
+    assert_eq!(result.hits[0].conversation_id, providers[1]);
+    assert_eq!(
+        result.hits[0]
+            .linked_thread
+            .as_ref()
+            .unwrap()
+            .conversation_id,
+        owners[1]
+    );
+}
+
+#[test]
+fn a_thread_on_one_host_never_claims_a_provider_on_another() {
+    let mut fixture = Fixture::new();
+    let (owner, provider) = pair(1);
+    fixture.add(&on_host(owner, "shuvdev"));
+    let provider_id = fixture.add(&on_host(provider, "shuvbot"));
+    fixture.index.commit().unwrap();
+
+    let result = fixture.search(
+        &SearchQuery {
+            text: "provider".into(),
+            ..Default::default()
+        },
+        &[],
+    );
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].conversation_id, provider_id);
+    assert!(result.hits[0].linked_thread.is_none());
+}
+
+#[test]
+fn host_filter_applies_before_ranking_and_limit() {
+    let mut fixture = Fixture::new();
+    for n in 0..30 {
+        let conv = conversation(Agent::Codex, &format!("dev-{n}"), "shared", 10_000 + n);
+        fixture.add(&on_host(conv, "shuvdev"));
+    }
+    let mut older = Vec::new();
+    for n in 0..5 {
+        let conv = conversation(Agent::Codex, &format!("bot-{n}"), "shared", 100 + n);
+        older.push(fixture.add(&on_host(conv, "shuvbot")));
+    }
+    fixture.index.commit().unwrap();
+
+    for semantic in [&[][..], &[(older[0], 0.9)][..]] {
+        let result = fixture.search(
+            &SearchQuery {
+                text: "shared".into(),
+                host_filter: Some("shuvbot".into()),
+                ranking: RankingMode::Newest,
+                limit: 5,
+                ..Default::default()
+            },
+            semantic,
+        );
+        assert_eq!(result.total_hits, 5);
+        let mut ids: Vec<_> = result.hits.iter().map(|hit| hit.conversation_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, older);
+        assert!(result.hits.iter().all(|hit| hit.host == "shuvbot"));
+    }
 }

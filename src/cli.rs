@@ -73,6 +73,10 @@ pub enum Commands {
         #[arg(short, long, value_name = "PATH")]
         workspace: Option<String>,
 
+        /// Only conversations from this host (applied before ranking and --limit)
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
         /// Filter by start date (ISO date, "7d", "30d", "today")
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
@@ -138,6 +142,10 @@ pub enum Commands {
 
     /// Show index statistics
     Stats {
+        /// Only count conversations from this host
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -168,6 +176,10 @@ pub enum Commands {
         /// Filter by exact workspace path
         #[arg(short, long, value_name = "PATH")]
         workspace: Option<String>,
+
+        /// Filter by host (repeat for multiple values)
+        #[arg(long, value_name = "HOST")]
+        host: Vec<String>,
 
         /// Exclude synthetic, test, and faux-provider transcript records
         #[arg(long, visible_alias = "organic")]
@@ -223,6 +235,17 @@ pub enum Commands {
         #[arg(long, value_enum, value_name = "on|off")]
         stale_cleanup: Option<Toggle>,
 
+        /// Treat this data directory as an archive index: never delete rows
+        /// because a source disappeared (turning it on turns stale cleanup off)
+        #[arg(long, value_enum, value_name = "on|off")]
+        archive_mode: Option<Toggle>,
+
+        /// Host label stamped on sessions this data directory scans locally
+        /// (default: local). Rows already labelled with the previous default
+        /// host are relabelled.
+        #[arg(long, value_name = "HOST")]
+        default_host: Option<String>,
+
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -238,7 +261,16 @@ pub enum Commands {
     /// View a specific conversation
     View {
         /// Source path or conversation ID
-        path_or_id: String,
+        #[arg(required_unless_present = "source", conflicts_with = "source")]
+        path_or_id: Option<String>,
+
+        /// Only match a conversation from this host
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
+        /// Source key or source path to look up (on --host, or the default host)
+        #[arg(long, value_name = "PATH")]
+        source: Option<String>,
 
         /// Output as JSON
         #[arg(long)]
@@ -363,6 +395,7 @@ pub struct SearchOutput {
 pub struct SearchHitOutput {
     pub id: i64,
     pub agent: String,
+    pub host: String,
     pub title: String,
     pub workspace: Option<String>,
     pub source_path: String,
@@ -394,7 +427,11 @@ pub struct StatsOutput {
     /// the global view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Host filter when stats are host-scoped; absent for every host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub agents: std::collections::HashMap<String, AgentStatsOutput>,
+    pub hosts: std::collections::HashMap<String, AgentStatsOutput>,
     pub total_conversations: usize,
     pub total_messages: usize,
     pub index_size_bytes: u64,
@@ -453,6 +490,7 @@ impl SearchOutput {
                     SearchHitOutput {
                         id: h.conversation_id,
                         agent: h.agent.slug().to_string(),
+                        host: h.host,
                         title: h.title.unwrap_or_else(|| "Untitled".to_string()),
                         workspace: h.workspace,
                         source_path: h.source_path,
@@ -496,10 +534,25 @@ impl StatsOutput {
                 )
             })
             .collect();
+        let hosts = stats
+            .by_host
+            .into_iter()
+            .map(|(host, s)| {
+                (
+                    host,
+                    AgentStatsOutput {
+                        conversations: s.conversations,
+                        messages: s.messages,
+                    },
+                )
+            })
+            .collect();
 
         Self {
             scope: None,
+            host: None,
             agents,
+            hosts,
             total_conversations: stats.total_conversations,
             total_messages: stats.total_messages,
             index_size_bytes: stats.db_size_bytes,

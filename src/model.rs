@@ -540,6 +540,46 @@ pub struct Conversation {
     pub metadata: ConversationMetadata,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ConversationLink>,
+    /// Host whose agent wrote this transcript. Connectors leave the default;
+    /// the indexer stamps the data directory's configured host.
+    #[serde(default = "default_host")]
+    pub host: String,
+    /// Host-stable source identity. `None` means `source_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_source_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_digests: Vec<SourceDigest>,
+}
+
+/// Host label for single-host indexes and rows written before v7.
+pub const DEFAULT_HOST: &str = "local";
+
+pub fn default_host() -> String {
+    DEFAULT_HOST.to_string()
+}
+
+/// Validate a host label before it becomes part of a durable identity.
+pub fn validate_host(host: &str) -> anyhow::Result<()> {
+    if host.is_empty() || host.len() > 64 {
+        anyhow::bail!("Host label must be 1-64 characters: {host:?}");
+    }
+    if !host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        || host.starts_with(['.', '-'])
+    {
+        anyhow::bail!(
+            "Host label may contain only ASCII letters, digits, '.', '-', and '_', and must start with a letter, digit, or '_': {host:?}"
+        );
+    }
+    Ok(())
+}
+
+/// SHA-256 of one source file as it existed when this conversation was indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDigest {
+    pub logical_path: String,
+    pub sha256: String,
 }
 
 /// A claim on another transcript, keyed by its agent and native ID.
@@ -665,6 +705,13 @@ impl Conversation {
             }
             format!("{}...", &full[..idx])
         }
+    }
+
+    /// The identity used for upserts within this conversation's host.
+    pub fn source_key(&self) -> String {
+        self.logical_source_key
+            .clone()
+            .unwrap_or_else(|| self.source_path.to_string_lossy().into_owned())
     }
 
     /// Calculate the max mtime across all source files.
@@ -1031,6 +1078,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         }
     }
 
@@ -1200,6 +1250,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         assert_eq!(conv.source_mtime_max(), 300);
     }

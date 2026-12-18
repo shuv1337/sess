@@ -998,6 +998,9 @@ fn parse_pi_family_session(path: &Path, agent: Agent) -> Result<Option<Conversat
             record_kind: Some(record_kind.to_string()),
             is_synthetic,
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }))
 }
 

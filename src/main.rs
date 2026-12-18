@@ -38,16 +38,13 @@ fn maybe_auto_refresh(flags: &GlobalFlags, indexer: &mut Indexer) -> Result<()> 
         indexer.mark_tantivy_docs_current()?;
         return Ok(());
     }
-    if indexer.needs_connector_rescan()? {
+    let rescanned = indexer.needs_connector_rescan()?;
+    if rescanned {
         eprintln!("Connector data model changed. Refreshing source records...");
         indexer.incremental_index()?;
-        return Ok(());
     }
-    if indexer.needs_tantivy_doc_upgrade()? {
-        eprintln!("Search index document format changed. Rebuilding from local data (one-time)...");
-        indexer.rebuild()?;
-    }
-    if flags.no_refresh {
+    upgrade_tantivy_docs(indexer)?;
+    if rescanned || flags.no_refresh {
         return Ok(());
     }
     let max_age = effective_max_age(flags);
@@ -57,6 +54,15 @@ fn maybe_auto_refresh(flags: &GlobalFlags, indexer: &mut Indexer) -> Result<()> 
             max_age
         );
         indexer.incremental_index()?;
+    }
+    Ok(())
+}
+
+/// Rebuild Tantivy from SQLite once when its documents use an older format.
+fn upgrade_tantivy_docs(indexer: &mut Indexer) -> Result<()> {
+    if indexer.needs_tantivy_doc_upgrade()? {
+        eprintln!("Search index document format changed. Rebuilding from local data (one-time)...");
+        indexer.rebuild()?;
     }
     Ok(())
 }
@@ -147,6 +153,7 @@ fn run() -> Result<()> {
             query,
             agent,
             workspace,
+            host,
             since,
             until,
             limit,
@@ -158,6 +165,9 @@ fn run() -> Result<()> {
             json,
         }) => {
             let agent_filter = agent.as_deref().map(str::parse).transpose()?;
+            if let Some(host) = host.as_deref() {
+                model::validate_host(host)?;
+            }
             let mut indexer = Indexer::new(&data_dir, !flags.no_semantic && semantic)?;
 
             maybe_auto_refresh(&flags, &mut indexer)?;
@@ -175,6 +185,7 @@ fn run() -> Result<()> {
                 agent_filter,
                 workspace_filter: workspace,
                 scope_roots: scope_roots.clone(),
+                host_filter: host.clone(),
                 since: since.and_then(|s| cli::parse_date(&s).ok()),
                 until: until.and_then(|u| cli::parse_until_date(&u).ok()),
                 limit,
@@ -185,13 +196,17 @@ fn run() -> Result<()> {
 
             let mut semantic_results = Vec::new();
             if let Some(semantic_idx) = indexer.semantic() {
-                let embeddings = indexer.storage().get_all_embeddings()?;
+                let mut embeddings = indexer.storage().get_all_embeddings()?;
+                // Filter before taking the nearest neighbours, so out-of-scope
+                // conversations cannot crowd in-scope ones out of the top 50.
+                if scope_roots.is_some() || host.is_some() {
+                    let allowed = indexer
+                        .storage()
+                        .scoped_conversation_ids(scope_roots.as_deref(), host.as_deref())?;
+                    embeddings.retain(|(id, _)| allowed.contains(id));
+                }
                 if !embeddings.is_empty() {
                     semantic_results = semantic_idx.search(&query, &embeddings, 50)?;
-                    if let Some(ref roots) = scope_roots {
-                        let allowed = indexer.storage().scoped_conversation_ids(roots)?;
-                        semantic_results.retain(|(id, _)| allowed.contains(id));
-                    }
                 }
             }
 
@@ -212,6 +227,9 @@ fn run() -> Result<()> {
                     && scope_roots.is_some()
                 {
                     println!("Scope: {} (use -g/--all for everything)", scope.describe());
+                }
+                if let Some(ref host) = host {
+                    println!("Host: {host}");
                 }
                 println!(
                     "Found {} keyword matches before grouping in {}ms",
@@ -234,7 +252,11 @@ fn run() -> Result<()> {
                     if let Some(label) = hit.match_label() {
                         println!("   {label}");
                     }
-                    println!("   {}", hit.source_path);
+                    if hit.host == model::DEFAULT_HOST {
+                        println!("   {}", hit.source_path);
+                    } else {
+                        println!("   {}:{}", hit.host, hit.source_path);
+                    }
                     if !hit.preview.is_empty() {
                         let preview = if hit.preview.len() > 100 {
                             format!("{}...", &hit.preview[..100])
@@ -264,7 +286,9 @@ fn run() -> Result<()> {
                 print_redaction_counts(&report.redactions);
                 println!("Would insert: {}", report.would_insert);
                 println!("Would update: {}", report.would_update);
-                if report.stale_cleanup_enabled {
+                if report.archive_mode {
+                    println!("Would delete: 0 (archive mode keeps every session)");
+                } else if report.stale_cleanup_enabled {
                     println!("Would delete: {}", report.would_delete.len());
                 } else {
                     println!(
@@ -304,6 +328,9 @@ fn run() -> Result<()> {
                 println!("Running incremental index...");
                 indexer.incremental_index()?
             };
+            if !rebuild {
+                upgrade_tantivy_docs(&mut indexer)?;
+            }
 
             println!(
                 "Indexed {} conversations ({} new, {} updated) with {} messages in {}ms",
@@ -349,16 +376,21 @@ fn run() -> Result<()> {
                 println!("Dry run: no SQLite, Tantivy, embedding, or migration-state writes.");
             }
         }
-        Some(Commands::Stats { json }) => {
+        Some(Commands::Stats { host, json }) => {
             let _ = &flags;
+            if let Some(host) = host.as_deref() {
+                model::validate_host(host)?;
+            }
             let indexer = Indexer::new(&data_dir, false)?;
-            let stats = indexer
-                .storage()
-                .stats_scoped(project_scope.as_ref().map(|s| s.roots.as_slice()))?;
+            let stats = indexer.storage().stats_scoped(
+                project_scope.as_ref().map(|s| s.roots.as_slice()),
+                host.as_deref(),
+            )?;
 
             if json {
                 let mut output = StatsOutput::from_storage_stats(stats);
                 output.scope = project_scope.as_ref().map(|s| s.describe());
+                output.host = host;
                 let state = indexer.redaction_migration_state()?;
                 output.redaction = cli::RedactionStatusOutput {
                     current: indexer.redaction_migration_is_current()?,
@@ -376,6 +408,10 @@ fn run() -> Result<()> {
                 println!();
                 if let Some(ref scope) = project_scope {
                     println!("Scope: {} (use -g/--all for everything)", scope.describe());
+                    println!();
+                }
+                if let Some(ref host) = host {
+                    println!("Host: {host}");
                     println!();
                 }
                 println!("Total Conversations: {}", stats.total_conversations);
@@ -415,6 +451,18 @@ fn run() -> Result<()> {
                         agent_stats.messages
                     );
                 }
+                if stats.by_host.len() > 1 || host.is_some() {
+                    println!();
+                    println!("By Host:");
+                    let mut hosts: Vec<_> = stats.by_host.iter().collect();
+                    hosts.sort_by(|a, b| a.0.cmp(b.0));
+                    for (host, host_stats) in hosts {
+                        println!(
+                            "  {}: {} conversations, {} messages",
+                            host, host_stats.conversations, host_stats.messages
+                        );
+                    }
+                }
             }
         }
         Some(Commands::Usage {
@@ -424,6 +472,7 @@ fn run() -> Result<()> {
             variant,
             task,
             workspace,
+            host,
             exclude_synthetic,
             estimate_list_costs,
             since,
@@ -436,6 +485,9 @@ fn run() -> Result<()> {
             // Usage analytics only reads normalized SQLite data. Avoid loading
             // the semantic model/ONNX runtime while retaining the same
             // connector-rescan and freshness behavior below.
+            for host in &host {
+                model::validate_host(host)?;
+            }
             let mut indexer = Indexer::new(&data_dir, false)?;
             maybe_auto_refresh(&flags, &mut indexer)?;
 
@@ -461,6 +513,7 @@ fn run() -> Result<()> {
                 models: model,
                 workspace,
                 scope_roots,
+                hosts: host.clone(),
                 variants: variant,
                 tasks: task,
                 exclude_synthetic,
@@ -469,7 +522,11 @@ fn run() -> Result<()> {
                 until,
                 bucket: bucket.into(),
             };
-            let dataset = indexer.storage().usage_dataset()?;
+            let dataset = if host.is_empty() {
+                indexer.storage().usage_dataset()?
+            } else {
+                indexer.storage().usage_dataset_for_hosts(&host)?
+            };
             let mut report = usage::build_report(&dataset, &filters);
 
             if json {
@@ -503,28 +560,52 @@ fn run() -> Result<()> {
 
         Some(Commands::Config {
             stale_cleanup,
+            archive_mode,
+            default_host,
             json,
         }) => {
-            let storage = storage::Storage::new(&data_dir.join("sess.db"))?;
-            if let Some(value) = stale_cleanup {
-                let value = match value {
-                    cli::Toggle::On => "on",
-                    cli::Toggle::Off => "off",
-                };
-                storage.set_meta(indexer::STALE_CLEANUP_KEY, value)?;
+            let mut storage = storage::Storage::new(&data_dir.join("sess.db"))?;
+            let outcome = storage.apply_config(&storage::sqlite::ConfigUpdate {
+                archive_mode: archive_mode.map(|toggle| toggle == cli::Toggle::On),
+                stale_cleanup: stale_cleanup.map(|toggle| toggle == cli::Toggle::On),
+                default_host: default_host.as_deref(),
+            })?;
+            if outcome.stale_cleanup_forced_off {
+                eprintln!("stale_cleanup turned off because archive_mode is on");
             }
-            let enabled = indexer::stale_cleanup_enabled(&storage)?;
+            if let Some(host) = default_host.as_deref()
+                && outcome.previous_host != host
+            {
+                eprintln!(
+                    "default_host changed from {} to {host}; relabelled {} conversations",
+                    outcome.previous_host, outcome.relabelled
+                );
+            }
+            if outcome.relabelled > 0 && data_dir.join("tantivy").exists() {
+                // Search documents store each conversation's host; rebuild
+                // now so `--no-auto-index` searches see the new label.
+                eprintln!("Rebuilding search index for the new host label...");
+                Indexer::new(&data_dir, false)?.rebuild()?;
+            }
+            let stale = indexer::stale_cleanup_enabled(&storage)?;
+            let archive = storage.archive_mode_enabled()?;
+            let host = storage.default_host()?;
+            let on_off = |enabled: bool| if enabled { "on" } else { "off" };
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "data_dir": data_dir,
-                        "stale_cleanup": if enabled { "on" } else { "off" },
+                        "stale_cleanup": on_off(stale),
+                        "archive_mode": on_off(archive),
+                        "default_host": host,
                     })
                 );
             } else {
                 println!("data_dir: {}", data_dir.display());
-                println!("stale_cleanup: {}", if enabled { "on" } else { "off" });
+                println!("stale_cleanup: {}", on_off(stale));
+                println!("archive_mode: {}", on_off(archive));
+                println!("default_host: {host}");
             }
         }
 
@@ -559,19 +640,48 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Some(Commands::View { path_or_id, json }) => {
+        Some(Commands::View {
+            path_or_id,
+            host,
+            source,
+            json,
+        }) => {
+            if let Some(host) = host.as_deref() {
+                model::validate_host(host)?;
+            }
             let indexer = Indexer::new(&data_dir, false)?;
+            let storage = indexer.storage();
+            let requested = source.clone().or(path_or_id.clone()).unwrap_or_default();
 
-            // Try to parse as ID first
-            let conversation = if let Ok(id) = path_or_id.parse::<i64>() {
-                indexer.storage().get_conversation(id)?
-            } else {
-                // Try to find by source path
-                let all = indexer.storage().get_all_conversations()?;
-                let found = all.into_iter().find(|r| r.source_path == path_or_id);
-                match found {
-                    Some(row) => indexer.storage().get_conversation(row.id)?,
-                    None => None,
+            let conversation = match (source, path_or_id.as_deref().map(str::parse::<i64>)) {
+                (None, Some(Ok(id))) => storage
+                    .get_conversation(id)?
+                    .filter(|conv| host.as_deref().is_none_or(|host| host == conv.host)),
+                (Some(source), _) => {
+                    let host = match host {
+                        Some(host) => host,
+                        None => storage.default_host()?,
+                    };
+                    storage.get_conversation_by_host_and_source(&host, &[source])?
+                }
+                (None, _) => {
+                    let matches = storage.conversation_ids_by_source(
+                        host.as_deref(),
+                        std::slice::from_ref(&requested),
+                    )?;
+                    let mut hosts: Vec<_> = matches.iter().map(|(_, host)| host.as_str()).collect();
+                    hosts.sort_unstable();
+                    hosts.dedup();
+                    if hosts.len() > 1 {
+                        anyhow::bail!(
+                            "{requested} is indexed on several hosts ({}); pass --host",
+                            hosts.join(", ")
+                        );
+                    }
+                    match matches.first() {
+                        Some((id, _)) => storage.get_conversation(*id)?,
+                        None => None,
+                    }
                 }
             };
 
@@ -584,6 +694,7 @@ fn run() -> Result<()> {
                         println!("============");
                         println!();
                         println!("Agent: {}", conv.agent.display_name());
+                        println!("Host: {}", conv.host);
                         if let Some(ref title) = conv.title {
                             println!("Title: {}", title);
                         }
@@ -615,7 +726,7 @@ fn run() -> Result<()> {
                     }
                 }
                 None => {
-                    eprintln!("Conversation not found: {}", path_or_id);
+                    eprintln!("Conversation not found: {}", requested);
                     std::process::exit(1);
                 }
             }

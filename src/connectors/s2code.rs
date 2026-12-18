@@ -621,6 +621,9 @@ fn parse_export_with_limits(
             is_synthetic: false,
         },
         links,
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     })
 }
 

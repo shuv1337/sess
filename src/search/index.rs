@@ -19,6 +19,7 @@ pub struct TantivyIndex {
 
     // Field handles
     field_agent: tantivy::schema::Field,
+    field_host: tantivy::schema::Field,
     field_workspace: tantivy::schema::Field,
     field_source_path: tantivy::schema::Field,
     field_title: tantivy::schema::Field,
@@ -50,6 +51,7 @@ impl Clone for TantivyIndex {
             writer: None, // Writer cannot be cloned
             reader,
             field_agent: self.field_agent,
+            field_host: self.field_host,
             field_workspace: self.field_workspace,
             field_source_path: self.field_source_path,
             field_title: self.field_title,
@@ -93,6 +95,7 @@ impl TantivyIndex {
         fs::write(hash_path, current_hash)?;
 
         let field_agent = schema.get_field("agent")?;
+        let field_host = schema.get_field("host")?;
         let field_workspace = schema.get_field("workspace")?;
         let field_source_path = schema.get_field("source_path")?;
         let field_title = schema.get_field("title")?;
@@ -115,6 +118,7 @@ impl TantivyIndex {
             writer: None,
             reader,
             field_agent,
+            field_host,
             field_workspace,
             field_source_path,
             field_title,
@@ -143,6 +147,7 @@ impl TantivyIndex {
         let mut doc = Document::default();
 
         doc.add_text(self.field_agent, conv.agent.slug());
+        doc.add_text(self.field_host, &conv.host);
 
         // Always index the workspace field ("" when unknown) so scoped
         // queries can positively match missing-workspace conversations.
@@ -249,6 +254,7 @@ impl TantivyIndex {
             let mut doc = Document::default();
 
             doc.add_text(self.field_agent, row.agent.slug());
+            doc.add_text(self.field_host, &row.host);
 
             doc.add_text(self.field_workspace, row.workspace.as_deref().unwrap_or(""));
 
@@ -289,6 +295,7 @@ fn build_schema() -> Schema {
     let mut builder = Schema::builder();
 
     builder.add_text_field("agent", STRING | STORED);
+    builder.add_text_field("host", STRING | STORED);
     builder.add_text_field("workspace", STRING | STORED);
     builder.add_text_field("source_path", STORED);
     builder.add_text_field("title", TEXT | STORED);
@@ -351,6 +358,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         }
     }
 
@@ -517,6 +527,8 @@ mod tests {
                     title: Some("Test".to_string()),
                     workspace: Some("/test".to_string()),
                     source_path: "/test/s1.jsonl".to_string(),
+                    host: "shuvdev".to_string(),
+                    logical_source_key: "/test/s1.jsonl".to_string(),
                     started_at: Some(1000),
                     ended_at: Some(2000),
                     source_fingerprint: "fp1".to_string(),
@@ -535,6 +547,8 @@ mod tests {
                     title: None,
                     workspace: None,
                     source_path: "/test/s2.jsonl".to_string(),
+                    host: "local".to_string(),
+                    logical_source_key: "/test/s2.jsonl".to_string(),
                     started_at: None,
                     ended_at: None,
                     source_fingerprint: "fp2".to_string(),
@@ -549,6 +563,18 @@ mod tests {
 
         index.rebuild_from_sqlite(&rows).unwrap();
         assert_eq!(index.doc_count().unwrap(), 2);
+
+        let query = crate::search::SearchQuery {
+            host_filter: Some("shuvdev".to_string()),
+            ..Default::default()
+        };
+        let hits = crate::search::query::execute(&query, &index).unwrap().hits;
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.conversation_id, hit.host.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "shuvdev")]
+        );
     }
 
     #[test]
@@ -559,6 +585,7 @@ mod tests {
 
         // Verify all expected fields exist
         assert!(schema.get_field("agent").is_ok());
+        assert!(schema.get_field("host").is_ok());
         assert!(schema.get_field("workspace").is_ok());
         assert!(schema.get_field("source_path").is_ok());
         assert!(schema.get_field("title").is_ok());

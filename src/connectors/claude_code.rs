@@ -494,6 +494,9 @@ fn parse_claude_session(path: &Path) -> Result<Option<Conversation>> {
             }),
             is_synthetic: false,
         },
+        host: crate::model::default_host(),
+        logical_source_key: None,
+        source_digests: Vec::new(),
     }))
 }
 

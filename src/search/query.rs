@@ -71,6 +71,9 @@ pub struct SearchQuery {
     /// or lives underneath one. Conversations with no recorded workspace also
     /// match (indexed as an empty workspace term).
     pub scope_roots: Option<Vec<String>>,
+    /// Only conversations from this host. Applied inside the Tantivy query,
+    /// so ranking, grouping, and pagination only ever see this host's hits.
+    pub host_filter: Option<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
     pub limit: usize,
@@ -86,6 +89,7 @@ impl Default for SearchQuery {
             agent_filter: None,
             workspace_filter: None,
             scope_roots: None,
+            host_filter: None,
             since: None,
             until: None,
             limit: 20,
@@ -101,6 +105,7 @@ impl Default for SearchQuery {
 pub struct SearchResult {
     pub conversation_id: i64,
     pub agent: Agent,
+    pub host: String,
     pub title: Option<String>,
     pub workspace: Option<String>,
     pub source_path: String,
@@ -164,6 +169,7 @@ pub fn execute_ranked(
     // Build the query
     let schema = index.schema();
     let field_agent = schema.get_field("agent")?;
+    let field_host = schema.get_field("host")?;
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_content = schema.get_field("content")?;
@@ -179,6 +185,13 @@ pub fn execute_ranked(
     // Agent filter
     if let Some(agent) = query.agent_filter {
         let term = Term::from_field_text(field_agent, agent.slug());
+        let term_query = TermQuery::new(term, IndexRecordOption::Basic);
+        subqueries.push((Occur::Must, Box::new(term_query)));
+    }
+
+    // Host filter (exact)
+    if let Some(ref host) = query.host_filter {
+        let term = Term::from_field_text(field_host, host);
         let term_query = TermQuery::new(term, IndexRecordOption::Basic);
         subqueries.push((Occur::Must, Box::new(term_query)));
     }
@@ -328,6 +341,7 @@ fn rank_documents(
 fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<SearchResult>> {
     let schema = searcher.schema();
     let field_agent = schema.get_field("agent")?;
+    let field_host = schema.get_field("host")?;
     let field_workspace = schema.get_field("workspace")?;
     let field_title = schema.get_field("title")?;
     let field_preview = schema.get_field("preview")?;
@@ -366,6 +380,12 @@ fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<Se
             _ => Agent::ClaudeCode,
         };
 
+        let host = doc
+            .get_first(field_host)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(crate::model::default_host);
+
         let title = doc
             .get_first(field_title)
             .and_then(|v| v.as_str().map(|s| s.to_string()));
@@ -392,6 +412,7 @@ fn load_hits(searcher: &Searcher, docs: &[(Score, DocAddress)]) -> Result<Vec<Se
         hits.push(SearchResult {
             conversation_id: conv_id,
             agent,
+            host,
             title,
             workspace,
             source_path,
@@ -446,9 +467,13 @@ fn owner_in_scope(query: &SearchQuery, owner: &LinkedSearchOwner) -> bool {
     let workspace = owner.workspace.as_deref().unwrap_or("");
     let created_at = owner.started_at.unwrap_or(0);
     query
-        .workspace_filter
+        .host_filter
         .as_deref()
-        .is_none_or(|exact| exact == workspace)
+        .is_none_or(|host| host == owner.host)
+        && query
+            .workspace_filter
+            .as_deref()
+            .is_none_or(|exact| exact == workspace)
         && query.scope_roots.as_ref().is_none_or(|roots| {
             workspace.is_empty() || roots.iter().any(|root| path_is_within(workspace, root))
         })
@@ -875,6 +900,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         index.add_conversation(&conv, 1).unwrap();
@@ -911,6 +939,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
 
         index
@@ -997,6 +1028,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         index.add_conversation(&conv1, 1).unwrap();
 
@@ -1021,6 +1055,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         index.add_conversation(&conv2, 2).unwrap();
         index.commit().unwrap();
@@ -1062,6 +1099,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         index.add_conversation(&conv, 1).unwrap();
         index.commit().unwrap();
@@ -1099,6 +1139,9 @@ mod tests {
             usage: vec![],
             metadata: Default::default(),
             links: vec![],
+            host: crate::model::default_host(),
+            logical_source_key: None,
+            source_digests: Vec::new(),
         };
         index.add_conversation(&conv, 1).unwrap();
         index.commit().unwrap();
@@ -1146,6 +1189,9 @@ mod tests {
                 usage: vec![],
                 metadata: Default::default(),
                 links: vec![],
+                host: crate::model::default_host(),
+                logical_source_key: None,
+                source_digests: Vec::new(),
             };
             index.add_conversation(&conv, i).unwrap();
         }
