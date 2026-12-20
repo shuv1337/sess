@@ -469,24 +469,32 @@ fn scan_opencode_roots_streaming(
     let mut inventories = Vec::with_capacity(sources.len());
     for (_, source) in &sources {
         let inventory = match source {
-            OpenCodeSource::Legacy(storage) => {
-                inventory_legacy_session_ids(storage).map(|(ids, _)| ids)
+            OpenCodeSource::Legacy(storage) => inventory_legacy_session_ids(storage),
+            OpenCodeSource::Database(database) => {
+                inventory_database_session_ids(database).map(|ids| (ids, true))
             }
-            OpenCodeSource::Database(database) => inventory_database_session_ids(database),
         };
-        match inventory {
-            Ok(ids) => inventories.push(ids),
-            Err(error) => {
-                // The buffered scan reports the unreadable store itself.
-                tracing::debug!(
-                    agent = Agent::OpenCode.slug(),
-                    source = %source.path().display(),
-                    error = %error,
-                    "Could not inventory an OpenCode store; using the buffered scan"
-                );
-                return scan_opencode_roots(roots, since_ts, recover_orphans)?.visit(visitor);
+        let failure = match inventory {
+            Ok((ids, true)) => {
+                inventories.push(ids);
+                continue;
             }
-        }
+            Ok((_, false)) => "inventory incomplete".to_string(),
+            Err(error) => format!("{error:#}"),
+        };
+        // A session the inventory missed could have a copy in another store,
+        // and streaming it alone would let the copies overwrite each other.
+        // The buffered scan merges every copy; the scan stays incomplete so
+        // it is retried.
+        tracing::debug!(
+            agent = Agent::OpenCode.slug(),
+            source = %source.path().display(),
+            error = %failure,
+            "Could not fully inventory an OpenCode store; using the buffered scan"
+        );
+        let mut scan = scan_opencode_roots(roots, since_ts, recover_orphans)?;
+        scan.complete = false;
+        return scan.visit(visitor);
     }
     let mut copies: HashMap<&str, usize> = HashMap::new();
     for ids in &inventories {
@@ -4488,7 +4496,8 @@ mod tests {
             .map(|id| (id.clone(), "first".to_string()))
             .collect::<Vec<_>>();
         first.push(("only-first".to_string(), "alone".to_string()));
-        let mut second = shared[..10]
+        // Copies in the second store span every merge batch.
+        let mut second = shared
             .iter()
             .map(|id| (id.clone(), "second".to_string()))
             .collect::<Vec<_>>();
@@ -4532,6 +4541,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(via_connector, buffered_count);
+    }
+
+    #[test]
+    fn incomplete_legacy_inventory_falls_back_to_the_buffered_scan() {
+        let root = TempDir::new().unwrap();
+        let storage = root.path().join("storage");
+        create_opencode_tree(&storage);
+        fs::write(storage.join("session/proj1/malformed.json"), "NOT JSON").unwrap();
+        // A database copy of the legacy session must still be merged with it.
+        create_streaming_database(
+            &root.path().join("opencode.db"),
+            &[
+                ("sess1".to_string(), "database copy".to_string()),
+                ("only-db".to_string(), "alone".to_string()),
+            ],
+        );
+        let (_, inventory_complete) = inventory_legacy_session_ids(&storage).unwrap();
+        assert!(!inventory_complete);
+        let roots = [root.path().to_path_buf()];
+
+        let buffered = scan_opencode_roots(&roots, None, false).unwrap();
+        let mut streamed = Vec::new();
+        let summary = scan_opencode_roots_streaming(&roots, None, false, &mut |conversation| {
+            streamed.push(conversation);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!summary.complete, "an incomplete inventory must be retried");
+        assert_eq!(summary.conversations, 2);
+        let merged = streamed
+            .iter()
+            .find(|conversation| conversation.external_id.as_deref() == Some("sess1"))
+            .unwrap();
+        assert!(merged.full_text().contains("database copy"));
+        assert!(merged.full_text().contains("Hello, can you help me?"));
+        assert_eq!(
+            by_source_path(streamed),
+            by_source_path(buffered.conversations)
+        );
     }
 
     #[test]

@@ -907,11 +907,21 @@ impl Indexer {
         let conversations = self.storage.get_all_conversations()?;
         self.tantivy.begin_rebuild()?;
         let mut rebuilt = 0;
-        for row in conversations {
-            if let Some(conv) = self.storage.get_conversation(row.id)? {
-                self.tantivy.add_row(&row, &conv.full_text())?;
-                rebuilt += 1;
+        let streamed = (|| -> Result<()> {
+            for row in conversations {
+                if let Some(conv) = self.storage.get_conversation(row.id)? {
+                    self.tantivy.add_row(&row, &conv.full_text())?;
+                    rebuilt += 1;
+                }
             }
+            Ok(())
+        })();
+        if let Err(error) = streamed {
+            // Never leave the queued delete-all behind for a later commit.
+            if let Err(rollback) = self.tantivy.rollback() {
+                tracing::warn!(error = %format!("{rollback:#}"), "Could not roll back rebuild");
+            }
+            return Err(error);
         }
         self.tantivy.commit()?;
         self.mark_tantivy_docs_current()?;
@@ -2888,6 +2898,32 @@ mod tests {
         assert!(indexer.redaction_migration_is_current().unwrap());
         let key = REDACTION_MIGRATION_IN_PROGRESS_KEY;
         assert!(indexer.storage().get_meta(key).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_rebuild_rolls_back_its_queued_delete_all() {
+        let dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        let connectors: [Box<dyn Connector>; 1] = [Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[("kept", "rebuild keeps me")],
+            recover: false,
+        })];
+        indexer.index_with_connectors(&connectors, true).unwrap();
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 1);
+
+        // Reading a conversation's messages fails partway through the rebuild.
+        rusqlite::Connection::open(dir.path().join("sess.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE messages RENAME TO messages_unavailable")
+            .unwrap();
+        assert!(indexer.rebuild().is_err());
+        assert!(!indexer.tantivy.has_pending_changes());
+
+        // A later commit must not publish the abandoned delete-all.
+        indexer.tantivy.delete_conversations(&[i64::MAX]).unwrap();
+        indexer.tantivy.commit().unwrap();
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 1);
     }
 
     #[test]
