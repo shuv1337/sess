@@ -614,50 +614,87 @@ fn value_slots(value: &Captures<'_>) -> [Option<(usize, usize, bool)>; 2] {
     [single, None]
 }
 
-/// Redact quoted `||`/`??` fallback literals that follow an existing marker,
-/// such as `***REDACTED:credential*** || 'literal'`. Rows redacted before the
-/// fallback rule existed hold exactly this shape, and marker protection keeps
-/// the per-rule scans from seeing the assignment across the marker.
+/// Redact quoted fallback literals that follow an existing marker. Rows
+/// redacted before the fallback rule existed hold exactly these shapes, and
+/// marker protection keeps the per-rule scans from seeing the assignment
+/// across the marker:
+///
+/// - `***REDACTED:credential*** || 'literal'` (and `??`, chains, or a quoted
+///   reference such as `"***REDACTED:credential***" ?? "literal"`);
+/// - `***REDACTED:credential***'literal'`, left when a bare value swallowed a
+///   compact `ref||'literal'` operator. A marker that is itself quoted never
+///   takes this adjacent form, so `"***...***" and "x"` stays unchanged.
+///
+/// Replacements always use the fixed `credential` kind, so output stays
+/// linear however long a stored marker's kind is.
 fn redact_marker_fallbacks(text: &str, counts: &mut RedactionCounts) -> Option<String> {
-    static CHAIN: OnceLock<Regex> = OnceLock::new();
-    static FALLBACK: OnceLock<Regex> = OnceLock::new();
+    const KIND: &str = "credential";
+    static AFTER_OPERATOR: OnceLock<Regex> = OnceLock::new();
+    static ADJACENT: OnceLock<Regex> = OnceLock::new();
+    static LITERAL: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("***REDACTED:") {
+        return None;
+    }
     let quoted_literal = || format!(r"(?:{DOUBLE_QUOTED}|{SINGLE_QUOTED}|{BACKTICK_QUOTED})");
-    let chain = CHAIN.get_or_init(|| {
+    let after_operator = AFTER_OPERATOR.get_or_init(|| {
         let literal = quoted_literal();
         Regex::new(&format!(
-            r#"\*\*\*REDACTED:(?P<kind>[A-Za-z0-9_-]+)\*\*\*(?:\\?["'`])?(?P<chain>(?:[ \t]*(?:\|\||\?\?)[ \t]*{literal})+)"#
+            r#"^(?:\\?["'`])?(?P<chain>(?:[ \t]*(?:\|\||\?\?)[ \t]*{literal})+)"#
         ))
         .unwrap()
     });
-    if !chain.is_match(text) {
-        return None;
-    }
-    let literal_regex = FALLBACK.get_or_init(|| {
+    let adjacent = ADJACENT.get_or_init(|| {
         let literal = quoted_literal();
-        Regex::new(&format!(r"[ \t]*(?:\|\||\?\?)[ \t]*(?P<literal>{literal})")).unwrap()
+        Regex::new(&format!(
+            r"^(?P<chain>{literal}(?:[ \t]*(?:\|\||\?\?)[ \t]*{literal})*)"
+        ))
+        .unwrap()
     });
-    let mut output = String::with_capacity(text.len());
+    let literal_regex = LITERAL.get_or_init(|| {
+        let literal = quoted_literal();
+        Regex::new(&format!(
+            r"(?:[ \t]*(?:\|\||\?\?)[ \t]*)?(?P<literal>{literal})"
+        ))
+        .unwrap()
+    });
+
+    let bytes = text.as_bytes();
+    let replacement = marker(KIND);
+    let mut output = String::new();
     let mut last = 0;
-    for captures in chain.captures_iter(text) {
-        let kind = &captures["kind"];
-        let chain = captures.name("chain").expect("chain group");
+    let mut scanned_to = 0;
+    for existing in marker_regex().find_iter(text) {
+        if existing.start() < scanned_to {
+            continue;
+        }
+        let after = &text[existing.end()..];
+        let quoted_marker =
+            existing.start() > 0 && matches!(bytes[existing.start() - 1], b'"' | b'\'' | b'`');
+        let chain = after_operator
+            .captures(after)
+            .or_else(|| (!quoted_marker).then(|| adjacent.captures(after)).flatten());
+        let Some(chain) = chain.and_then(|captures| captures.name("chain")) else {
+            continue;
+        };
+        let chain_start = existing.end() + chain.start();
+        scanned_to = existing.end() + chain.end();
         for found in literal_regex.captures_iter(chain.as_str()) {
             let found = found.name("literal").expect("literal group");
             let (start, end) = (
-                chain.start() + found.start() + 1,
-                chain.start() + found.end() - 1,
+                chain_start + found.start() + 1,
+                chain_start + found.end() - 1,
             );
             let value = &text[start..end];
             let is_marker = marker_regex()
                 .find(value)
-                .is_some_and(|existing| existing.range() == (0..value.len()));
+                .is_some_and(|inner| inner.range() == (0..value.len()));
             if is_marker || is_non_secret_value("", value, true) {
                 continue;
             }
             output.push_str(&text[last..start]);
-            output.push_str(&marker(kind));
+            output.push_str(&replacement);
             last = end;
-            counts.record(kind, 1);
+            counts.record(KIND, 1);
         }
     }
     if last == 0 {
@@ -1335,6 +1372,19 @@ mod tests {
                 r#"token = "real-secret-ref-456" ?? "real-secret-value-123""#,
                 r#"token = "***REDACTED:credential***" ?? "***REDACTED:credential***""#,
             ),
+            // Compact v5 form: the bare value swallowed `||`.
+            (
+                "token=***REDACTED:credential***'real-secret-value-123'",
+                "token=***REDACTED:credential***'***REDACTED:credential***'",
+            ),
+            (
+                "k=***REDACTED:openai_api_key***\"real-secret-value-123\" ?? 'real-secret-b2'",
+                "k=***REDACTED:openai_api_key***\"***REDACTED:credential***\" ?? '***REDACTED:credential***'",
+            ),
+            (
+                r#"note "***REDACTED:credential***" and "plain text""#,
+                r#"note "***REDACTED:credential***" and "plain text""#,
+            ),
             (
                 r#"token = env.TOKEN || 'real-secret-a1' ?? "real-secret-b2" || ''"#,
                 r#"token = ***REDACTED:credential*** || '***REDACTED:credential***' ?? "***REDACTED:credential***" || ''"#,
@@ -1342,6 +1392,14 @@ mod tests {
         ]);
         let output = redactor().redact("x = ***REDACTED:credential*** || 'real-secret-value-123'");
         assert_eq!(output.counts.by_type.get("credential"), Some(&1));
+        let long_kind = format!("***REDACTED:{}***", "k".repeat(10_000));
+        let output = redactor().redact(&format!(
+            "{long_kind} || 'real-secret-a1' || 'real-secret-b2'"
+        ));
+        assert_eq!(
+            output.text,
+            format!("{long_kind} || '***REDACTED:credential***' || '***REDACTED:credential***'")
+        );
     }
 
     #[test]

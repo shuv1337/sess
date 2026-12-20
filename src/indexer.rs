@@ -1970,28 +1970,44 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path();
         let mut indexer = redaction_test_indexer(data_dir);
-        // Version 5 redacted the reference but stored the fallback literal.
+        // Version 5 redacted the reference but stored the fallback literal,
+        // spaced (`ref || 'x'`) or compact (`ref||'x'`, whose `||` the bare
+        // value swallowed).
         seed_rows_with_content(
             &mut indexer,
             0..2,
             &format!("token = ***REDACTED:credential*** || '{PLANTED_SECRET}'"),
         );
-        assert_eq!(raw_secret_rows(data_dir), 2);
-        assert_eq!(tantivy_secret_hits(&indexer), 2);
+        seed_rows_with_content(
+            &mut indexer,
+            2..4,
+            &format!("token=***REDACTED:credential***'{PLANTED_SECRET}'"),
+        );
+        assert_eq!(raw_secret_rows(data_dir), 4);
+        assert_eq!(tantivy_secret_hits(&indexer), 4);
 
         let report = indexer.migrate_redaction().unwrap();
-        assert_eq!(report.messages_changed, 2);
-        assert_eq!(report.counts.by_type.get("credential"), Some(&2));
+        assert_eq!(report.messages_changed, 4);
+        assert_eq!(report.counts.by_type.get("credential"), Some(&4));
         assert_eq!(raw_secret_rows(data_dir), 0);
         assert_eq!(tantivy_secret_hits(&indexer), 0);
         assert!(indexer.redaction_migration_is_current().unwrap());
-        let stored: String = rusqlite::Connection::open(data_dir.join("sess.db"))
+        let stored: Vec<String> = rusqlite::Connection::open(data_dir.join("sess.db"))
             .unwrap()
-            .query_row("SELECT content FROM messages LIMIT 1", [], |row| row.get(0))
+            .prepare("SELECT content FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
             .unwrap();
         assert_eq!(
             stored,
-            "token = ***REDACTED:credential*** || '***REDACTED:credential***'"
+            [
+                "token = ***REDACTED:credential*** || '***REDACTED:credential***'",
+                "token = ***REDACTED:credential*** || '***REDACTED:credential***'",
+                "token=***REDACTED:credential***'***REDACTED:credential***'",
+                "token=***REDACTED:credential***'***REDACTED:credential***'",
+            ]
         );
     }
 
