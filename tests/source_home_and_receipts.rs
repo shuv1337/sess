@@ -993,3 +993,76 @@ fn an_agent_missing_from_a_view_keeps_its_rows_and_settles() {
     let agents: Vec<String> = hub.rows().into_iter().map(|row| row.1).collect();
     assert_eq!(agents, ["claude_code", "codex"]);
 }
+
+/// Tantivy's files with the contents of its JSON metadata (lock files come
+/// and go with each writer).
+fn tantivy_listing(data: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = fs::read_dir(data.join("tantivy"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let contents = if name.ends_with(".json") {
+                fs::read(entry.path()).unwrap()
+            } else {
+                Vec::new()
+            };
+            (name, contents)
+        })
+        .filter(|(name, _)| !name.ends_with(".lock"))
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+#[test]
+fn an_unchanged_receipt_rescan_neither_redacts_nor_touches_tantivy() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db = "home/.local/share/opencode/opencode.db";
+    opencode_db(
+        &view.join(db),
+        "ses_quiet",
+        "DB_PASSWORD=fixture-secret-123456 quietmarker",
+    );
+    let indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    drop(indexer);
+    let mut indexer = hub.indexer();
+    let stats = indexer.full_index().unwrap();
+    assert_eq!(stats.conversations_inserted, 1);
+    assert_eq!(stats.redactions.by_type.get("credential"), Some(&1));
+    drop(indexer);
+    let before = tantivy_listing(&hub.data());
+
+    // The store was received again (e.g. a WAL checkpoint) with no session
+    // changes: OpenCode receipts rescan every family.
+    let digest = sha256(&fs::read(view.join(db)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db, &digest, 1);
+    write(&log, &line);
+    let mut indexer = hub.indexer();
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(
+        (
+            report.stats.conversations_inserted,
+            report.stats.conversations_updated
+        ),
+        (0, 0)
+    );
+    assert!(
+        report.stats.redactions.by_type.is_empty(),
+        "unchanged conversations must not be redacted again: {:?}",
+        report.stats.redactions.by_type
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+    drop(indexer);
+    assert_eq!(
+        tantivy_listing(&hub.data()),
+        before,
+        "a receipt batch that changed nothing must not commit to Tantivy"
+    );
+    assert_eq!(search(&hub.indexer(), "quietmarker", None).len(), 1);
+}

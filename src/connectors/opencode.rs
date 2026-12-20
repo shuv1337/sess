@@ -12,9 +12,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, RootOrigin, SourceRoot, database_source_path, file_modified_since,
-    flatten_json_content, json_f64, json_u64, normalized_token_total, parse_database_source_path,
-    root_paths, source_file,
+    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, database_source_path,
+    file_modified_since, flatten_json_content, json_f64, json_u64, normalized_token_total,
+    parse_database_source_path, root_paths, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, SourceFile, UsageGrain,
@@ -163,6 +163,15 @@ impl Connector for OpenCodeConnector {
 
     fn scan(&self, roots: &[PathBuf], since_ts: Option<i64>) -> Result<ConnectorScan> {
         scan_opencode_roots(roots, since_ts, self.recover_orphans)
+    }
+
+    fn scan_streaming(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<ScanSummary> {
+        scan_opencode_roots_streaming(roots, since_ts, self.recover_orphans, visitor)
     }
 
     fn scan_unindexed_sources(
@@ -386,6 +395,239 @@ fn scan_opencode_roots(
         "Completed OpenCode session scan"
     );
     Ok(ConnectorScan::new(conversations, parse_errors == 0))
+}
+
+/// Sessions copied into several stores are merged in groups this large, so
+/// only one group of copies is held in memory at a time.
+const SHARED_SESSION_BATCH: usize = 64;
+
+/// One OpenCode store in a family: a legacy JSON tree or a SQLite database.
+enum OpenCodeSource {
+    Legacy(PathBuf),
+    Database(PathBuf),
+}
+
+impl OpenCodeSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Legacy(path) | Self::Database(path) => path,
+        }
+    }
+}
+
+/// Streaming form of [`scan_opencode_roots`] with the same output.
+///
+/// A receipt for any OpenCode store rescans every family, and the databases
+/// can hold tens of thousands of sessions (gigabytes of transcripts), so the
+/// conversations are never collected. Each store's session IDs are
+/// inventoried first: a session found in only one store is parsed and handed
+/// to `visitor` on its own, and only sessions copied into several stores are
+/// read again in small batches and merged exactly as the buffered scan merges
+/// them.
+fn scan_opencode_roots_streaming(
+    roots: &[PathBuf],
+    since_ts: Option<i64>,
+    recover_orphans: bool,
+    visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+) -> Result<ScanSummary> {
+    // Orphan recovery synthesizes sessions no inventory can list; it is an
+    // explicit opt-in, so it keeps the buffered scan.
+    if recover_orphans {
+        return scan_opencode_roots(roots, since_ts, recover_orphans)?.visit(visitor);
+    }
+    let families = discover_opencode_families(roots, recover_orphans);
+    let database_count = families
+        .iter()
+        .map(|(_, family)| family.databases.len())
+        .sum::<usize>();
+    if !any_family_changed(&families, since_ts) {
+        tracing::info!(
+            agent = Agent::OpenCode.slug(),
+            roots = roots.len(),
+            databases = database_count,
+            discovered = 0,
+            parsed = 0,
+            parse_errors = 0,
+            "Completed OpenCode session scan"
+        );
+        return Ok(ScanSummary {
+            conversations: 0,
+            complete: true,
+        });
+    }
+
+    // Stores in the order the buffered scan reads them.
+    let mut sources = Vec::new();
+    for (virtual_root, family) in families {
+        for storage in family.legacy_roots {
+            sources.push((virtual_root.clone(), OpenCodeSource::Legacy(storage)));
+        }
+        for database in family.databases {
+            sources.push((virtual_root.clone(), OpenCodeSource::Database(database)));
+        }
+    }
+    let mut inventories = Vec::with_capacity(sources.len());
+    for (_, source) in &sources {
+        let inventory = match source {
+            OpenCodeSource::Legacy(storage) => {
+                inventory_legacy_session_ids(storage).map(|(ids, _)| ids)
+            }
+            OpenCodeSource::Database(database) => inventory_database_session_ids(database),
+        };
+        match inventory {
+            Ok(ids) => inventories.push(ids),
+            Err(error) => {
+                // The buffered scan reports the unreadable store itself.
+                tracing::debug!(
+                    agent = Agent::OpenCode.slug(),
+                    source = %source.path().display(),
+                    error = %error,
+                    "Could not inventory an OpenCode store; using the buffered scan"
+                );
+                return scan_opencode_roots(roots, since_ts, recover_orphans)?.visit(visitor);
+            }
+        }
+    }
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    for ids in &inventories {
+        for id in ids {
+            *copies.entry(id.as_str()).or_default() += 1;
+        }
+    }
+    let shared: HashSet<String> = copies
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(id, _)| id.to_string())
+        .collect();
+
+    let emitted = std::cell::Cell::new(0usize);
+    let mut parse_errors = 0usize;
+    let visitor_error = std::cell::RefCell::new(None);
+    // Hands a conversation to `visitor`, keeping its error apart from parse
+    // errors: a failed write must abort the scan, not be logged and skipped.
+    let mut forward = |conversation: Conversation| -> Result<()> {
+        if conversation.external_id.is_none() {
+            return Ok(());
+        }
+        emitted.set(emitted.get() + 1);
+        if let Err(error) = visitor(conversation) {
+            *visitor_error.borrow_mut() = Some(error);
+            anyhow::bail!("OpenCode scan visitor failed");
+        }
+        Ok(())
+    };
+
+    // Sessions with a single copy.
+    for (virtual_root, source) in &sources {
+        let scanned = match source {
+            OpenCodeSource::Legacy(storage) => {
+                scan_legacy_storage(storage, virtual_root, None, false, None).and_then(
+                    |(conversations, complete)| {
+                        if !complete {
+                            parse_errors += 1;
+                        }
+                        for conversation in conversations {
+                            if conversation
+                                .external_id
+                                .as_ref()
+                                .is_some_and(|id| !shared.contains(id))
+                            {
+                                forward(conversation)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            OpenCodeSource::Database(database) => visit_opencode_database(
+                database,
+                virtual_root,
+                &|id| !shared.contains(id),
+                &mut forward,
+            ),
+        };
+        if let Err(error) = scanned {
+            if let Some(error) = visitor_error.borrow_mut().take() {
+                return Err(error);
+            }
+            parse_errors += 1;
+            warn_source_scan_failed(source, &error);
+        }
+    }
+
+    // Sessions copied into several stores, merged a batch at a time.
+    let mut shared = shared.into_iter().collect::<Vec<_>>();
+    shared.sort();
+    for batch in shared.chunks(SHARED_SESSION_BATCH) {
+        let batch = batch.iter().cloned().collect::<HashSet<_>>();
+        let mut by_session: HashMap<String, Conversation> = HashMap::new();
+        for ((virtual_root, source), ids) in sources.iter().zip(&inventories) {
+            if ids.is_disjoint(&batch) {
+                continue;
+            }
+            let scanned = match source {
+                OpenCodeSource::Legacy(storage) => {
+                    scan_legacy_storage(storage, virtual_root, None, false, Some(&batch))
+                }
+                OpenCodeSource::Database(database) => {
+                    scan_opencode_database_matching(database, virtual_root, Some(&batch))
+                        .map(|conversations| (conversations, true))
+                }
+            };
+            match scanned {
+                Ok((conversations, complete)) => {
+                    if !complete {
+                        parse_errors += 1;
+                    }
+                    for conversation in conversations {
+                        merge_conversation(&mut by_session, conversation);
+                    }
+                }
+                Err(error) => {
+                    parse_errors += 1;
+                    warn_source_scan_failed(source, &error);
+                }
+            }
+        }
+        let mut merged = by_session.into_values().collect::<Vec<_>>();
+        merged.sort_by(|left, right| left.source_path.cmp(&right.source_path));
+        for conversation in merged {
+            if let Err(error) = forward(conversation) {
+                return Err(visitor_error.borrow_mut().take().unwrap_or(error));
+            }
+        }
+    }
+
+    tracing::info!(
+        agent = Agent::OpenCode.slug(),
+        roots = roots.len(),
+        databases = database_count,
+        discovered = emitted.get(),
+        parsed = emitted.get(),
+        parse_errors,
+        "Completed OpenCode session scan"
+    );
+    Ok(ScanSummary {
+        conversations: emitted.get(),
+        complete: parse_errors == 0,
+    })
+}
+
+fn warn_source_scan_failed(source: &OpenCodeSource, error: &anyhow::Error) {
+    match source {
+        OpenCodeSource::Legacy(storage) => tracing::warn!(
+            agent = Agent::OpenCode.slug(),
+            root = %storage.display(),
+            error = %error,
+            "Failed to scan legacy OpenCode storage"
+        ),
+        OpenCodeSource::Database(database) => tracing::warn!(
+            agent = Agent::OpenCode.slug(),
+            database = %database.display(),
+            error = %error,
+            "Failed to scan OpenCode database"
+        ),
+    }
 }
 
 fn scan_unindexed_opencode_sources(
@@ -1447,6 +1689,27 @@ fn scan_opencode_database_matching(
     virtual_root: &Path,
     session_filter: Option<&HashSet<String>>,
 ) -> Result<Vec<Conversation>> {
+    let mut conversations = Vec::new();
+    visit_opencode_database(
+        database,
+        virtual_root,
+        &|id| session_filter.is_none_or(|filter| filter.contains(id)),
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    )?;
+    Ok(conversations)
+}
+
+/// Parse the sessions of one database that `include` accepts, handing each
+/// conversation to `visit` as soon as its messages are loaded.
+fn visit_opencode_database(
+    database: &Path,
+    virtual_root: &Path,
+    include: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(Conversation) -> Result<()>,
+) -> Result<()> {
     let connection = open_read_only(database)?;
     let Some(session_table) = session_table(&connection)? else {
         tracing::debug!(
@@ -1454,7 +1717,7 @@ fn scan_opencode_database_matching(
             database = %database.display(),
             "Ignoring SQLite database without an OpenCode session table"
         );
-        return Ok(Vec::new());
+        return Ok(());
     };
     let columns = table_columns(&connection, session_table)?;
     for required in ["id", "directory", "title", "time_created", "time_updated"] {
@@ -1510,10 +1773,9 @@ fn scan_opencode_database_matching(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let logical_session_ids = resolve_database_logical_session_ids(&rows);
 
-    let mut conversations = Vec::new();
     for row in rows {
         let session = row;
-        if session_filter.is_some_and(|filter| !filter.contains(&session.id)) {
+        if !include(&session.id) {
             continue;
         }
         let mut messages = Vec::new();
@@ -1576,7 +1838,7 @@ fn scan_opencode_database_matching(
                 is_synthetic: false,
             },
         )?;
-        conversations.push(Conversation {
+        visit(Conversation {
             agent: Agent::OpenCode,
             external_id: Some(session.id.clone()),
             title,
@@ -1610,9 +1872,9 @@ fn scan_opencode_database_matching(
             host: crate::model::default_host(),
             logical_source_key: None,
             source_digests: Vec::new(),
-        });
+        })?;
     }
-    Ok(conversations)
+    Ok(())
 }
 
 struct DatabaseSession {
@@ -4147,5 +4409,166 @@ mod tests {
             paths(&recovered),
             vec![("fork-only".to_string(), fork_only_source)]
         );
+    }
+
+    /// A v2 database holding `sessions` as `(id, answer)`; every session has a
+    /// prompt and one assistant reply with usage.
+    fn create_streaming_database(path: &Path, sessions: &[(String, String)]) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                r#"CREATE TABLE session (
+                    id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL,
+                    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, model TEXT
+                );
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                    seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL, data TEXT NOT NULL
+                );"#,
+            )
+            .unwrap();
+        for (index, (id, answer)) in sessions.iter().enumerate() {
+            let created = 1_000 + index as i64 * 10;
+            connection
+                .execute(
+                    "INSERT INTO session VALUES (?1, '/tmp/project', ?1, ?2, ?3, \
+                     '{\"id\":\"gpt-test\",\"providerID\":\"test\"}')",
+                    rusqlite::params![id, created, created + 5],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES (?1, ?2, 'user', 1, ?3, ?3, ?4)",
+                    rusqlite::params![
+                        format!("{id}-u"),
+                        id,
+                        created,
+                        format!(r#"{{"time":{{"created":{created}}},"text":"prompt {id}"}}"#),
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES (?1, ?2, 'assistant', 2, ?3, ?3, ?4)",
+                    rusqlite::params![
+                        format!("{id}-{answer}"),
+                        id,
+                        created + 1,
+                        format!(
+                            r#"{{"time":{{"created":{}}},"model":{{"id":"gpt-test","providerID":"test"}},"tokens":{{"input":3,"output":2,"total":5}},"content":[{{"type":"text","text":"{answer}"}}]}}"#,
+                            created + 1
+                        ),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    fn by_source_path(mut conversations: Vec<Conversation>) -> Vec<serde_json::Value> {
+        conversations.sort_by(|left, right| left.source_path.cmp(&right.source_path));
+        conversations
+            .iter()
+            .map(|conversation| serde_json::to_value(conversation).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn streaming_scan_matches_buffered_scan_across_copied_sessions() {
+        let root = TempDir::new().unwrap();
+        let fork = TempDir::new().unwrap();
+        create_opencode_tree(&root.path().join("storage"));
+        // More copied sessions than one merge batch, plus sessions found in
+        // a single store, spread over two databases and a fork family.
+        let shared = (0..SHARED_SESSION_BATCH + 6)
+            .map(|index| format!("shared-{index:03}"))
+            .collect::<Vec<_>>();
+        let mut first = shared
+            .iter()
+            .map(|id| (id.clone(), "first".to_string()))
+            .collect::<Vec<_>>();
+        first.push(("only-first".to_string(), "alone".to_string()));
+        let mut second = shared[..10]
+            .iter()
+            .map(|id| (id.clone(), "second".to_string()))
+            .collect::<Vec<_>>();
+        second.push(("only-second".to_string(), "alone".to_string()));
+        let forked = shared[5..20]
+            .iter()
+            .map(|id| (id.clone(), "forked".to_string()))
+            .chain([("only-fork".to_string(), "alone".to_string())])
+            .collect::<Vec<_>>();
+        create_streaming_database(&root.path().join("opencode.db"), &first);
+        create_streaming_database(&root.path().join("opencode-local.db"), &second);
+        create_streaming_database(&fork.path().join("opencode.db"), &forked);
+        let roots = [root.path().to_path_buf(), fork.path().to_path_buf()];
+
+        let buffered = scan_opencode_roots(&roots, None, false).unwrap();
+        assert!(buffered.complete);
+        let buffered_count = buffered.conversations.len();
+        assert_eq!(buffered_count, shared.len() + 4);
+
+        let mut streamed = Vec::new();
+        let summary = scan_opencode_roots_streaming(&roots, None, false, &mut |conversation| {
+            streamed.push(conversation);
+            Ok(())
+        })
+        .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.conversations, buffered_count);
+        assert_eq!(
+            by_source_path(streamed),
+            by_source_path(buffered.conversations)
+        );
+
+        // The connector's streaming scan (used by receipts and incremental
+        // runs) is the streaming path.
+        let connector = OpenCodeConnector::with_homes(None);
+        let mut via_connector = 0;
+        connector
+            .scan_streaming(&roots, None, &mut |_| {
+                via_connector += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(via_connector, buffered_count);
+    }
+
+    #[test]
+    fn streaming_scan_propagates_visitor_errors() {
+        let root = TempDir::new().unwrap();
+        create_streaming_database(
+            &root.path().join("opencode.db"),
+            &[
+                ("one".to_string(), "a".to_string()),
+                ("two".to_string(), "b".to_string()),
+            ],
+        );
+        let mut calls = 0;
+        let error =
+            scan_opencode_roots_streaming(&[root.path().to_path_buf()], None, false, &mut |_| {
+                calls += 1;
+                anyhow::bail!("sqlite write failed")
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.to_string(), "sqlite write failed");
+    }
+
+    #[test]
+    fn streaming_scan_skips_unchanged_families() {
+        let root = TempDir::new().unwrap();
+        let database = root.path().join("opencode.db");
+        create_streaming_database(&database, &[("one".to_string(), "a".to_string())]);
+        let future = chrono::Utc::now().timestamp_millis() + 60_000;
+        let summary = scan_opencode_roots_streaming(
+            &[root.path().to_path_buf()],
+            Some(future),
+            false,
+            &mut |_| panic!("an unchanged family must not be parsed"),
+        )
+        .unwrap();
+        assert_eq!(summary.conversations, 0);
+        assert!(summary.complete);
     }
 }
