@@ -230,19 +230,12 @@ impl Indexer {
                     },
                     &mut |mut conv| {
                         conv.host.clone_from(&host);
-                        let redaction = self.redactor.redact_conversation(&mut conv);
-                        stats.redactions.merge(&redaction.counts);
                         let mut storage = storage.borrow_mut();
-                        if !full
-                            && !storage.needs_reindex(
-                                &conv.host,
-                                conv.agent,
-                                &conv.source_key(),
-                                &conv.source_fingerprint,
-                            )?
-                        {
+                        if !full && !needs_redacted_reindex(&storage, &self.redactor, &conv)? {
                             return Ok(());
                         }
+                        let redaction = self.redactor.redact_conversation(&mut conv);
+                        stats.redactions.merge(&redaction.counts);
                         let outcome = storage.upsert_conversation(&conv)?;
                         if outcome.changed {
                             changed_ids.push(outcome.conversation_id);
@@ -612,18 +605,11 @@ impl Indexer {
             );
             return Ok(false);
         }
-        let redaction = redactor.redact_conversation(&mut conv);
-        stats.redactions.merge(&redaction.counts);
-        if unchanged == UnchangedRows::Skip
-            && !storage.needs_reindex(
-                &conv.host,
-                conv.agent,
-                &conv.source_key(),
-                &conv.source_fingerprint,
-            )?
-        {
+        if unchanged == UnchangedRows::Skip && !needs_redacted_reindex(storage, redactor, &conv)? {
             return Ok(true);
         }
+        let redaction = redactor.redact_conversation(&mut conv);
+        stats.redactions.merge(&redaction.counts);
         let outcome = storage.upsert_conversation(&conv)?;
         let reindex = !outcome.changed && unchanged == UnchangedRows::Reindex;
         if outcome.changed || reindex {
@@ -916,20 +902,28 @@ impl Indexer {
         // Ensure writer is started for rebuilding
         self.tantivy.start_writer()?;
 
-        // Get all conversations from SQLite
+        // Stream one conversation at a time into the writer: collecting every
+        // transcript first would hold the whole corpus in memory.
         let conversations = self.storage.get_all_conversations()?;
-
-        // Prepare data for Tantivy
-        let mut full_conversations = Vec::new();
-        for row in conversations {
-            if let Some(conv) = self.storage.get_conversation(row.id)? {
-                let full_text = conv.full_text();
-                full_conversations.push((row, full_text));
+        self.tantivy.begin_rebuild()?;
+        let mut rebuilt = 0;
+        let streamed = (|| -> Result<()> {
+            for row in conversations {
+                if let Some(conv) = self.storage.get_conversation(row.id)? {
+                    self.tantivy.add_row(&row, &conv.full_text())?;
+                    rebuilt += 1;
+                }
             }
+            Ok(())
+        })();
+        if let Err(error) = streamed {
+            // Never leave the queued delete-all behind for a later commit.
+            if let Err(rollback) = self.tantivy.rollback() {
+                tracing::warn!(error = %format!("{rollback:#}"), "Could not roll back rebuild");
+            }
+            return Err(error);
         }
-
-        // Rebuild Tantivy
-        self.tantivy.rebuild_from_sqlite(&full_conversations)?;
+        self.tantivy.commit()?;
         self.mark_tantivy_docs_current()?;
 
         // Rebuild embeddings
@@ -937,7 +931,7 @@ impl Indexer {
             self.index_embeddings()?;
         }
 
-        stats.conversations_indexed = full_conversations.len();
+        stats.conversations_indexed = rebuilt;
         stats.time_ms = start.elapsed().as_millis() as u64;
 
         tracing::info!(
@@ -1318,18 +1312,13 @@ impl Indexer {
                 },
                 &mut |mut conv| {
                     conv.host.clone_from(&host);
-                    let redaction = redactor.redact_conversation(&mut conv);
-                    report.redactions.merge(&redaction.counts);
                     let source_key = conv.source_key();
                     let needs_reindex = storage.map_or(Ok(true), |storage| {
-                        storage.needs_reindex(
-                            &conv.host,
-                            conv.agent,
-                            &source_key,
-                            &conv.source_fingerprint,
-                        )
+                        needs_redacted_reindex(storage, redactor, &conv)
                     })?;
                     if needs_reindex {
+                        let redaction = redactor.redact_conversation(&mut conv);
+                        report.redactions.merge(&redaction.counts);
                         let already_present = storage.map_or(Ok(false), |storage| {
                             storage.has_source_key(&conv.host, conv.agent, &source_key)
                         })?;
@@ -1698,6 +1687,24 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
     route
 }
 
+/// Whether `conv`, read but not yet redacted, differs from its stored row.
+///
+/// The stored fingerprint is the redacted one, which depends only on the
+/// source fingerprint and the redactor, so unchanged conversations are
+/// skipped without redacting (or copying) their transcripts.
+fn needs_redacted_reindex(
+    storage: &Storage,
+    redactor: &Redactor,
+    conv: &Conversation,
+) -> Result<bool> {
+    storage.needs_reindex(
+        &conv.host,
+        conv.agent,
+        &conv.source_key(),
+        &redactor.source_fingerprint(&conv.source_fingerprint),
+    )
+}
+
 /// Whether a source home holds any of this connector's sources.
 fn source_home_detects(context: &SourceHomeContext, connector: &dyn Connector) -> bool {
     connector.detect()
@@ -1921,6 +1928,106 @@ mod tests {
         fn inventory(&self, _: &[PathBuf]) -> Result<SourceInventory> {
             unreachable!()
         }
+    }
+
+    fn tantivy_listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = std::fs::read_dir(dir.join("tantivy"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let contents = if name.ends_with(".json") {
+                    std::fs::read(entry.path()).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (name, contents)
+            })
+            .filter(|(name, _)| !name.ends_with(".lock"))
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn unchanged_incremental_run_skips_redaction_and_tantivy_commit() {
+        let dir = TempDir::new().unwrap();
+        let connectors = |rows| -> [Box<dyn Connector>; 1] {
+            [Box::new(StreamingConnector {
+                root: dir.path().to_path_buf(),
+                rows,
+                recover: false,
+            })]
+        };
+        let rows: &'static [(&str, &str)] = &[
+            ("original", "DB_PASSWORD=fixture-secret-123456"),
+            ("second", "plain"),
+        ];
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        let stats = indexer
+            .index_with_connectors(&connectors(rows), true)
+            .unwrap();
+        assert_eq!(stats.conversations_inserted, 2);
+        assert_eq!(stats.redactions.by_type.get("credential"), Some(&1));
+        drop(indexer);
+        let before = tantivy_listing(dir.path());
+
+        // An unbounded incremental rescan that finds nothing new.
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        indexer.storage.delete_meta("last_scan_ts").unwrap();
+        let stats = indexer
+            .index_with_connectors(&connectors(rows), false)
+            .unwrap();
+        assert_eq!(stats.files_scanned, 2);
+        assert_eq!(
+            (stats.conversations_inserted, stats.conversations_updated),
+            (0, 0)
+        );
+        assert!(
+            stats.redactions.by_type.is_empty(),
+            "unchanged conversations must not be redacted: {:?}",
+            stats.redactions.by_type
+        );
+        assert!(!indexer.tantivy.has_pending_changes());
+        drop(indexer);
+        assert_eq!(
+            tantivy_listing(dir.path()),
+            before,
+            "a run that changed nothing must not touch the Tantivy index"
+        );
+
+        // A changed conversation is still redacted, and the fingerprint the
+        // skip check predicts is the one stored for it.
+        let changed: &'static [(&str, &str)] = &[
+            ("original", "API_KEY=sk-fixture-abcdefghijklmnop0123"),
+            ("second", "plain"),
+        ];
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        indexer.storage.delete_meta("last_scan_ts").unwrap();
+        let stats = indexer
+            .index_with_connectors(&connectors(changed), false)
+            .unwrap();
+        assert_eq!(stats.conversations_updated, 1);
+        assert!(!stats.redactions.by_type.is_empty());
+        let stored = indexer
+            .storage
+            .get_conversation(1)
+            .unwrap()
+            .expect("first conversation");
+        assert!(
+            !stored
+                .full_text()
+                .contains("sk-fixture-abcdefghijklmnop0123")
+        );
+        indexer.storage.delete_meta("last_scan_ts").unwrap();
+        let stats = indexer
+            .index_with_connectors(&connectors(changed), false)
+            .unwrap();
+        assert_eq!(
+            (stats.conversations_inserted, stats.conversations_updated),
+            (0, 0)
+        );
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 2);
     }
 
     #[test]
@@ -2791,6 +2898,32 @@ mod tests {
         assert!(indexer.redaction_migration_is_current().unwrap());
         let key = REDACTION_MIGRATION_IN_PROGRESS_KEY;
         assert!(indexer.storage().get_meta(key).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_rebuild_rolls_back_its_queued_delete_all() {
+        let dir = TempDir::new().unwrap();
+        let mut indexer = Indexer::new(&dir.path().to_path_buf(), false).unwrap();
+        let connectors: [Box<dyn Connector>; 1] = [Box::new(StreamingConnector {
+            root: dir.path().to_path_buf(),
+            rows: &[("kept", "rebuild keeps me")],
+            recover: false,
+        })];
+        indexer.index_with_connectors(&connectors, true).unwrap();
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 1);
+
+        // Reading a conversation's messages fails partway through the rebuild.
+        rusqlite::Connection::open(dir.path().join("sess.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE messages RENAME TO messages_unavailable")
+            .unwrap();
+        assert!(indexer.rebuild().is_err());
+        assert!(!indexer.tantivy.has_pending_changes());
+
+        // A later commit must not publish the abandoned delete-all.
+        indexer.tantivy.delete_conversations(&[i64::MAX]).unwrap();
+        indexer.tantivy.commit().unwrap();
+        assert_eq!(indexer.tantivy.doc_count().unwrap(), 1);
     }
 
     #[test]
