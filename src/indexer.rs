@@ -73,6 +73,8 @@ pub struct Indexer {
     host: String,
     /// Fault injection for crash-recovery tests.
     receipt_crash_before_tantivy_commit: bool,
+    /// Fault injection: fail the next Tantivy rebuild before it writes.
+    fail_next_tantivy_rebuild: bool,
 }
 
 impl Indexer {
@@ -122,6 +124,7 @@ impl Indexer {
             redactor,
             host,
             receipt_crash_before_tantivy_commit: false,
+            fail_next_tantivy_rebuild: false,
         })
     }
 
@@ -913,6 +916,9 @@ impl Indexer {
                     self.tantivy.add_row(&row, &conv.full_text())?;
                     rebuilt += 1;
                 }
+            }
+            if std::mem::take(&mut self.fail_next_tantivy_rebuild) {
+                anyhow::bail!("injected Tantivy rebuild failure");
             }
             Ok(())
         })();
@@ -1834,6 +1840,223 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    const PLANTED_SECRET: &str = "plantedresumesecret123";
+
+    fn redaction_test_indexer(data_dir: &Path) -> Indexer {
+        Indexer::new_with_redactor(data_dir, false, Redactor::without_extra_patterns().unwrap())
+            .unwrap()
+    }
+
+    /// Seed source-less rows whose unredacted secret sits in SQLite and Tantivy.
+    fn seed_unredacted_rows(indexer: &mut Indexer, range: std::ops::Range<usize>) -> Vec<i64> {
+        seed_rows_with_content(
+            indexer,
+            range,
+            &format!("deploy with API_KEY={PLANTED_SECRET}"),
+        )
+    }
+
+    fn seed_rows_with_content(
+        indexer: &mut Indexer,
+        range: std::ops::Range<usize>,
+        content: &str,
+    ) -> Vec<i64> {
+        indexer.tantivy.start_writer().unwrap();
+        let mut ids = Vec::new();
+        for i in range {
+            let conversation = Conversation {
+                agent: Agent::Codex,
+                external_id: Some(format!("redaction-resume-{i}")),
+                title: Some(format!("retired row {i}")),
+                workspace: None,
+                source_path: PathBuf::from(format!("/retired/redaction-resume-{i}.jsonl")),
+                source_files: vec![],
+                source_fingerprint: format!("retired-{i}"),
+                started_at: None,
+                ended_at: None,
+                messages: vec![Message {
+                    idx: 0,
+                    role: Role::User,
+                    content: content.to_string(),
+                    timestamp: None,
+                    model: None,
+                }],
+                usage: vec![],
+                metadata: Default::default(),
+                links: vec![],
+                host: crate::model::default_host(),
+                logical_source_key: None,
+                source_digests: Vec::new(),
+            };
+            let outcome = indexer.storage.upsert_conversation(&conversation).unwrap();
+            indexer
+                .tantivy
+                .add_conversation(&conversation, outcome.conversation_id)
+                .unwrap();
+            ids.push(outcome.conversation_id);
+        }
+        indexer.tantivy.commit().unwrap();
+        ids
+    }
+
+    fn raw_secret_rows(data_dir: &Path) -> i64 {
+        rusqlite::Connection::open(data_dir.join("sess.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE content LIKE ?",
+                [format!("%{PLANTED_SECRET}%")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn tantivy_secret_hits(indexer: &Indexer) -> usize {
+        indexer.tantivy().reload_reader().unwrap();
+        let query = crate::search::query::SearchQuery {
+            text: PLANTED_SECRET.to_string(),
+            limit: 10_000,
+            ..Default::default()
+        };
+        crate::search::query::execute(&query, indexer.tantivy())
+            .unwrap()
+            .hits
+            .len()
+    }
+
+    fn redaction_meta(indexer: &Indexer) -> (Option<String>, Option<String>) {
+        (
+            indexer
+                .storage()
+                .get_meta(REDACTION_MIGRATION_STATE_KEY)
+                .unwrap(),
+            indexer
+                .storage()
+                .get_meta(REDACTION_MIGRATION_IN_PROGRESS_KEY)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn failed_tantivy_rebuild_does_not_record_redaction_migration_state() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path();
+        let mut indexer = redaction_test_indexer(data_dir);
+        indexer.migrate_redaction().unwrap();
+        assert!(indexer.redaction_migration_is_current().unwrap());
+
+        seed_unredacted_rows(&mut indexer, 0..3);
+        indexer.fail_next_tantivy_rebuild = true;
+        let error = indexer.migrate_redaction().unwrap_err();
+        assert!(format!("{error:#}").contains("injected Tantivy rebuild failure"));
+
+        // SQLite text is already redacted, but Tantivy still serves the stale
+        // secret, so neither the old nor a new completion state may survive.
+        assert_eq!(raw_secret_rows(data_dir), 0);
+        assert_eq!(tantivy_secret_hits(&indexer), 3);
+        assert_eq!(redaction_meta(&indexer), (None, None));
+        assert!(!indexer.redaction_migration_is_current().unwrap());
+
+        let report = indexer.migrate_redaction().unwrap();
+        assert!(report.rebuilt_tantivy);
+        assert_eq!(report.conversations_changed, 0);
+        assert_eq!(tantivy_secret_hits(&indexer), 0);
+        assert!(indexer.redaction_migration_is_current().unwrap());
+    }
+
+    #[test]
+    fn migration_redacts_fallback_literals_left_by_v5_markers() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path();
+        let mut indexer = redaction_test_indexer(data_dir);
+        // Version 5 redacted the reference but stored the fallback literal,
+        // spaced (`ref || 'x'`) or compact (`ref||'x'`, whose `||` the bare
+        // value swallowed).
+        seed_rows_with_content(
+            &mut indexer,
+            0..2,
+            &format!("token = ***REDACTED:credential*** || '{PLANTED_SECRET}'"),
+        );
+        seed_rows_with_content(
+            &mut indexer,
+            2..4,
+            &format!("token=***REDACTED:credential***'{PLANTED_SECRET}'"),
+        );
+        assert_eq!(raw_secret_rows(data_dir), 4);
+        assert_eq!(tantivy_secret_hits(&indexer), 4);
+
+        let report = indexer.migrate_redaction().unwrap();
+        assert_eq!(report.messages_changed, 4);
+        assert_eq!(report.counts.by_type.get("credential"), Some(&4));
+        assert_eq!(raw_secret_rows(data_dir), 0);
+        assert_eq!(tantivy_secret_hits(&indexer), 0);
+        assert!(indexer.redaction_migration_is_current().unwrap());
+        let stored: Vec<String> = rusqlite::Connection::open(data_dir.join("sess.db"))
+            .unwrap()
+            .prepare("SELECT content FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            [
+                "token = ***REDACTED:credential*** || '***REDACTED:credential***'",
+                "token = ***REDACTED:credential*** || '***REDACTED:credential***'",
+                "token=***REDACTED:credential***'***REDACTED:credential***'",
+                "token=***REDACTED:credential***'***REDACTED:credential***'",
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupted_redaction_migration_batch_resumes_to_completion() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path();
+        let total = REDACTION_MIGRATION_BATCH_SIZE + 50;
+        let mut indexer = redaction_test_indexer(data_dir);
+        let ids = seed_unredacted_rows(&mut indexer, 0..total);
+        let first_batch_last_id = ids[REDACTION_MIGRATION_BATCH_SIZE - 1];
+
+        // Abort the second batch's transaction, as a crash mid-batch would.
+        let db = rusqlite::Connection::open(data_dir.join("sess.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER interrupt_redaction BEFORE UPDATE OF content ON messages
+             WHEN NEW.conversation_id > {first_batch_last_id}
+             BEGIN SELECT RAISE(ABORT, 'simulated crash mid-batch'); END;"
+        ))
+        .unwrap();
+        assert!(indexer.migrate_redaction().is_err());
+        // A killed process never reaches the error cleanup, so restore the
+        // in-progress marker it would have left behind.
+        indexer
+            .storage()
+            .set_redaction_migration_markers(None)
+            .unwrap();
+        drop(indexer);
+        db.execute_batch("DROP TRIGGER interrupt_redaction;")
+            .unwrap();
+
+        // The committed first batch stays redacted; the aborted one rolled back.
+        assert_eq!(raw_secret_rows(data_dir), 50);
+        let mut indexer = redaction_test_indexer(data_dir);
+        assert_eq!(redaction_meta(&indexer), (None, Some("1".to_string())));
+        assert!(!indexer.redaction_migration_is_current().unwrap());
+        assert_eq!(tantivy_secret_hits(&indexer), total);
+
+        let report = indexer.migrate_redaction().unwrap();
+        assert_eq!(report.conversations_scanned, total);
+        assert_eq!(report.conversations_changed, 50);
+        assert_eq!(report.messages_changed, 50);
+        assert!(report.rebuilt_tantivy);
+        assert_eq!(raw_secret_rows(data_dir), 0);
+        assert_eq!(tantivy_secret_hits(&indexer), 0);
+        let (state, in_progress) = redaction_meta(&indexer);
+        assert!(state.is_some());
+        assert_eq!(in_progress, None);
+        assert!(indexer.redaction_migration_is_current().unwrap());
     }
 
     struct StreamingConnector {
