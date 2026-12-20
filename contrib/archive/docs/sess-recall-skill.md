@@ -7,6 +7,8 @@ printf '%s\n' '{"query":"deployment decision","projectPath":"/home/shuv/repos/ex
 printf '%s\n' '{"corpus":"central","conversationId":"central:123","projectPath":"/home/shuv/repos/example"}' | sess-recall view --json
 ```
 
+`sess-recall --help` and `sess-recall <search|view|verify> --help` list every camelCase request field. Failures print `{"error":{"code":"...","message":"..."}}` and exit 1; an `invalid_request` message names the offending flag or field and its expected format, but never echoes the submitted value.
+
 The local and central search/view surfaces serve only indexes that passed the redaction migration gate. Responses are redacted again before emission and never include `source_path`. Central IDs start with `central:` and cannot be replayed against the local corpus.
 
 For offload eviction, send `{ "host": "...", "logicalPath": "home/...", "sha256": "<64 lowercase hex>" }` to `sess-recall verify --json`. A true `verified` means the hub checked the NAS guard, ledger claim, and current file digest. `indexedDigestMatch` is informational and does not replace archive verification.
