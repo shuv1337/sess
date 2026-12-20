@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, ExitCode, Stdio},
@@ -21,26 +22,103 @@ use std::{
 };
 
 const MAX_OUT: usize = 1_048_576;
+const TOP_AFTER_HELP: &str = "\
+Requests are one JSON object on stdin (at most 16384 bytes) with camelCase
+fields; queries are never passed as positional arguments. Every reply is one
+JSON object on stdout. Failures print
+  {\"error\":{\"code\":\"<code>\",\"message\":\"<details>\"}}
+and exit 1 (e.g. code invalid_request for a malformed request).
+
+Examples:
+  echo '{\"query\":\"tantivy merge\",\"scope\":\"all\"}' | sess-recall search --json
+  echo '{\"corpus\":\"central\",\"conversationId\":\"central:42\",\"scope\":\"all\"}' \\
+    | sess-recall view --json
+  echo '{\"host\":\"myhost\",\"logicalPath\":\"home/...\",\"sha256\":\"<64 hex>\"}' \\
+    | sess-recall verify --json
+
+Config: $SESS_RECALL_CONFIG, else $XDG_CONFIG_HOME/sess/recall.toml or
+~/.config/sess/recall.toml. Run `sess-recall <COMMAND> --help` for the request
+fields of each command.";
+const SEARCH_AFTER_HELP: &str = "\
+Request (JSON object on stdin, camelCase fields):
+  query        string, required; at most 1024 bytes
+  scope        \"project\" (default) or \"all\"
+  projectPath  absolute path; required when scope is \"project\"
+  host         only sessions from this host
+  agent        agent name, e.g. claude, codex, cursor, opencode, pi, s2code
+  since        lower date bound: YYYY-MM-DD, RFC 3339, 7d, or today
+  until        inclusive upper date bound, same formats as since
+  limit        1-20 (default 20)
+  offset       0-1000 (default 0)
+  mode         \"lexical\" (default) or \"hybrid\"
+  noGroup      true to return every matching message, not one per conversation
+
+Example:
+  echo '{\"query\":\"tantivy merge\",\"projectPath\":\"/path/to/repo\"}' \\
+    | sess-recall search --json";
+const VIEW_AFTER_HELP: &str = "\
+Request (JSON object on stdin, camelCase fields):
+  corpus          string, required; \"local\" or \"central\"
+  conversationId  string, required; \"<corpus>:<id>\" as returned by search
+  scope           \"project\" (default) or \"all\"
+  projectPath     absolute path; required when scope is \"project\"
+  offset          first message index, 0-1000000 (default 0)
+  limit           messages per page, 1-50 (default 50)
+  maxChars        total text budget, 1-500000 (default 65536)
+
+Example:
+  echo '{\"corpus\":\"central\",\"conversationId\":\"central:42\",\"scope\":\"all\"}' \\
+    | sess-recall view --json";
+const VERIFY_AFTER_HELP: &str = "\
+Request (JSON object on stdin, at most 4096 bytes, camelCase fields):
+  host         string, required; archive host name (lowercase, digits, _ or -)
+  logicalPath  string, required; archive-relative path under home/ or ext/<id>/
+  sha256       string, required; 64 lowercase hex characters
+
+Exits 0 only when the archived file is verified; a structured unverified
+result exits 1. Requires backend = \"central\".";
+
+/// Recall past coding-agent sessions from the redacted sess index.
+///
+/// Reads one JSON request on stdin and writes one JSON reply on stdout.
 #[derive(Parser)]
+#[command(
+    name = "sess-recall",
+    version,
+    propagate_version = true,
+    after_help = TOP_AFTER_HELP
+)]
 struct Args {
+    /// Hub mode for an SSH forced command: read one sess-recall-rpc.v1
+    /// envelope on stdin. Not for interactive use.
     #[arg(long)]
     serve_stdin: bool,
-    #[arg(long)]
+    /// Config file for --serve-stdin (default /etc/sess-archive/recall.toml)
+    #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Search sessions; JSON request on stdin
+    #[command(after_help = SEARCH_AFTER_HELP)]
     Search {
+        /// Required: read a JSON request from stdin and reply with JSON
         #[arg(long, required = true)]
         json: bool,
     },
+    /// View messages of one conversation; JSON request on stdin
+    #[command(after_help = VIEW_AFTER_HELP)]
     View {
+        /// Required: read a JSON request from stdin and reply with JSON
         #[arg(long, required = true)]
         json: bool,
     },
+    /// Verify an archived source file against the central ledger; JSON request on stdin
+    #[command(after_help = VERIFY_AFTER_HELP)]
     Verify {
+        /// Required: read a JSON request from stdin and reply with JSON
         #[arg(long, required = true)]
         json: bool,
     },
@@ -207,13 +285,13 @@ struct ViewResponse {
     messages: Vec<ViewMessage>,
 }
 #[derive(Serialize)]
-struct ErrorResponse {
-    error: ErrorBody,
+struct ErrorResponse<'a> {
+    error: ErrorBody<'a>,
 }
 #[derive(Serialize)]
-struct ErrorBody {
+struct ErrorBody<'a> {
     code: &'static str,
-    message: &'static str,
+    message: &'a str,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,29 +312,47 @@ fn cap_chars(s: String, max: usize) -> String {
     s.chars().take(max).collect()
 }
 #[derive(Debug)]
-struct ErrCode(&'static str, &'static str);
+struct ErrCode(&'static str, Cow<'static, str>);
 impl ErrCode {
     fn json(&self) -> Value {
         serde_json::to_value(ErrorResponse {
             error: ErrorBody {
                 code: self.0,
-                message: self.1,
+                message: &self.1,
             },
         })
         .expect("static error response")
     }
 }
+/// Upper bound on an error message, so no error can bloat the envelope.
+const MAX_ERROR_MESSAGE: usize = 480;
+fn err(code: &'static str, message: impl Into<Cow<'static, str>>) -> ErrCode {
+    let message = message.into();
+    if message.chars().count() > MAX_ERROR_MESSAGE {
+        return ErrCode(
+            code,
+            cap_chars(message.into_owned(), MAX_ERROR_MESSAGE).into(),
+        );
+    }
+    ErrCode(code, message)
+}
 fn invalid() -> ErrCode {
-    ErrCode("invalid_request", "Invalid recall request")
+    err("invalid_request", "Invalid recall request")
+}
+/// An `invalid_request` with an actionable message. Messages are built only
+/// from field names, flag names and expected formats defined by this module;
+/// callers must never interpolate request values, query text or paths.
+fn bad(message: impl Into<Cow<'static, str>>) -> ErrCode {
+    err("invalid_request", message)
 }
 fn unavailable() -> ErrCode {
-    ErrCode(
+    err(
         "backend_unavailable",
         "Recall backend unavailable; configure backend = \"local\" for a local index",
     )
 }
 fn timeout() -> ErrCode {
-    ErrCode("timeout", "Recall deadline exceeded")
+    err("timeout", "Recall deadline exceeded")
 }
 fn load_config(forced: Option<&Path>, serving: bool) -> Result<Config, ErrCode> {
     let path = if let Some(path) = forced {
@@ -265,7 +361,9 @@ fn load_config(forced: Option<&Path>, serving: bool) -> Result<Config, ErrCode> 
         PathBuf::from("/etc/sess-archive/recall.toml")
     } else if let Some(p) = std::env::var_os("SESS_RECALL_CONFIG") {
         if p.is_empty() {
-            return Err(invalid());
+            return Err(bad(
+                "SESS_RECALL_CONFIG is set but empty; unset it or point it at a recall.toml",
+            ));
         }
         PathBuf::from(p)
     } else {
@@ -289,9 +387,14 @@ fn load_config(forced: Option<&Path>, serving: bool) -> Result<Config, ErrCode> 
         }
         Err(_) => return Err(unavailable()),
     };
-    let cfg: Config = toml::from_str(&content).map_err(|_| invalid())?;
+    // toml errors quote config lines, so only a fixed summary is reported.
+    let cfg: Config = toml::from_str(&content).map_err(|_| {
+        bad("recall config is not valid TOML or contains an unknown key (allowed top-level keys: backend, local, central)")
+    })?;
     if cfg.backend != "local" && cfg.backend != "central" {
-        return Err(invalid());
+        return Err(bad(
+            "recall config `backend` must be \"local\" or \"central\"",
+        ));
     }
     Ok(cfg)
 }
@@ -299,7 +402,9 @@ fn scope_roots(mode: Option<&str>, path: Option<&str>) -> Result<Option<Vec<Stri
     match mode.unwrap_or("project") {
         "all" => Ok(None),
         "project" => {
-            let path = path.ok_or_else(invalid)?;
+            let path = path.ok_or_else(|| {
+                bad("field `projectPath` is required when `scope` is \"project\" (the default); set `scope` to \"all\" for fleet-wide recall")
+            })?;
             let p = Path::new(path);
             if !p.is_absolute()
                 || p == Path::new("/")
@@ -307,20 +412,25 @@ fn scope_roots(mode: Option<&str>, path: Option<&str>) -> Result<Option<Vec<Stri
                 || p.components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Err(invalid());
+                return Err(bad_project_path());
             }
             if p.canonicalize()
                 .is_ok_and(|resolved| resolved == Path::new("/"))
             {
-                return Err(invalid());
+                return Err(bad_project_path());
             }
             let roots = scope::resolve(p)
                 .map(|s| s.roots)
                 .unwrap_or_else(|| vec![path.to_string()]);
             Ok(Some(roots))
         }
-        _ => Err(invalid()),
+        _ => Err(bad("field `scope` must be \"project\" or \"all\"")),
     }
+}
+fn bad_project_path() -> ErrCode {
+    bad(
+        "field `projectPath` must be an absolute path without `..` components that is not the filesystem root",
+    )
 }
 fn in_scope(ws: Option<&str>, roots: &Option<Vec<String>>) -> bool {
     roots.as_ref().is_none_or(|roots| {
@@ -471,7 +581,7 @@ fn gate_db_err(error: rusqlite::Error, corpus: &str) -> ErrCode {
             return timeout();
         }
     }
-    ErrCode(
+    err(
         if corpus == "local" {
             "unredacted_local_index"
         } else {
@@ -482,7 +592,7 @@ fn gate_db_err(error: rusqlite::Error, corpus: &str) -> ErrCode {
 }
 fn gate(conn: &Connection, corpus: &str, redactor: &Redactor) -> Result<(), ErrCode> {
     let err = || {
-        ErrCode(
+        err(
             if corpus == "local" {
                 "unredacted_local_index"
             } else {
@@ -584,86 +694,237 @@ fn row(
     .optional()
     .map_err(db_err)
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Str,
+    UInt,
+    Bool,
+    Any,
+}
+/// `(camelCase field, JSON kind, required)` for each stdin request shape.
+type Field = (&'static str, Kind, bool);
+const SEARCH_FIELDS: &[Field] = &[
+    ("query", Kind::Str, true),
+    ("host", Kind::Str, false),
+    ("agent", Kind::Str, false),
+    ("projectPath", Kind::Str, false),
+    ("scope", Kind::Str, false),
+    ("since", Kind::Str, false),
+    ("until", Kind::Str, false),
+    ("limit", Kind::UInt, false),
+    ("offset", Kind::UInt, false),
+    ("mode", Kind::Str, false),
+    ("noGroup", Kind::Bool, false),
+];
+const VIEW_FIELDS: &[Field] = &[
+    ("corpus", Kind::Str, true),
+    ("conversationId", Kind::Str, true),
+    ("projectPath", Kind::Str, false),
+    ("scope", Kind::Str, false),
+    ("offset", Kind::UInt, false),
+    ("limit", Kind::UInt, false),
+    ("maxChars", Kind::UInt, false),
+];
+const VERIFY_FIELDS: &[Field] = &[
+    ("host", Kind::Str, true),
+    ("logicalPath", Kind::Str, true),
+    ("sha256", Kind::Str, true),
+];
+const RPC_FIELDS: &[Field] = &[
+    ("schema", Kind::Str, true),
+    ("op", Kind::Str, true),
+    ("request", Kind::Any, true),
+];
+fn field_list(fields: &[Field]) -> String {
+    fields.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")
+}
+/// Lower-cases and strips `_`/`-` so `project_path` or `max-chars` can be
+/// matched to their camelCase field without echoing the caller's key.
+fn fold_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+/// Parses a stdin JSON request with structural, field-level errors. Error
+/// messages name only this module's own field names and expected types; they
+/// never echo the caller's keys, values or input bytes.
+fn parse_body<T: serde::de::DeserializeOwned>(
+    what: &'static str,
+    input: &[u8],
+    fields: &[Field],
+) -> Result<T, ErrCode> {
+    if input.iter().all(u8::is_ascii_whitespace) {
+        return Err(bad(format!(
+            "{what} request is empty; send a JSON object on stdin with fields: {}",
+            field_list(fields)
+        )));
+    }
+    let value: Value = serde_json::from_slice(input).map_err(|e| {
+        use serde_json::error::Category;
+        match e.classify() {
+            // Syntax and EOF errors carry only fixed descriptions plus a
+            // line/column position, never input text.
+            Category::Syntax | Category::Eof => {
+                bad(format!("{what} request is not valid JSON: {e}"))
+            }
+            _ => bad(format!("{what} request is not valid JSON")),
+        }
+    })?;
+    let Some(obj) = value.as_object() else {
+        return Err(bad(format!(
+            "{what} request must be a JSON object with fields: {}",
+            field_list(fields)
+        )));
+    };
+    for key in obj.keys() {
+        if fields.iter().any(|f| f.0 == key) {
+            continue;
+        }
+        let folded = fold_key(key);
+        return Err(match fields.iter().find(|f| fold_key(f.0) == folded) {
+            Some(f) => bad(format!(
+                "unknown field in {what} request; field names are camelCase, did you mean `{}`?",
+                f.0
+            )),
+            None => bad(format!(
+                "unknown field in {what} request; allowed fields: {}",
+                field_list(fields)
+            )),
+        });
+    }
+    for &(name, kind, required) in fields {
+        let v = match obj.get(name) {
+            None if required => {
+                return Err(bad(format!(
+                    "missing required field `{name}` in {what} request"
+                )));
+            }
+            None => continue,
+            Some(Value::Null) if !required => continue,
+            Some(v) => v,
+        };
+        let expected = match kind {
+            Kind::Any => continue,
+            Kind::Str if v.is_string() => continue,
+            Kind::UInt if v.is_u64() => continue,
+            Kind::Bool if v.is_boolean() => continue,
+            Kind::Str => "a string",
+            Kind::UInt => "a non-negative integer",
+            Kind::Bool => "true or false",
+        };
+        return Err(bad(format!("field `{name}` must be {expected}")));
+    }
+    // Decode the original bytes (not `value`) so duplicate keys stay rejected.
+    serde_json::from_slice(input).map_err(|_| {
+        bad(format!(
+            "{what} request has a duplicate or invalid field; each field may appear once"
+        ))
+    })
+}
+const DATE_FORMATS: &str = "YYYY-MM-DD, RFC 3339, a relative day count such as 7d, or today";
 fn validate_request(command: Command, input: &[u8]) -> Result<Request, ErrCode> {
     match command {
         Command::Search { .. } => {
-            let req: SearchRequest = serde_json::from_slice(input).map_err(|_| invalid())?;
-            if req.query.len() > 1024
-                || req.limit.is_some_and(|n| n == 0 || n > 20)
-                || req.offset.is_some_and(|n| n > 1000)
-                || req
-                    .mode
-                    .as_deref()
-                    .is_some_and(|m| m != "lexical" && m != "hybrid")
+            let req: SearchRequest = parse_body("search", input, SEARCH_FIELDS)?;
+            if req.query.len() > 1024 {
+                return Err(bad("field `query` must be at most 1024 bytes"));
+            }
+            if req.limit.is_some_and(|n| n == 0 || n > 20) {
+                return Err(bad("field `limit` must be between 1 and 20"));
+            }
+            if req.offset.is_some_and(|n| n > 1000) {
+                return Err(bad("field `offset` must be at most 1000"));
+            }
+            if req
+                .mode
+                .as_deref()
+                .is_some_and(|m| m != "lexical" && m != "hybrid")
             {
-                return Err(invalid());
+                return Err(bad("field `mode` must be \"lexical\" or \"hybrid\""));
             }
             scope_roots(req.scope.as_deref(), req.project_path.as_deref())?;
             if let Some(agent) = &req.agent {
-                agent
-                    .parse::<crate::model::Agent>()
-                    .map_err(|_| invalid())?;
+                agent.parse::<crate::model::Agent>().map_err(|_| {
+                    bad("field `agent` must be a known agent name such as claude, codex, cursor, opencode, pi, or s2code")
+                })?;
             }
             let since = req
                 .since
                 .as_deref()
                 .map(crate::cli::parse_date)
                 .transpose()
-                .map_err(|_| invalid())?;
+                .map_err(|_| bad(format!("field `since` must be a date: {DATE_FORMATS}")))?;
             let until = req
                 .until
                 .as_deref()
                 .map(crate::cli::parse_until_date)
                 .transpose()
-                .map_err(|_| invalid())?;
+                .map_err(|_| bad(format!("field `until` must be a date: {DATE_FORMATS}")))?;
             if since.zip(until).is_some_and(|(a, b)| a > b) {
-                return Err(invalid());
+                return Err(bad("field `since` must not be after `until`"));
             }
             Ok(Request::Search(req))
         }
         Command::View { .. } => {
-            let req: ViewRequest = serde_json::from_slice(input).map_err(|_| invalid())?;
+            let req: ViewRequest = parse_body("view", input, VIEW_FIELDS)?;
             scope_roots(req.scope.as_deref(), req.project_path.as_deref())?;
             if !["local", "central"].contains(&req.corpus.as_str()) {
-                return Err(invalid());
+                return Err(bad("field `corpus` must be \"local\" or \"central\""));
             }
-            let (prefix, number) = req.conversation_id.split_once(':').ok_or_else(invalid)?;
+            let bad_id = || {
+                bad(
+                    "field `conversationId` must be \"<corpus>:<positive integer>\" as returned by search, e.g. \"central:42\"",
+                )
+            };
+            let (prefix, number) = req.conversation_id.split_once(':').ok_or_else(bad_id)?;
             if !["local", "central"].contains(&prefix)
                 || number.starts_with('0')
                 || number.is_empty()
                 || !number.bytes().all(|c| c.is_ascii_digit())
                 || number.parse::<i64>().ok().is_none_or(|n| n <= 0)
             {
-                return Err(invalid());
+                return Err(bad_id());
             }
             if prefix != req.corpus {
-                return Err(ErrCode(
+                return Err(err(
                     "corpus_mismatch",
                     "Conversation corpus does not match backend",
                 ));
             }
-            if req.limit.is_some_and(|n| n == 0 || n > 50)
-                || req.max_chars.is_some_and(|n| n == 0 || n > 500000)
-                || req.offset.is_some_and(|n| n > 1_000_000)
-            {
-                return Err(invalid());
+            if req.limit.is_some_and(|n| n == 0 || n > 50) {
+                return Err(bad("field `limit` must be between 1 and 50"));
+            }
+            if req.max_chars.is_some_and(|n| n == 0 || n > 500000) {
+                return Err(bad("field `maxChars` must be between 1 and 500000"));
+            }
+            if req.offset.is_some_and(|n| n > 1_000_000) {
+                return Err(bad("field `offset` must be at most 1000000"));
             }
             Ok(Request::View(req))
         }
         Command::Verify { .. } => {
             if input.len() > 4096 {
-                return Err(invalid());
+                return Err(bad("verify request must be at most 4096 bytes"));
             }
-            let req: VerifyRequest = serde_json::from_slice(input).map_err(|_| invalid())?;
-            if !archive::valid_host(&req.host)
-                || !archive::valid_rel(&req.logical_path)
-                || req.sha256.len() != 64
+            let req: VerifyRequest = parse_body("verify", input, VERIFY_FIELDS)?;
+            if !archive::valid_host(&req.host) {
+                return Err(bad(
+                    "field `host` must be 1-63 lowercase letters, digits, `_` or `-`, starting with a letter or digit",
+                ));
+            }
+            if !archive::valid_rel(&req.logical_path) {
+                return Err(bad(
+                    "field `logicalPath` must be an archive-relative path under home/ or ext/<id>/ without empty, `.` or `..` segments",
+                ));
+            }
+            if req.sha256.len() != 64
                 || !req
                     .sha256
                     .bytes()
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             {
-                return Err(invalid());
+                return Err(bad("field `sha256` must be 64 lowercase hex characters"));
             }
             Ok(Request::Verify(req))
         }
@@ -680,7 +941,7 @@ fn run(request: Request, cfg: Config, serving: bool, deadline: Instant) -> Resul
     }
     if let Request::View(ref req) = request {
         if req.corpus != corpus {
-            return Err(ErrCode(
+            return Err(err(
                 "corpus_mismatch",
                 "Conversation corpus does not match backend",
             ));
@@ -699,7 +960,9 @@ fn run(request: Request, cfg: Config, serving: bool, deadline: Instant) -> Resul
         return remote(request, &central, deadline);
     }
     if corpus == "central" && transport != "direct" && !serving {
-        return Err(invalid());
+        return Err(bad(
+            "recall config `central.transport` must be \"ssh\" or \"direct\"",
+        ));
     }
     let local = cfg.local;
     let data_dir = if corpus == "central" {
@@ -741,7 +1004,7 @@ fn run(request: Request, cfg: Config, serving: bool, deadline: Instant) -> Resul
     storage.set_recall_deadline(deadline);
     let conn = storage.recall_connection();
     let redactor = Redactor::load_default().map_err(|_| {
-        ErrCode(
+        err(
             if corpus == "local" {
                 "unredacted_local_index"
             } else {
@@ -900,13 +1163,10 @@ fn run(request: Request, cfg: Config, serving: bool, deadline: Instant) -> Resul
             let offset = req.offset.unwrap_or(0);
             let max = req.max_chars.unwrap_or(65536);
             let Some((agent, title, workspace, date, _)) = row(conn, id)? else {
-                return Err(ErrCode("not_found", "Conversation not found"));
+                return Err(err("not_found", "Conversation not found"));
             };
             if !in_scope(workspace.as_deref(), &roots) {
-                return Err(ErrCode(
-                    "scope_denied",
-                    "Conversation is outside project scope",
-                ));
+                return Err(err("scope_denied", "Conversation is outside project scope"));
             }
             let owners = storage.linked_search_owners(&[id]).map_err(any_db_err)?;
             let candidate = owners.get(&id);
@@ -916,10 +1176,7 @@ fn run(request: Request, cfg: Config, serving: bool, deadline: Instant) -> Resul
                 && !owner_in_scope
                 && workspace.as_deref().is_none_or(str::is_empty)
             {
-                return Err(ErrCode(
-                    "scope_denied",
-                    "Conversation is outside project scope",
-                ));
+                return Err(err("scope_denied", "Conversation is outside project scope"));
             }
             let owner = candidate.filter(|_| owner_in_scope);
             let total: i64 = conn
@@ -1152,7 +1409,9 @@ fn verify(
         .as_deref()
         .unwrap_or(Path::new("/etc/sess-archive/receiver.toml"));
     let receiver: Option<Receiver> = match std::fs::read_to_string(receiver_path) {
-        Ok(s) => Some(toml::from_str(&s).map_err(|_| invalid())?),
+        Ok(s) => Some(toml::from_str(&s).map_err(|_| {
+            bad("archive receiver config is not valid TOML or contains an unknown key")
+        })?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && central.receiver_config.is_none() => {
             None
         }
@@ -1224,16 +1483,16 @@ fn remote_error(value: &Value) -> ErrCode {
         return unavailable();
     }
     match parsed.error.code.as_str() {
-        "unredacted_central_index" => ErrCode(
+        "unredacted_central_index" => err(
             "unredacted_central_index",
             "Recall index has not completed redaction migration",
         ),
-        "corpus_mismatch" => ErrCode(
+        "corpus_mismatch" => err(
             "corpus_mismatch",
             "Conversation corpus does not match backend",
         ),
-        "scope_denied" => ErrCode("scope_denied", "Conversation is outside project scope"),
-        "not_found" => ErrCode("not_found", "Conversation not found"),
+        "scope_denied" => err("scope_denied", "Conversation is outside project scope"),
+        "not_found" => err("not_found", "Conversation not found"),
         "invalid_request" => invalid(),
         "backend_unavailable" => unavailable(),
         "timeout" => timeout(),
@@ -1241,25 +1500,34 @@ fn remote_error(value: &Value) -> ErrCode {
     }
 }
 fn remote(request: Request, cfg: &Central, shared_deadline: Instant) -> Result<Value, ErrCode> {
-    let target = cfg.ssh_target.as_deref().ok_or_else(invalid)?;
+    let bad_target = || {
+        bad(
+            "recall config `central.ssh_target` must be a non-empty SSH destination without whitespace or a leading `-`",
+        )
+    };
+    let target = cfg.ssh_target.as_deref().ok_or_else(bad_target)?;
     if target.is_empty()
         || target.starts_with('-')
         || target
             .bytes()
             .any(|c| c.is_ascii_whitespace() || c < 32 || c == 127)
     {
-        return Err(invalid());
+        return Err(bad_target());
     }
     let binary = cfg
         .ssh_binary
         .as_deref()
         .unwrap_or(Path::new("/usr/bin/ssh"));
     if !binary.is_absolute() {
-        return Err(invalid());
+        return Err(bad(
+            "recall config `central.ssh_binary` must be an absolute path",
+        ));
     }
     let timeout_secs = cfg.ssh_timeout_secs.unwrap_or(10);
     if timeout_secs == 0 || timeout_secs > 10 {
-        return Err(invalid());
+        return Err(bad(
+            "recall config `central.ssh_timeout_secs` must be between 1 and 10",
+        ));
     }
     let (op, body) = match request {
         Request::Search(r) => ("search", to_value(r)?),
@@ -1273,7 +1541,7 @@ fn remote(request: Request, cfg: &Central, shared_deadline: Instant) -> Result<V
     })
     .map_err(|_| invalid())?;
     if bytes.len() > 16_384 {
-        return Err(invalid());
+        return Err(bad("encoded recall request exceeds 16384 bytes"));
     }
     let mut cmd = ProcessCommand::new(binary);
     if let Some(key) = &cfg.ssh_key {
@@ -1400,16 +1668,107 @@ fn remote(request: Request, cfg: &Central, shared_deadline: Instant) -> Result<V
     }
     Ok(value)
 }
-pub fn run_from_env() -> ExitCode {
-    let args = match Args::try_parse() {
-        Ok(a) => a,
-        Err(_) => return emit(Err(invalid()), false),
+const USAGE_HINT: &str = "usage: sess-recall <search|view|verify> --json with a JSON request on stdin (see sess-recall --help)";
+/// Returns a flag spelled by the caller only when it looks like a plain flag
+/// name (`--foo`, `-x`); anything after `=` and any other token is dropped so
+/// a value or query typed on the command line is never reflected.
+fn safe_flag(raw: &str) -> Option<&str> {
+    let name = raw.split(['=', ' ']).next()?;
+    let body = name.trim_start_matches('-');
+    (name.starts_with('-')
+        && name.len() <= 32
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+    .then_some(name)
+}
+/// Maps a clap parse failure to a single-line, bounded message. Only flag
+/// names (sanitized by `safe_flag`) and this binary's own argument names are
+/// included; positional values and unknown subcommand names are never echoed.
+fn clap_error(e: &clap::Error) -> ErrCode {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let arg = match e.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(s)) => Some(s.as_str()),
+        Some(ContextValue::Strings(v)) => v.first().map(String::as_str),
+        _ => None,
     };
-    if args.serve_stdin && args.command.is_some() || !args.serve_stdin && args.config.is_some() {
+    let flag = arg.and_then(safe_flag);
+    match e.kind() {
+        ErrorKind::UnknownArgument => match flag {
+            Some(f) => bad(format!("unknown flag `{f}`; {USAGE_HINT}")),
+            None if arg.is_some_and(|a| a.starts_with('-')) => {
+                bad(format!("unknown flag; {USAGE_HINT}"))
+            }
+            None => bad(
+                "unexpected positional argument; sess-recall takes no query or ID arguments. \
+                 Send the request as JSON on stdin, e.g. \
+                 echo '{\"query\":\"...\",\"scope\":\"all\"}' | sess-recall search --json",
+            ),
+        },
+        ErrorKind::InvalidSubcommand => bad(format!(
+            "unknown subcommand; expected search, view, or verify; {USAGE_HINT}"
+        )),
+        ErrorKind::MissingRequiredArgument => match flag {
+            Some(f) => bad(format!("missing required flag `{f}`; {USAGE_HINT}")),
+            None => bad(format!("missing required argument; {USAGE_HINT}")),
+        },
+        ErrorKind::InvalidValue
+        | ErrorKind::ValueValidation
+        | ErrorKind::NoEquals
+        | ErrorKind::TooManyValues
+        | ErrorKind::TooFewValues
+        | ErrorKind::WrongNumberOfValues => match flag {
+            Some(f) => bad(format!("invalid or missing value for `{f}`; {USAGE_HINT}")),
+            None => bad(format!("invalid argument value; {USAGE_HINT}")),
+        },
+        ErrorKind::ArgumentConflict => match flag {
+            Some(f) => bad(format!("conflicting use of `{f}`; {USAGE_HINT}")),
+            None => bad(format!("conflicting arguments; {USAGE_HINT}")),
+        },
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            bad(format!("missing subcommand; {USAGE_HINT}"))
+        }
+        _ => bad(format!("invalid command line; {USAGE_HINT}")),
+    }
+}
+pub fn run_from_env() -> ExitCode {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // SSH forced-command mode never prints help or version text: it always
+    // answers with the JSON envelope, exactly as before.
+    let serve_argv = argv.iter().skip(1).any(|a| a == "--serve-stdin");
+    let args = match Args::try_parse_from(&argv) {
+        Ok(a) => a,
+        Err(e)
+            if !serve_argv
+                && matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+        {
+            // clap writes help and version text to stdout.
+            return if e.print().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Err(_) if serve_argv => return emit(Err(invalid()), false),
+        Err(e) => return emit(Err(clap_error(&e)), false),
+    };
+    if args.serve_stdin && args.command.is_some() {
         return emit(Err(invalid()), false);
     }
+    if !args.serve_stdin && args.config.is_some() {
+        return emit(
+            Err(bad(
+                "`--config` is only valid with `--serve-stdin`; set SESS_RECALL_CONFIG to choose a client config",
+            )),
+            false,
+        );
+    }
     if !args.serve_stdin && args.command.is_none() {
-        return emit(Err(invalid()), false);
+        return emit(Err(bad(format!("missing subcommand; {USAGE_HINT}"))), false);
     }
     let serving = args.serve_stdin;
     let cli_verify = matches!(args.command, Some(Command::Verify { .. }));
@@ -1424,18 +1783,20 @@ pub fn run_from_env() -> ExitCode {
                 .is_err()
                 || input.len() > 16_384
             {
-                return Err(invalid());
+                return Err(bad(
+                    "request on stdin could not be read or exceeds 16384 bytes",
+                ));
             }
             let request = if serving {
-                let rpc: Rpc = serde_json::from_slice(&input).map_err(|_| invalid())?;
+                let rpc: Rpc = parse_body("rpc", &input, RPC_FIELDS)?;
                 if rpc.schema != "sess-recall-rpc.v1" {
-                    return Err(invalid());
+                    return Err(bad("rpc `schema` must be \"sess-recall-rpc.v1\""));
                 }
                 let cmd = match rpc.op.as_str() {
                     "search" => Command::Search { json: true },
                     "view" => Command::View { json: true },
                     "verify" => Command::Verify { json: true },
-                    _ => return Err(invalid()),
+                    _ => return Err(bad("rpc `op` must be \"search\", \"view\", or \"verify\"")),
                 };
                 let body = serde_json::to_vec(&rpc.request).map_err(|_| invalid())?;
                 validate_request(cmd, &body)?
