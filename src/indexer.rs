@@ -1851,6 +1851,18 @@ mod tests {
 
     /// Seed source-less rows whose unredacted secret sits in SQLite and Tantivy.
     fn seed_unredacted_rows(indexer: &mut Indexer, range: std::ops::Range<usize>) -> Vec<i64> {
+        seed_rows_with_content(
+            indexer,
+            range,
+            &format!("deploy with API_KEY={PLANTED_SECRET}"),
+        )
+    }
+
+    fn seed_rows_with_content(
+        indexer: &mut Indexer,
+        range: std::ops::Range<usize>,
+        content: &str,
+    ) -> Vec<i64> {
         indexer.tantivy.start_writer().unwrap();
         let mut ids = Vec::new();
         for i in range {
@@ -1867,7 +1879,7 @@ mod tests {
                 messages: vec![Message {
                     idx: 0,
                     role: Role::User,
-                    content: format!("deploy with API_KEY={PLANTED_SECRET}"),
+                    content: content.to_string(),
                     timestamp: None,
                     model: None,
                 }],
@@ -1951,6 +1963,36 @@ mod tests {
         assert_eq!(report.conversations_changed, 0);
         assert_eq!(tantivy_secret_hits(&indexer), 0);
         assert!(indexer.redaction_migration_is_current().unwrap());
+    }
+
+    #[test]
+    fn migration_redacts_fallback_literals_left_by_v5_markers() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path();
+        let mut indexer = redaction_test_indexer(data_dir);
+        // Version 5 redacted the reference but stored the fallback literal.
+        seed_rows_with_content(
+            &mut indexer,
+            0..2,
+            &format!("token = ***REDACTED:credential*** || '{PLANTED_SECRET}'"),
+        );
+        assert_eq!(raw_secret_rows(data_dir), 2);
+        assert_eq!(tantivy_secret_hits(&indexer), 2);
+
+        let report = indexer.migrate_redaction().unwrap();
+        assert_eq!(report.messages_changed, 2);
+        assert_eq!(report.counts.by_type.get("credential"), Some(&2));
+        assert_eq!(raw_secret_rows(data_dir), 0);
+        assert_eq!(tantivy_secret_hits(&indexer), 0);
+        assert!(indexer.redaction_migration_is_current().unwrap());
+        let stored: String = rusqlite::Connection::open(data_dir.join("sess.db"))
+            .unwrap()
+            .query_row("SELECT content FROM messages LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            stored,
+            "token = ***REDACTED:credential*** || '***REDACTED:credential***'"
+        );
     }
 
     #[test]
