@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::Conversation;
 
 /// Bump whenever the built-in redaction behavior changes.
-pub const REDACTOR_VERSION: u32 = 5;
+pub const REDACTOR_VERSION: u32 = 6;
 pub const EXTRA_PATTERNS_FILE: &str = "redaction-patterns.txt";
 
 #[derive(Debug, Clone)]
@@ -163,15 +163,16 @@ impl Redactor {
     }
 
     pub fn redact(&self, text: &str) -> RedactedText {
-        let mut output = text.to_string();
+        let mut output = Cow::Borrowed(text);
         let mut counts = RedactionCounts::default();
         for rule in &self.rules {
-            let (next, count) = apply_rule(&output, rule);
-            output = next;
-            counts.record(&rule.kind, count);
+            if let Some((next, count)) = apply_rule(&output, rule) {
+                output = Cow::Owned(next);
+                counts.record(&rule.kind, count);
+            }
         }
         RedactedText {
-            text: output,
+            text: output.into_owned(),
             counts,
         }
     }
@@ -224,12 +225,12 @@ fn builtin_rules() -> Result<Vec<Rule>> {
     let definitions = [
         (
             "private_key",
-            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*[A-Za-z0-9+/=]{1,80}[ \t]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*[ \t]*-----END (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
+            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*[A-Za-z0-9+/=]{1,80}[ \t]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*[ \t]*-----END (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----".to_string(),
             Replacement::Whole,
         ),
         (
             "private_key",
-            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*?(?:[ \t]*[A-Za-z0-9+/=]{16,80}[ \t]*(?:(?:\r?\n|\\n)|$)){1,}",
+            r"(?m)[ \t]*-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n|\\n)(?:(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*(?:\r?\n|\\n))|(?:[ \t]*(?:\r?\n|\\n)))*?(?:[ \t]*[A-Za-z0-9+/=]{16,80}[ \t]*(?:(?:\r?\n|\\n)|$)){1,}".to_string(),
             Replacement::Whole,
         ),
         // Legacy fallback titles were truncated to their first line before the
@@ -237,92 +238,100 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         // precise header without consuming any surrounding prose.
         (
             "private_key",
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----".to_string(),
             Replacement::Whole,
         ),
         (
             "bearer_token",
-            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"#,
+            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"#.to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "basic_auth",
-            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Basic[ \t]+)[A-Za-z0-9+/=]{8,}"#,
+            r#"(?i)(?P<prefix>Authorization\\?[\"']?[ \t]*:[ \t]*\\?[\"']?Basic[ \t]+)[A-Za-z0-9+/=]{8,}"#.to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "anthropic_api_key",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "stripe_key",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9]{16,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9]{16,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "slack_token",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "google_api_key",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "npm_token",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "gitlab_token",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "openai_api_key",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{15,}[A-Za-z0-9]",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{15,}[A-Za-z0-9]".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "github_token",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])(?:gh[opusr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])(?:gh[opusr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})".to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "aws_secret_access_key",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>aws_secret_access_key)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>[^\s,;\"'&]+))"#,
+            assignment_pattern("(?P<key>aws_secret_access_key)"),
             Replacement::SecretAssignment,
         ),
         (
             "aws_access_key_id",
-            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b".to_string(),
             Replacement::Whole,
         ),
         (
             "jwt",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"
+                .to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "jwt",
-            r"(?P<prefix>^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{0,15})?",
+            r"(?P<prefix>^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{0,15})?"
+                .to_string(),
             Replacement::PreservePrefix,
         ),
         (
             "url_password",
-            r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)(?P<secret>[^@\s/]+)(?P<suffix>@)",
+            r"(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)(?P<secret>[^@\s/]+)(?P<suffix>@)"
+                .to_string(),
             Replacement::UrlPassword,
         ),
         (
             "credential",
-            r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-])(?:export[ \t]+)?\\?[\"']?(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)\\?[\"']?[ \t]*(?P<op>:=|!?={1,3}|:{1,2})[ \t]*)(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>[^\s,;\"'&]+))"#,
+            assignment_pattern(
+                "(?P<key>[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*)",
+            ),
             Replacement::SecretAssignment,
         ),
         (
             "credential",
-            r#"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+))(?:(?P<edq>\\\"(?:\\\\\\\"|[^\\\r\n]|\\[^\"\r\n])*\\\")|(?P<dq>\"(?:\\[^\r\n]|[^\"\\\r\n])*\")|(?P<sq>'(?:\\[^\r\n]|[^'\\\r\n])*')|(?P<bare>[^\s,;\"'&]+))"#,
+            format!(
+                r"(?i)(?P<prefix>--(?P<key>[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|APIKEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*)(?:[ \t]*=[ \t]*|[ \t]+)){}",
+                assignment_value_pattern()
+            ),
             Replacement::SecretAssignment,
         ),
     ];
@@ -332,7 +341,7 @@ fn builtin_rules() -> Result<Vec<Rule>> {
         .map(|(kind, pattern, replacement)| {
             Ok(Rule {
                 kind: kind.to_string(),
-                regex: Regex::new(pattern)
+                regex: Regex::new(&pattern)
                     .with_context(|| format!("Invalid built-in {kind} redaction pattern"))?,
                 replacement,
             })
@@ -387,6 +396,45 @@ fn parse_extra_rules(contents: &str, path: Option<&Path>) -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
+/// One ANSI/VT100 CSI escape sequence, such as an SGR color (`ESC[32m`).
+/// Terminal output captured in transcripts can wrap a credential key or value
+/// in these, so assignment rules treat them as transparent padding.
+const ANSI_CSI: &str = r"\x1b\[[0-?]*[ -/]*[@-~]";
+
+/// Build a `KEY <op> VALUE` assignment rule around a `key` capture group.
+fn assignment_pattern(key: &str) -> String {
+    let gap = format!(r"(?:[ \t]|{ANSI_CSI})*");
+    format!(
+        r#"(?im)(?P<prefix>(?:^|[^A-Z0-9_.-]|{ANSI_CSI})(?:export[ \t]+)?\\?["']?{key}\\?["']?{gap}(?P<op>:=|!?={{1,3}}|:{{1,2}}){gap}){value}"#,
+        value = assignment_value_pattern(),
+    )
+}
+
+/// The value half of an assignment: escaped-JSON, double-, or single-quoted
+/// strings, an unquoted reference with a quoted `||`/`??` fallback literal, or
+/// a bare token.
+fn assignment_value_pattern() -> String {
+    let dq = r#""(?:\\[^\r\n]|[^"\\\r\n])*""#;
+    let sq = r#"'(?:\\[^\r\n]|[^'\\\r\n])*'"#;
+    let bt = r#"`(?:\\[^\r\n]|[^`\\\r\n])*`"#;
+    // A JSON string serialized inside another JSON string (`\"...\"`). Each
+    // backslash run is consumed in aligned units so the parity of a run decides
+    // what follows it: four backslashes are one literal backslash, three plus a
+    // quote are an escaped quote, and one plus a quote closes the value. A run
+    // of two before a quote is malformed (the outer string ended); it stays
+    // inside the value so truncated input over-redacts instead of leaking.
+    let edq = r#"\\"(?:\\\\\\\\|\\\\\\"|\\\\"|\\{1,3}[^\\"\r\n]|[^\\\r\n])*\\""#;
+    let bare_char = format!(r#"(?:{ANSI_CSI}|[^\s,;"'&])"#);
+    format!(
+        r#"(?:(?P<edq>{edq})|(?P<dq>{dq})|(?P<sq>{sq})|(?P<fbref>{bare_char}+?)(?P<fbop>[ \t]*(?:\|\||\?\?)[ \t]*)(?:(?P<fdq>{dq})|(?P<fsq>{sq})|(?P<fbt>{bt}))|(?P<bare>{bare_char}+))"#
+    )
+}
+
+fn trailing_csi_regex() -> &'static Regex {
+    static TRAILING: OnceLock<Regex> = OnceLock::new();
+    TRAILING.get_or_init(|| Regex::new(&format!("{ANSI_CSI}$")).unwrap())
+}
+
 fn marker_regex() -> &'static Regex {
     static MARKER: OnceLock<Regex> = OnceLock::new();
     MARKER.get_or_init(|| Regex::new(r"\*\*\*REDACTED:[A-Za-z0-9_-]+\*\*\*").unwrap())
@@ -396,42 +444,60 @@ fn marker(kind: &str) -> String {
     format!("***REDACTED:{kind}***")
 }
 
-fn apply_rule(text: &str, rule: &Rule) -> (String, usize) {
-    let mut output = String::with_capacity(text.len());
+/// Split `text` into `(unprotected, protected)` pairs. Existing markers (and
+/// the quotes or backslashes hugging them) are protected so no rule rewrites a
+/// previous redaction; the final pair's protected part is empty.
+fn segments(text: &str) -> impl Iterator<Item = (&str, &str)> + '_ {
+    let bytes = text.as_bytes();
+    let mut markers = marker_regex().find_iter(text);
     let mut last = 0;
-    let mut count = 0;
-
-    for existing in marker_regex().find_iter(text) {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let Some(existing) = markers.next() else {
+            done = true;
+            return Some((&text[last..], ""));
+        };
         let mut start = existing.start();
-        while start > last && matches!(text.as_bytes()[start - 1], b'\\' | b'"' | b'\'') {
+        while start > last && matches!(bytes[start - 1], b'\\' | b'"' | b'\'') {
             start -= 1;
         }
         let mut end = existing.end();
-        while end < text.len() && matches!(text.as_bytes()[end], b'\\' | b'"' | b'\'') {
+        while end < text.len() && matches!(bytes[end], b'\\' | b'"' | b'\'') {
             end += 1;
         }
-        let (segment, segment_count) = apply_rule_to_segment(&text[last..start], rule);
-        output.push_str(&segment);
-        output.push_str(&text[start..end]);
-        count += segment_count;
+        let pair = (&text[last..start], &text[start..end]);
         last = end;
-    }
-    let (segment, segment_count) = apply_rule_to_segment(&text[last..], rule);
-    output.push_str(&segment);
-    count += segment_count;
-
-    (output, count)
+        Some(pair)
+    })
 }
 
-fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
-    let mut count = 0;
+/// Apply one rule outside existing markers. Returns `None`, without
+/// allocating, when the rule matches no unprotected segment.
+fn apply_rule(text: &str, rule: &Rule) -> Option<(String, usize)> {
+    if !segments(text).any(|(segment, _)| rule.regex.is_match(segment)) {
+        return None;
+    }
     let replacement = marker(&rule.kind);
-    let output = rule
+    let mut output = String::with_capacity(text.len());
+    let mut count = 0;
+    for (segment, protected) in segments(text) {
+        count += apply_rule_to_segment(segment, rule, &replacement, &mut output);
+        output.push_str(protected);
+    }
+    Some((output, count))
+}
+
+fn apply_rule_to_segment(text: &str, rule: &Rule, replacement: &str, output: &mut String) -> usize {
+    let mut count = 0;
+    let replaced = rule
         .regex
         .replace_all(text, |captures: &Captures<'_>| match rule.replacement {
             Replacement::Whole => {
                 count += 1;
-                Cow::Borrowed(replacement.as_str())
+                Cow::Borrowed(replacement)
             }
             Replacement::PreservePrefix => {
                 count += 1;
@@ -441,16 +507,16 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
             Replacement::SecretAssignment => {
                 let key = captures.name("key").map_or("", |value| value.as_str());
                 let operator = captures.name("op").map_or("=", |value| value.as_str());
-                let (value, quoted) = captured_value(captures);
-                let key_excluded = is_non_secret_key(key);
-                if key_excluded && quoted {
-                    let (inner, inner_count) = apply_rule(value, rule);
-                    count += inner_count;
-                    Cow::Owned(assignment_with_value(captures, &inner))
-                } else if !matches!(operator, "=" | ":")
-                    || key_excluded
-                    || is_non_secret_value(key, value, quoted)
-                {
+                if is_non_secret_key(key) {
+                    // A non-secret key can still hold a nested secret, such as
+                    // `token_url=https://...?client_secret=...`.
+                    Cow::Owned(rebuild_assignment(captures, |value, _| {
+                        apply_rule(value, rule).map(|(inner, inner_count)| {
+                            count += inner_count;
+                            inner
+                        })
+                    }))
+                } else if !matches!(operator, "=" | ":") {
                     Cow::Owned(
                         captures
                             .get(0)
@@ -459,8 +525,12 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
                             .to_string(),
                     )
                 } else {
-                    count += 1;
-                    Cow::Owned(redacted_assignment(captures, &replacement))
+                    Cow::Owned(rebuild_assignment(captures, |value, quoted| {
+                        (!is_non_secret_value(key, value, quoted)).then(|| {
+                            count += 1;
+                            replacement.to_string()
+                        })
+                    }))
                 }
             }
             Replacement::UrlPassword => {
@@ -470,42 +540,76 @@ fn apply_rule_to_segment(text: &str, rule: &Rule) -> (String, usize) {
                 Cow::Owned(format!("{prefix}{replacement}{suffix}"))
             }
         });
-    (output.into_owned(), count)
+    output.push_str(&replaced);
+    count
 }
 
-fn redacted_assignment(captures: &Captures<'_>, replacement: &str) -> String {
-    assignment_with_value(captures, replacement)
-}
-
-fn assignment_with_value(captures: &Captures<'_>, replacement: &str) -> String {
-    let prefix = captures.name("prefix").map_or("", |value| value.as_str());
-    let value = if captures.name("edq").is_some() {
-        format!(r#"\"{replacement}\""#)
-    } else if captures.name("dq").is_some() {
-        format!("\"{replacement}\"")
-    } else if captures.name("sq").is_some() {
-        format!("'{replacement}'")
-    } else if let Some(bare) = captures.name("bare") {
-        let bare = bare.as_str();
-        let value = bare.trim_end_matches(['}', ']']);
-        format!("{replacement}{}", &bare[value.len()..])
-    } else {
-        replacement.to_string()
+/// Rebuild an assignment match, passing each value (without its quotes or
+/// trailing delimiters) to `rewrite`, which returns `Some(new)` to replace it.
+/// A fallback form (`ref || 'literal'`) rewrites the reference and the literal
+/// independently.
+fn rebuild_assignment(
+    captures: &Captures<'_>,
+    mut rewrite: impl FnMut(&str, bool) -> Option<String>,
+) -> String {
+    let mut output = captures
+        .name("prefix")
+        .map_or("", |value| value.as_str())
+        .to_string();
+    let mut push_bare = |output: &mut String, bare: &str| {
+        let (value, suffix) = split_bare_suffix(bare);
+        match rewrite(value, false) {
+            Some(new) => output.push_str(&new),
+            None => output.push_str(value),
+        }
+        output.push_str(suffix);
     };
-    format!("{prefix}{value}")
+    if let Some(reference) = captures.name("fbref") {
+        push_bare(&mut output, reference.as_str());
+        output.push_str(captures.name("fbop").map_or("", |value| value.as_str()));
+    } else if let Some(bare) = captures.name("bare") {
+        push_bare(&mut output, bare.as_str());
+        return output;
+    }
+    drop(push_bare);
+    let (quoted, delimiter) = if let Some(value) = captures.name("edq") {
+        (value.as_str(), 2)
+    } else if let Some(value) = ["dq", "sq", "fdq", "fsq", "fbt"]
+        .iter()
+        .find_map(|name| captures.name(name))
+    {
+        (value.as_str(), 1)
+    } else {
+        return output;
+    };
+    let (open, rest) = quoted.split_at(delimiter);
+    let (value, close) = rest.split_at(rest.len() - delimiter);
+    output.push_str(open);
+    match rewrite(value, true) {
+        Some(new) => output.push_str(&new),
+        None => output.push_str(value),
+    }
+    output.push_str(close);
+    output
 }
 
-fn captured_value<'a>(captures: &'a Captures<'_>) -> (&'a str, bool) {
-    if let Some(value) = captures.name("edq") {
-        let value = value.as_str();
-        return (&value[2..value.len() - 2], true);
+/// Split trailing closing brackets and ANSI escape sequences off a bare value
+/// so they survive redaction of the value itself.
+fn split_bare_suffix(bare: &str) -> (&str, &str) {
+    let mut end = bare.len();
+    loop {
+        let head = &bare[..end];
+        if let Some(stripped) = head.strip_suffix(['}', ']']) {
+            end = stripped.len();
+        } else if head.as_bytes().contains(&0x1b)
+            && let Some(sequence) = trailing_csi_regex().find(head)
+        {
+            end = sequence.start();
+        } else {
+            break;
+        }
     }
-    if let Some(value) = captures.name("dq").or_else(|| captures.name("sq")) {
-        let value = value.as_str();
-        return (&value[1..value.len() - 1], true);
-    }
-    let value = captures.name("bare").map_or("", |value| value.as_str());
-    (value.trim_end_matches(['}', ']']), false)
+    bare.split_at(end)
 }
 
 fn normalized_key(key: &str) -> String {
@@ -1072,6 +1176,128 @@ mod tests {
             output.text,
             r#"{"api_key": "***REDACTED:openai_api_key***"}"#
         );
+    }
+
+    fn assert_redacts_exactly(cases: &[(&str, &str)]) {
+        for (input, expected) in cases {
+            let once = redactor().redact(input).text;
+            assert_eq!(&once, expected, "input: {input:?}");
+            assert_eq!(redactor().redact(&once).text, once, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_excluded_key_values_still_scan_nested_secrets() {
+        assert_redacts_exactly(&[
+            (
+                "token_url=https://api.example.invalid/oauth?client_secret=real-secret-value-123",
+                "token_url=https://api.example.invalid/oauth?client_secret=***REDACTED:credential***",
+            ),
+            (
+                "secret_path=/run/x?api_key=real-secret-value-123}",
+                "secret_path=/run/x?api_key=***REDACTED:credential***}",
+            ),
+            (
+                "token_url=https://api.example.invalid/oauth/token",
+                "token_url=https://api.example.invalid/oauth/token",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn fallback_literals_after_references_are_redacted() {
+        assert_redacts_exactly(&[
+            (
+                "const apiKey = process.env.API_KEY || 'real-secret-value-123';",
+                "const apiKey = ***REDACTED:credential*** || '***REDACTED:credential***';",
+            ),
+            (
+                r#"const token = process.env.TOKEN ?? "real-secret-value-123";"#,
+                r#"const token = ***REDACTED:credential*** ?? "***REDACTED:credential***";"#,
+            ),
+            (
+                "apiKey: process.env.API_KEY||'real-secret-value-123',",
+                "apiKey: ***REDACTED:credential***||'***REDACTED:credential***',",
+            ),
+            (
+                "password = env.PASSWORD || `real-secret-value-123`",
+                "password = ***REDACTED:credential*** || `***REDACTED:credential***`",
+            ),
+            (
+                "api_key_env = opts.name || 'OPENAI_API_KEY'",
+                "api_key_env = opts.name || 'OPENAI_API_KEY'",
+            ),
+            (
+                r#"password = opts.password || """#,
+                r#"password = ***REDACTED:credential*** || """#,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn escaped_json_value_ending_in_backslash_stops_at_its_closing_quote() {
+        assert_redacts_exactly(&[
+            (
+                r#"{\"password\": \"abc\\\\\", \"user\": \"bob\"}"#,
+                r#"{\"password\": \"***REDACTED:credential***\", \"user\": \"bob\"}"#,
+            ),
+            (
+                r#"{\"password\": \"abc\\\\\\\\\", \"user\": \"bob\"}"#,
+                r#"{\"password\": \"***REDACTED:credential***\", \"user\": \"bob\"}"#,
+            ),
+            (
+                r#"{\"password\": \"a\\\\b\\\"c\\nd\", \"user\": \"bob\"}"#,
+                r#"{\"password\": \"***REDACTED:credential***\", \"user\": \"bob\"}"#,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn ansi_wrapped_assignments_are_redacted_and_keep_escape_codes() {
+        assert_redacts_exactly(&[
+            (
+                "\x1b[32mAPI_KEY\x1b[0m=real-secret-value-123",
+                "\x1b[32mAPI_KEY\x1b[0m=***REDACTED:credential***",
+            ),
+            (
+                "API_KEY=\x1b[31mreal-secret-value-123\x1b[0m done",
+                "API_KEY=\x1b[31m***REDACTED:credential***\x1b[0m done",
+            ),
+            (
+                "password=real-\x1b[1msecret-value-123",
+                "password=***REDACTED:credential***",
+            ),
+            (
+                "\x1b[34;1m\"api_key\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[0;32m\"real-secret-value-123\"\x1b[0m",
+                "\x1b[34;1m\"api_key\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[0;32m\"***REDACTED:credential***\"\x1b[0m",
+            ),
+            (
+                "\x1b[1mmax_tokens\x1b[0m: 4096",
+                "\x1b[1mmax_tokens\x1b[0m: 4096",
+            ),
+            (
+                "\x1b[1mhas_password\x1b[0m=\x1b[33mfalse\x1b[0m",
+                "\x1b[1mhas_password\x1b[0m=\x1b[33mfalse\x1b[0m",
+            ),
+            (
+                "\x1b[32mok\x1b[0m tests passed",
+                "\x1b[32mok\x1b[0m tests passed",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn non_matching_rules_take_the_allocation_free_fast_path() {
+        let redactor = redactor();
+        for text in [
+            "plain prose without any credentials",
+            "already ***REDACTED:credential*** and nothing else",
+        ] {
+            for rule in &redactor.rules {
+                assert!(apply_rule(text, rule).is_none(), "{}: {text}", rule.kind);
+            }
+            assert_eq!(redactor.redact(text).text, text);
+        }
     }
 
     #[test]

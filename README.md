@@ -277,8 +277,11 @@ SQLite, Tantivy, or semantic embeddings receive it. Titles and message text are
 covered, so derived search content and previews are covered too. Built-in rules
 recognize bearer tokens, OpenAI- and GitHub-style tokens, AWS access keys and
 secret-key assignments, PEM private keys, JWTs, and assignments whose key name
-looks secret-bearing. Matches become `***REDACTED:<type>***`; source transcripts
-on disk are never modified.
+looks secret-bearing. Assignment rules see through ANSI color escapes in
+captured terminal output, scan values under non-secret keys (such as
+`token_url=...?client_secret=...`) for nested secrets, and redact quoted
+`||`/`??` fallback literals. Matches become `***REDACTED:<type>***`; source
+transcripts on disk are never modified.
 
 After installing a version with new redaction rules, migrate retained rows whose
 source no longer exists and rebuild Tantivy in one command:
@@ -307,7 +310,9 @@ The complete regex match is replaced and `TYPE` may contain letters, numbers,
 fatal startup errors rather than silently skipped rules. The exact file bytes
 are hashed into the redactor and source fingerprints.
 Removing or weakening an extra rule re-indexes source-backed rows under the
-new weaker policy; source-less rows retain prior redaction markers.
+new weaker policy; source-less rows retain prior redaction markers. This is
+deliberate: the file is the operator's current policy, not an append-only
+ledger, so keep retired rules in it if earlier matches must stay redacted.
 
 ### Supported sources
 
