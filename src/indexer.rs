@@ -738,18 +738,22 @@ impl Indexer {
             );
         }
         let cursor = self.storage.receipt_cursor(host)?;
-        let settle = self.receipt_settle;
+        let log = ReceiptLog {
+            path: receipts_path,
+            host,
+        };
+        let mut budget = receipts::SettleBudget::new(self.receipt_settle);
         // Digests of files already hashed, by identity, so a re-check does
         // not re-read an unchanged (possibly very large) store.
         let mut known = HashMap::new();
 
         // Verify every received file before parsing anything.
-        let (mut batch, mut verified) = verify_receipt_batch(
+        let mut batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
+        let mut verified = verify_receipt_batch(
             &context,
-            host,
-            receipts_path,
-            cursor.as_ref(),
-            &settle,
+            &log,
+            &mut batch,
+            &mut budget,
             &mut self.receipt_verify_hook,
             &mut known,
         )?;
@@ -781,6 +785,7 @@ impl Indexer {
                 for file in &verified {
                     digests.insert(file.logical_path.clone(), file.sha256.clone());
                 }
+                let mut guard = ReceiptGuard::new(&verified);
                 complete = true;
                 routed.clear();
                 for connector in &connectors {
@@ -805,6 +810,11 @@ impl Indexer {
                     }
                     let mut dropped = false;
                     let mut visit = |conv: Conversation| -> Result<()> {
+                        // Nothing is written unless the receipted files it
+                        // was read from are still the verified bytes.
+                        if !guard.admit(&context, &log, &batch, &mut budget, &conv)? {
+                            return Ok(());
+                        }
                         let ingested = Self::ingest_source_home_conversation(
                             &context,
                             &mut digests,
@@ -830,42 +840,34 @@ impl Indexer {
                         complete = false;
                     }
                 }
+                // A store rewritten after its last conversation was read
+                // must still be accounted for by a newer receipt.
+                guard.settle_stores(&log, &batch, &mut budget)?;
 
-                // A recorded digest must describe the bytes that were parsed,
-                // so a verified file replaced or rewritten mid-parse is
-                // verified and parsed again. SQLite stores record no digest
-                // and are read through SQLite's own consistent snapshots; a
-                // newer receive of one is verified by the batch it lands in.
-                let drifted: Vec<&str> = verified
-                    .iter()
-                    .filter(|file| {
-                        !is_sqlite_store(&file.path)
-                            && receipts::FileIdentity::of_path(&file.path).ok()
-                                != Some(file.identity)
-                    })
-                    .map(|file| file.logical_path.as_str())
-                    .collect();
-                if drifted.is_empty() {
+                if guard.replaced.is_empty() {
                     return Ok(());
                 }
-                if pass >= settle.max_passes {
+                let replaced: Vec<String> = guard.replaced.into_iter().collect();
+                if pass >= budget.settle().max_passes {
                     anyhow::bail!(
                         "{} changed while its receipt batch was being indexed ({pass} passes); receipt cursor not advanced",
-                        drifted.join(", ")
+                        replaced.join(", ")
                     );
                 }
                 tracing::info!(
                     host,
                     pass,
-                    files = drifted.join(", "),
-                    "Verified receipt sources changed while indexing; verifying them again"
+                    files = replaced.join(", "),
+                    "Verified receipt sources were replaced before indexing; verifying them again"
                 );
-                (batch, verified) = verify_receipt_batch(
+                // The replacements' receipts extend this batch, and their
+                // files are verified against them before the next pass.
+                batch.extend(receipts::read_appended(receipts_path, host, &batch)?);
+                verified = verify_receipt_batch(
                     &context,
-                    host,
-                    receipts_path,
-                    cursor.as_ref(),
-                    &settle,
+                    &log,
+                    &mut batch,
+                    &mut budget,
                     &mut self.receipt_verify_hook,
                     &mut known,
                 )?;
@@ -1785,28 +1787,50 @@ struct VerifiedReceipt {
     /// The file as it was when hashed; any later write or replacement
     /// changes it.
     identity: receipts::FileIdentity,
+    sqlite: bool,
 }
 
-/// Read `host`'s receipts past `cursor` and verify that every file they name
-/// matches its latest receipt.
+/// The receipt log a batch is read from.
+struct ReceiptLog<'a> {
+    path: &'a Path,
+    host: &'a str,
+}
+
+impl ReceiptLog<'_> {
+    /// Wait, within `budget`, for a receipt for `logical_path` appended after
+    /// `batch`: the receive that changed the file has landed.
+    fn wait_for_newer(
+        &self,
+        batch: &receipts::ReceiptBatch,
+        logical_path: &str,
+        budget: &mut receipts::SettleBudget,
+    ) -> Result<bool> {
+        budget.wait_for(|| {
+            Ok(receipts::read_appended(self.path, self.host, batch)?
+                .records
+                .iter()
+                .any(|record| record.logical_path == logical_path))
+        })
+    }
+}
+
+/// Verify that every file `batch` names matches its latest receipt.
 ///
 /// A file that does not match may be mid-receive: the receiver updates a
 /// file before it hashes it and appends the newer receipt. After a mismatch
-/// the log is re-read from the same cursor once it gains a line, extending
-/// the batch, and the files are checked against their now-latest receipts.
-/// A file still unmatched after `settle.wait` without newer receipts, or
-/// after `settle.max_mismatches` re-checks, fails the batch closed.
+/// the batch is extended with the lines appended since (once there are
+/// any) and every file is checked against its now-latest receipt. A file
+/// still unmatched when the batch's wait budget or re-checks run out fails
+/// the batch closed. A log replaced or truncated meanwhile fails it too.
 fn verify_receipt_batch(
     context: &SourceHomeContext,
-    host: &str,
-    receipts_path: &Path,
-    cursor: Option<&receipts::ReceiptCursor>,
-    settle: &receipts::ReceiptSettle,
+    log: &ReceiptLog,
+    batch: &mut receipts::ReceiptBatch,
+    budget: &mut receipts::SettleBudget,
     hook: &mut Option<ReceiptVerifyHook>,
     known: &mut HashMap<PathBuf, (receipts::FileIdentity, String)>,
-) -> Result<(receipts::ReceiptBatch, Vec<VerifiedReceipt>)> {
-    let mut batch = receipts::read_batch(receipts_path, host, cursor)?;
-    let mut mismatches = 0;
+) -> Result<Vec<VerifiedReceipt>> {
+    let host = log.host;
     'verify: loop {
         if let Some(hook) = hook.as_mut() {
             hook(receipts::VerifyHookPoint::BeforeHashing);
@@ -1846,6 +1870,7 @@ fn verify_receipt_batch(
                     .logical_path(&path)
                     .unwrap_or_else(|| record.logical_path.clone());
                 verified.push(VerifiedReceipt {
+                    sqlite: is_sqlite_store(&path),
                     path,
                     logical_path,
                     sha256: actual,
@@ -1854,7 +1879,6 @@ fn verify_receipt_batch(
                 continue;
             }
 
-            mismatches += 1;
             let changed = |why: String| {
                 anyhow::anyhow!(
                     "{} changed since its receipt (sha256 {actual}, receipt {}){why}; receipt cursor not advanced",
@@ -1862,10 +1886,10 @@ fn verify_receipt_batch(
                     record.sha256
                 )
             };
-            if mismatches > settle.max_mismatches {
+            if !budget.take_mismatch() {
                 return Err(changed(format!(
                     " after {} re-checks against newer receipts",
-                    settle.max_mismatches
+                    budget.settle().max_mismatches
                 )));
             }
             tracing::info!(
@@ -1876,19 +1900,142 @@ fn verify_receipt_batch(
                 stable = identity.is_some(),
                 "Receipt source differs from its receipt; waiting for a newer receipt"
             );
-            if !receipts::wait_for_newer_receipts(receipts_path, batch.end_offset, settle)? {
+            let mut appended = None;
+            let arrived = budget.wait_for(|| {
+                let lines = receipts::read_appended(log.path, host, batch)?;
+                let any = !lines.records.is_empty();
+                appended = Some(lines);
+                Ok(any)
+            })?;
+            if !arrived {
                 return Err(changed(format!(
-                    " and no newer receipt arrived within {:?}",
-                    settle.wait
+                    " and no newer receipt arrived within the {:?} wait budget",
+                    budget.settle().wait
                 )));
             }
-            batch = receipts::read_batch(receipts_path, host, cursor)?;
+            batch.extend(appended.expect("a newer line arrived"));
             continue 'verify;
         }
         if let Some(hook) = hook.as_mut() {
             hook(receipts::VerifyHookPoint::Verified);
         }
-        return Ok((batch, verified));
+        return Ok(verified);
+    }
+}
+
+/// One pass's check that conversations are written only from verified bytes.
+///
+/// Before a conversation is written, every receipted file it was read from
+/// must still have the identity it had when its digest was verified:
+/// otherwise the parse may have read bytes no receipt vouches for.
+/// - A raw file replaced since is not written this pass; the batch is
+///   extended and verified again for another pass.
+/// - A SQLite store is rewritten in place by every receive, and rescanning
+///   it again would only race the next one. Its conversations are written
+///   when a newer receipt for it has been appended past the batch, which
+///   then stays queued: the next batch verifies the store against it. With
+///   no such receipt within the wait budget the batch fails closed.
+struct ReceiptGuard {
+    /// Verified files by logical path: view path, identity, SQLite.
+    files: HashMap<String, (PathBuf, receipts::FileIdentity, bool)>,
+    /// SQLite stores a newer receipt accounts for.
+    superseded: HashSet<String>,
+    /// Raw files replaced since verification.
+    replaced: std::collections::BTreeSet<String>,
+}
+
+impl ReceiptGuard {
+    fn new(verified: &[VerifiedReceipt]) -> Self {
+        Self {
+            files: verified
+                .iter()
+                .map(|file| {
+                    (
+                        file.logical_path.clone(),
+                        (file.path.clone(), file.identity, file.sqlite),
+                    )
+                })
+                .collect(),
+            superseded: HashSet::new(),
+            replaced: Default::default(),
+        }
+    }
+
+    /// Whether `conv` may be written.
+    fn admit(
+        &mut self,
+        context: &SourceHomeContext,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+        conv: &Conversation,
+    ) -> Result<bool> {
+        let mut admit = true;
+        for file in &conv.source_files {
+            let Some(logical_path) = context.logical_path(&file.path) else {
+                continue;
+            };
+            let Some((path, identity, sqlite)) = self.files.get(&logical_path) else {
+                continue;
+            };
+            if receipts::FileIdentity::of_path(path).ok() == Some(*identity)
+                || self.superseded.contains(&logical_path)
+            {
+                continue;
+            }
+            if !sqlite {
+                self.replaced.insert(logical_path);
+                admit = false;
+                continue;
+            }
+            self.store_superseded(log, batch, budget, &logical_path)?;
+        }
+        Ok(admit)
+    }
+
+    /// Check every verified store not yet accounted for once more.
+    fn settle_stores(
+        &mut self,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+    ) -> Result<()> {
+        let changed: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(logical_path, (path, identity, sqlite))| {
+                *sqlite
+                    && !self.superseded.contains(*logical_path)
+                    && receipts::FileIdentity::of_path(path).ok() != Some(*identity)
+            })
+            .map(|(logical_path, _)| logical_path.clone())
+            .collect();
+        for logical_path in changed {
+            self.store_superseded(log, batch, budget, &logical_path)?;
+        }
+        Ok(())
+    }
+
+    fn store_superseded(
+        &mut self,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+        logical_path: &str,
+    ) -> Result<()> {
+        if !log.wait_for_newer(batch, logical_path, budget)? {
+            anyhow::bail!(
+                "{logical_path} changed since its receipt was verified and no newer receipt arrived within the {:?} wait budget; receipt cursor not advanced",
+                budget.settle().wait
+            );
+        }
+        tracing::info!(
+            host = log.host,
+            logical_path,
+            "Receipt source was received again while indexing; its newer receipt stays queued"
+        );
+        self.superseded.insert(logical_path.to_string());
+        Ok(())
     }
 }
 

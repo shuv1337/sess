@@ -7,7 +7,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -67,6 +67,16 @@ impl ReceiptBatch {
             file_offset: self.end_offset,
             last_seq: self.last_seq,
         }
+    }
+
+    /// Append the lines read after this batch by [`read_appended`].
+    pub fn extend(&mut self, appended: ReceiptBatch) {
+        self.end_offset = appended.end_offset;
+        self.last_seq = match (self.last_seq, appended.last_seq) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
+        self.records.extend(appended.records);
     }
 
     /// Latest receipt per logical path, in log order of their last receipt.
@@ -174,14 +184,16 @@ pub fn read_batch(path: &Path, host: &str, cursor: Option<&ReceiptCursor>) -> Re
 /// it must then match its latest receipt, or the batch fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiptSettle {
-    /// Longest wait, after a mismatch, for the log to gain a newer line.
+    /// Total time one batch may spend waiting for newer receipts, across
+    /// all of its passes.
     pub wait: Duration,
     /// How often the log is checked while waiting.
     pub poll: Duration,
-    /// Mismatches tolerated in one batch before it fails closed.
+    /// Re-checks after a mismatch allowed in one batch, across all of its
+    /// passes, before it fails closed.
     pub max_mismatches: u32,
-    /// Index passes per batch. Another pass runs when a verified file whose
-    /// digest is recorded changed while the batch was being parsed.
+    /// Index passes per batch. Another pass runs when a verified raw file
+    /// was replaced before the conversations read from it were written.
     pub max_passes: u32,
 }
 
@@ -264,57 +276,88 @@ pub fn sha256_stable(path: &Path) -> Result<(String, Option<FileIdentity>)> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
     let before = FileIdentity::of(&file.metadata()?);
+    // Read at most one byte past the size it had, so a file that keeps
+    // growing cannot keep the read going.
+    let mut bounded = (&mut file).take(before.len.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1024 * 1024];
+    let mut total = 0u64;
     loop {
-        let read = file
+        let read = bounded
             .read(&mut buffer)
             .with_context(|| format!("Could not read {}", path.display()))?;
         if read == 0 {
             break;
         }
+        total += read as u64;
         hasher.update(&buffer[..read]);
     }
     let after = FileIdentity::of(&file.metadata()?);
-    Ok((
-        format!("{:x}", hasher.finalize()),
-        (before == after).then_some(before),
-    ))
+    let stable = before == after && total == before.len;
+    Ok((format!("{:x}", hasher.finalize()), stable.then_some(before)))
 }
 
-/// Wait up to `settle.wait` for `path` to gain a complete line past
-/// `end_offset`, or to be replaced. Returns whether it did.
-pub fn wait_for_newer_receipts(
-    path: &Path,
-    end_offset: i64,
-    settle: &ReceiptSettle,
-) -> Result<bool> {
-    let deadline = Instant::now() + settle.wait;
-    loop {
-        if has_line_past(path, end_offset)? {
-            return Ok(true);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(settle.poll.min(deadline - now));
+/// Complete lines appended to the log after `batch`. Fails when the log was
+/// replaced or truncated since `batch` was read, so a batch is only ever
+/// extended, never silently restarted.
+pub fn read_appended(path: &Path, host: &str, batch: &ReceiptBatch) -> Result<ReceiptBatch> {
+    let appended = read_batch(path, host, Some(&batch.cursor()))?;
+    if appended.file_inode != batch.file_inode || appended.start_offset != batch.end_offset {
+        bail!(
+            "Receipt log {} was replaced or truncated while it was being indexed; receipt cursor not advanced",
+            path.display()
+        );
     }
+    Ok(appended)
 }
 
-fn has_line_past(path: &Path, end_offset: i64) -> Result<bool> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("Could not open receipts {}", path.display()))?;
-    let len = file.metadata()?.len();
-    let end = u64::try_from(end_offset).unwrap_or(0);
-    if len < end {
-        // Truncated or replaced: the next read restarts the batch.
-        return Ok(true);
+/// One receipt batch's allowance for waiting on, and re-checking, files the
+/// receiver is still updating. Shared by every pass of the batch, so the
+/// explicit waiting in a batch never exceeds `settle.wait` in total.
+#[derive(Debug)]
+pub struct SettleBudget {
+    settle: ReceiptSettle,
+    waited: Duration,
+    mismatches: u32,
+}
+
+impl SettleBudget {
+    pub fn new(settle: ReceiptSettle) -> Self {
+        Self {
+            settle,
+            waited: Duration::ZERO,
+            mismatches: 0,
+        }
     }
-    file.seek(SeekFrom::Start(end))?;
-    let mut tail = Vec::new();
-    file.take(len - end).read_to_end(&mut tail)?;
-    Ok(tail.contains(&b'\n'))
+
+    pub fn settle(&self) -> &ReceiptSettle {
+        &self.settle
+    }
+
+    /// Spend one re-check; `false` when none are left.
+    pub fn take_mismatch(&mut self) -> bool {
+        if self.mismatches >= self.settle.max_mismatches {
+            return false;
+        }
+        self.mismatches += 1;
+        true
+    }
+
+    /// Poll `ready` until it returns `true` or the wait budget is spent.
+    pub fn wait_for(&mut self, mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
+        loop {
+            if ready()? {
+                return Ok(true);
+            }
+            let left = self.settle.wait.saturating_sub(self.waited);
+            if left.is_zero() {
+                return Ok(false);
+            }
+            let nap = self.settle.poll.min(left);
+            std::thread::sleep(nap);
+            self.waited += nap;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -406,24 +449,67 @@ mod tests {
     }
 
     #[test]
-    fn waits_only_for_complete_lines_past_the_batch() {
+    fn appended_lines_extend_a_batch_and_a_replaced_log_fails() {
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("receipts.jsonl");
         let first = format!("{}\n", line("home/a", 1));
         std::fs::write(&log, format!("{first}{{\"partial")).unwrap();
-        let settle = ReceiptSettle {
+        let mut batch = read_batch(&log, "h", None).unwrap();
+        // A partial line is not a newer receipt.
+        assert!(read_appended(&log, "h", &batch).unwrap().records.is_empty());
+
+        std::fs::write(&log, format!("{first}{}\n", line("home/b", 2))).unwrap();
+        let appended = read_appended(&log, "h", &batch).unwrap();
+        batch.extend(appended);
+        assert_eq!(batch.records.len(), 2);
+        assert_eq!(batch.last_seq, Some(2));
+        assert_eq!(
+            batch.end_offset,
+            std::fs::metadata(&log).unwrap().len() as i64
+        );
+
+        // Truncated, or replaced by another file of any length.
+        std::fs::write(&log, "").unwrap();
+        assert!(read_appended(&log, "h", &batch).is_err());
+        let other = dir.path().join("other.jsonl");
+        let full = format!("{first}{}\n{}\n", line("home/b", 2), line("home/c", 3));
+        std::fs::write(&other, full).unwrap();
+        std::fs::rename(&other, &log).unwrap();
+        assert!(read_appended(&log, "h", &batch).is_err());
+    }
+
+    #[test]
+    fn the_wait_budget_is_shared_and_bounded() {
+        let mut budget = SettleBudget::new(ReceiptSettle {
             wait: std::time::Duration::from_millis(30),
             poll: std::time::Duration::from_millis(5),
-            ..ReceiptSettle::default()
-        };
-        let end = first.len() as i64;
-        // A partial line is not a newer receipt.
-        assert!(!wait_for_newer_receipts(&log, end, &settle).unwrap());
-        std::fs::write(&log, format!("{first}{}\n", line("home/a", 2))).unwrap();
-        assert!(wait_for_newer_receipts(&log, end, &settle).unwrap());
-        // A log shorter than the batch was replaced.
-        std::fs::write(&log, "").unwrap();
-        assert!(wait_for_newer_receipts(&log, end, &settle).unwrap());
+            max_mismatches: 1,
+            max_passes: 1,
+        });
+        assert!(budget.take_mismatch());
+        assert!(!budget.take_mismatch());
+        let mut polls = 0;
+        assert!(
+            !budget
+                .wait_for(|| {
+                    polls += 1;
+                    Ok(false)
+                })
+                .unwrap()
+        );
+        assert!(polls >= 2);
+        // Spent: the next wait checks once and gives up.
+        polls = 0;
+        assert!(
+            !budget
+                .wait_for(|| {
+                    polls += 1;
+                    Ok(false)
+                })
+                .unwrap()
+        );
+        assert_eq!(polls, 1);
+        assert!(budget.wait_for(|| Ok(true)).unwrap());
     }
 
     #[test]

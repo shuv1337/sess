@@ -1356,3 +1356,201 @@ fn a_file_that_never_matches_its_newer_receipts_exhausts_the_rechecks() {
     assert_eq!(hub.cursor_offset("h"), None);
     assert!(hub.rows().is_empty());
 }
+
+type Row = (String, String, String, String);
+
+/// Everything a failed batch must leave untouched: rows, digests, cursor.
+fn snapshot(hub: &Hub, logical: &str) -> (Vec<Row>, Vec<String>, Option<i64>) {
+    (hub.rows(), hub.digests(logical), hub.cursor_offset("h"))
+}
+
+#[test]
+fn a_raw_file_replaced_without_a_receipt_after_verification_writes_nothing() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/forged.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let original = claude("forged", "forgedoriginalmarker");
+    write(&file, &original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", logical, &sha256(original.as_bytes()), 1));
+    indexer.index_receipts("h", &log).unwrap();
+
+    // A receipted edit, then an unreceipted replacement that lands after
+    // verification and before the parse.
+    let received = claude("forged", "forgedreceivedmarker");
+    replace(&file, &received);
+    append(
+        &log,
+        &receipt("h", logical, &sha256(received.as_bytes()), 2),
+    );
+    let before = snapshot(&hub, logical);
+    let hook_file = file.clone();
+    let mut forged = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !forged {
+            forged = true;
+            replace(&hook_file, &claude("forged", "forgedunverifiedmarker"));
+        }
+    });
+
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&hub, logical), before);
+    assert_eq!(before.1, [sha256(original.as_bytes())]);
+    assert!(search(&indexer, "forgedunverifiedmarker", None).is_empty());
+    assert!(search(&indexer, "forgedreceivedmarker", None).is_empty());
+    assert_eq!(search(&indexer, "forgedoriginalmarker", None).len(), 1);
+    // Reopening (a fresh reader of the committed index) agrees.
+    drop(indexer);
+    assert!(search(&hub.indexer(), "forgedunverifiedmarker", None).is_empty());
+}
+
+fn rewrite_store(db: &Path, from: &str, to: &str) {
+    // Let the store's timestamps move past the verification's view of it.
+    std::thread::sleep(Duration::from_millis(20));
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE session_message SET data = replace(data, ?1, ?2)",
+            [from, to],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_store_rewritten_without_a_receipt_after_verification_fails_closed() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let logical = "home/.local/share/opencode/opencode.db";
+    let db = view.join(logical);
+    opencode_db(&db, "ses_forged", "storeoriginalmarker");
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(
+        &log,
+        receipt("h", logical, &sha256(&fs::read(&db).unwrap()), 1),
+    );
+    let hook_db = db.clone();
+    let mut forged = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !forged {
+            forged = true;
+            rewrite_store(&hook_db, "storeoriginalmarker", "storeforgedmarker");
+        }
+    });
+
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("no newer receipt arrived")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert!(hub.rows().is_empty());
+    assert_eq!(hub.cursor_offset("h"), None);
+    assert!(search(&indexer, "storeforgedmarker", None).is_empty());
+}
+
+#[test]
+fn a_store_received_again_while_indexing_leaves_its_newer_receipt_queued() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let logical = "home/.local/share/opencode/opencode.db";
+    let db = view.join(logical);
+    opencode_db(&db, "ses_again", "storefirstmarker");
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let first = receipt("h", logical, &sha256(&fs::read(&db).unwrap()), 1);
+    write(&log, &first);
+    let (hook_db, hook_log) = (db.clone(), log.clone());
+    let mut received = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !received {
+            received = true;
+            rewrite_store(&hook_db, "storefirstmarker", "storesecondmarker");
+            let digest = sha256(&fs::read(&hook_db).unwrap());
+            append(&hook_log, &receipt("h", logical, &digest, 2));
+        }
+    });
+
+    let report = indexer.index_receipts("h", &log).unwrap();
+    // The cursor stops at the batch, so the newer receipt is verified next.
+    assert_eq!(report.end_offset, first.len() as i64);
+    assert_eq!(hub.cursor_offset("h"), Some(first.len() as i64));
+    assert_eq!(search(&indexer, "storesecondmarker", None).len(), 1);
+
+    let next = indexer.index_receipts("h", &log).unwrap();
+    let eof = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(
+        (next.start_offset, next.end_offset, next.receipts),
+        (first.len() as i64, eof, 1)
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(eof));
+}
+
+#[test]
+fn a_receipt_log_replaced_during_a_recheck_fails_closed() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/rotate.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let original = claude("rotate", "rotateoriginalmarker");
+    write(&file, &original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", logical, &sha256(original.as_bytes()), 1);
+    write(&log, &line);
+    indexer.index_receipts("h", &log).unwrap();
+
+    // The file changes with its receipt, and before it is hashed the log
+    // is rotated to a new file (longer than the batch, so only its inode
+    // tells) whose lines would vouch for other bytes.
+    let changed = claude("rotate", "rotatechangedmarker");
+    replace(&file, &changed);
+    append(&log, &receipt("h", logical, &sha256(changed.as_bytes()), 2));
+    let before = snapshot(&hub, logical);
+    let (hook_file, hook_log) = (file.clone(), log.clone());
+    let mut rotated = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::BeforeHashing && !rotated {
+            rotated = true;
+            let forged = claude("rotate", "rotateforgedmarker");
+            replace(&hook_file, &forged);
+            let lines = format!(
+                "{}{}{}",
+                receipt(
+                    "h",
+                    "home/.claude/projects/-w/other.jsonl",
+                    &"0".repeat(64),
+                    1
+                ),
+                receipt(
+                    "h",
+                    "home/.claude/projects/-w/other.jsonl",
+                    &"0".repeat(64),
+                    2
+                ),
+                receipt("h", logical, &sha256(forged.as_bytes()), 3),
+            );
+            let staged = hook_log.with_extension("new");
+            fs::write(&staged, lines).unwrap();
+            fs::rename(&staged, &hook_log).unwrap();
+        }
+    });
+
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("replaced or truncated") && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&hub, logical), before);
+    assert!(search(&indexer, "rotateforgedmarker", None).is_empty());
+}
