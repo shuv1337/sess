@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use session_search::connectors::source_home::SourceHomeConfig;
 use session_search::indexer::Indexer;
+use session_search::receipts::{ReceiptSettle, VerifyHookPoint};
 use session_search::search::SearchQuery;
 use session_search::search::query::execute_ranked;
 use sha2::{Digest, Sha256};
@@ -117,6 +118,33 @@ fn receipt(host: &str, logical_path: &str, sha256: &str, seq: i64) -> String {
     )
 }
 
+fn fast_settle() -> ReceiptSettle {
+    ReceiptSettle {
+        wait: Duration::from_millis(200),
+        poll: Duration::from_millis(10),
+        ..ReceiptSettle::default()
+    }
+}
+
+/// Append to a receipt log the way the receiver does.
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+/// Replace a raw file the way the receiver does: a new file renamed over
+/// the old one.
+fn replace(path: &Path, text: &str) {
+    let staged = path.with_extension("staged");
+    fs::write(&staged, text).unwrap();
+    fs::rename(&staged, path).unwrap();
+}
+
 struct Hub {
     temp: TempDir,
 }
@@ -136,8 +164,12 @@ impl Hub {
         self.path("data")
     }
 
+    /// An indexer that waits only briefly for a superseding receipt, so
+    /// tests of unreceipted changes fail fast.
     fn indexer(&self) -> Indexer {
-        Indexer::new(&self.data(), false).unwrap()
+        let mut indexer = Indexer::new(&self.data(), false).unwrap();
+        indexer.set_receipt_settle(fast_settle());
+        indexer
     }
 
     fn configure(&self, indexer: &Indexer, homes: &[(&str, &str, &[&str])]) {
@@ -182,6 +214,21 @@ impl Hub {
                 |row| row.get(0),
             )
             .ok()
+    }
+
+    fn digests(&self, logical_path: &str) -> Vec<String> {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT sha256 FROM conversation_source_digests
+                 WHERE host = 'h' AND logical_path = ? ORDER BY sha256",
+            )
+            .unwrap();
+        statement
+            .query_map([logical_path], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     fn cursor_offset(&self, host: &str) -> Option<i64> {
@@ -1065,4 +1112,247 @@ fn an_unchanged_receipt_rescan_neither_redacts_nor_touches_tantivy() {
         "a receipt batch that changed nothing must not commit to Tantivy"
     );
     assert_eq!(search(&hub.indexer(), "quietmarker", None).len(), 1);
+}
+
+#[test]
+fn a_raw_receipt_superseded_during_verification_indexes_the_newer_bytes() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/live.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let first = claude("live", "firstlivemarker");
+    write(&file, &first);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", logical, &sha256(first.as_bytes()), 1));
+
+    // A push lands after the batch was read and before the file is hashed:
+    // the file is replaced and its newer receipt appended past the batch.
+    let second = claude("live", "secondlivemarker");
+    let (hook_file, hook_log, hook_second) = (file.clone(), log.clone(), second.clone());
+    let mut pushed = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::BeforeHashing && !pushed {
+            pushed = true;
+            replace(&hook_file, &hook_second);
+            append(
+                &hook_log,
+                &receipt("h", logical, &sha256(hook_second.as_bytes()), 2),
+            );
+        }
+    });
+
+    let report = indexer.index_receipts("h", &log).unwrap();
+    let eof = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!((report.receipts, report.files), (2, 1));
+    assert_eq!(report.end_offset, eof);
+    assert_eq!(search(&indexer, "secondlivemarker", None).len(), 1);
+    assert!(search(&indexer, "firstlivemarker", None).is_empty());
+    assert_eq!(hub.digests(logical), [sha256(second.as_bytes())]);
+    assert_eq!(hub.cursor_offset("h"), Some(eof));
+}
+
+#[test]
+fn a_sqlite_replica_receive_in_flight_during_verification_is_awaited() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let logical = "home/.local/share/opencode/opencode.db";
+    let db = view.join(logical);
+    opencode_db(&db, "ses_live", "replicafirstmarker");
+    let mut indexer = hub.indexer();
+    indexer.set_receipt_settle(ReceiptSettle {
+        wait: Duration::from_secs(30),
+        ..fast_settle()
+    });
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(
+        &log,
+        receipt("h", logical, &sha256(&fs::read(&db).unwrap()), 1),
+    );
+
+    // `sqlite3_rsync` rewrites the replica in place; the receiver appends
+    // its receipt only after hashing the result, well after verification
+    // first sees the new bytes.
+    let (hook_db, hook_log) = (db.clone(), log.clone());
+    let mut receiver = None;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point != VerifyHookPoint::BeforeHashing || receiver.is_some() {
+            return;
+        }
+        Connection::open(&hook_db)
+            .unwrap()
+            .execute(
+                "UPDATE session_message SET data = replace(data, 'replicafirstmarker', 'replicasecondmarker')",
+                [],
+            )
+            .unwrap();
+        let digest = sha256(&fs::read(&hook_db).unwrap());
+        let log = hook_log.clone();
+        receiver = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            append(&log, &receipt("h", logical, &digest, 2));
+        }));
+    });
+
+    let report = indexer.index_receipts("h", &log).unwrap();
+    let eof = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!((report.receipts, report.files), (2, 1));
+    assert_eq!(report.end_offset, eof);
+    assert_eq!(search(&indexer, "replicasecondmarker", None).len(), 1);
+    assert!(search(&indexer, "replicafirstmarker", None).is_empty());
+    // SQLite stores record no per-conversation digest.
+    assert!(hub.digests(logical).is_empty());
+    assert_eq!(hub.cursor_offset("h"), Some(eof));
+}
+
+#[test]
+fn a_raw_file_replaced_after_verification_is_verified_and_parsed_again() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/drift.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let first = claude("drift", "driftfirstmarker");
+    write(&file, &first);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", logical, &sha256(first.as_bytes()), 1));
+
+    // A push lands after verification and before parsing, so the parse
+    // reads bytes newer than the digest that was verified.
+    let second = claude("drift", "driftsecondmarker");
+    let (hook_file, hook_log, hook_second) = (file.clone(), log.clone(), second.clone());
+    let mut pushed = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !pushed {
+            pushed = true;
+            replace(&hook_file, &hook_second);
+            append(
+                &hook_log,
+                &receipt("h", logical, &sha256(hook_second.as_bytes()), 2),
+            );
+        }
+    });
+
+    indexer.index_receipts("h", &log).unwrap();
+    let eof = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(search(&indexer, "driftsecondmarker", None).len(), 1);
+    assert!(search(&indexer, "driftfirstmarker", None).is_empty());
+    // The recorded digest is that of the bytes indexed, not the first one.
+    assert_eq!(hub.digests(logical), [sha256(second.as_bytes())]);
+    assert_eq!(hub.cursor_offset("h"), Some(eof));
+
+    // A file that changes after every verification exhausts the passes and
+    // fails closed, holding the cursor.
+    let (hook_file, hook_log) = (file.clone(), log.clone());
+    let mut version = 0;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified {
+            version += 1;
+            let text = claude("drift", &format!("churn{version}marker"));
+            replace(&hook_file, &text);
+            append(
+                &hook_log,
+                &receipt("h", logical, &sha256(text.as_bytes()), 10 + version),
+            );
+        }
+    });
+    let changed = claude("drift", "driftthirdmarker");
+    replace(&file, &changed);
+    append(&log, &receipt("h", logical, &sha256(changed.as_bytes()), 3));
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed while its receipt batch was being indexed")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(eof));
+}
+
+#[test]
+fn an_unreceipted_change_still_fails_closed_promptly() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/tamper.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let original = claude("tamper", "tamperoriginalmarker");
+    write(&file, &original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", logical, &sha256(original.as_bytes()), 1);
+    write(&log, &line);
+    indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+
+    // New bytes, and a receipt for them, then a tampered edit nobody
+    // receipted.
+    let received = claude("tamper", "tamperreceivedmarker");
+    replace(&file, &received);
+    append(
+        &log,
+        &receipt("h", logical, &sha256(received.as_bytes()), 2),
+    );
+    write(&file, claude("tamper", "tamperforgedmarker"));
+    let started = std::time::Instant::now();
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("no newer receipt arrived")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+    assert!(search(&indexer, "tamperforgedmarker", None).is_empty());
+    assert_eq!(hub.digests(logical), [sha256(original.as_bytes())]);
+}
+
+#[test]
+fn a_file_that_never_matches_its_newer_receipts_exhausts_the_rechecks() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/churn.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let original = claude("churn", "churnoriginalmarker");
+    write(&file, &original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", logical, &sha256(original.as_bytes()), 1));
+
+    // Every re-check finds new bytes and a newer receipt that describes
+    // something else, so the log keeps growing and nothing ever matches.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (hook_file, hook_log, hook_calls) = (file.clone(), log.clone(), calls.clone());
+    indexer.set_receipt_verify_hook(move |point| {
+        if point != VerifyHookPoint::BeforeHashing {
+            return;
+        }
+        let call = hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        replace(&hook_file, &claude("churn", &format!("churn{call}marker")));
+        append(
+            &hook_log,
+            &receipt(
+                "h",
+                logical,
+                &sha256(format!("other {call}").as_bytes()),
+                1 + call as i64,
+            ),
+        );
+    });
+
+    let started = std::time::Instant::now();
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("re-checks against newer receipts")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        ReceiptSettle::default().max_mismatches + 1
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(hub.cursor_offset("h"), None);
+    assert!(hub.rows().is_empty());
 }

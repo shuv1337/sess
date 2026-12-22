@@ -7,9 +7,11 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub const RECEIPT_SCHEMA: &str = "sess-receipt.v1";
 
@@ -162,6 +164,159 @@ pub fn read_batch(path: &Path, host: &str, cursor: Option<&ReceiptCursor>) -> Re
     })
 }
 
+/// How a receipt batch tolerates the archive receiver updating a file while
+/// the batch is verified or parsed.
+///
+/// The receiver replaces a raw file (or writes a SQLite replica in place)
+/// before it hashes the result and appends the receipt, so for a short while
+/// a file's bytes can be newer than its latest receipt. A file that does not
+/// match its receipt is re-checked only after the log gains a newer line;
+/// it must then match its latest receipt, or the batch fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptSettle {
+    /// Longest wait, after a mismatch, for the log to gain a newer line.
+    pub wait: Duration,
+    /// How often the log is checked while waiting.
+    pub poll: Duration,
+    /// Mismatches tolerated in one batch before it fails closed.
+    pub max_mismatches: u32,
+    /// Index passes per batch. Another pass runs when a verified file whose
+    /// digest is recorded changed while the batch was being parsed.
+    pub max_passes: u32,
+}
+
+impl Default for ReceiptSettle {
+    fn default() -> Self {
+        // The receiver hashes the whole file before appending its receipt
+        // (~20 s for a 13 GB SQLite replica), so a minute covers one receive.
+        Self {
+            wait: Duration::from_secs(60),
+            poll: Duration::from_millis(500),
+            max_mismatches: 4,
+            max_passes: 3,
+        }
+    }
+}
+
+/// Where a receipt verification pass calls its test hook.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyHookPoint {
+    /// The log was read; no file has been hashed yet.
+    BeforeHashing,
+    /// Every file matched; parsing comes next.
+    Verified,
+}
+
+/// Whether a file is still the one that was hashed: same inode, size,
+/// modification and change times. Any write or replacement changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_ns: ns(metadata.mtime(), metadata.mtime_nsec()),
+            ctime_ns: ns(metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos() as i128);
+        Self {
+            dev: 0,
+            ino: 0,
+            len: metadata.len(),
+            mtime_ns,
+            ctime_ns: 0,
+        }
+    }
+
+    /// The identity of the file `path` names now (following symlinks).
+    pub fn of_path(path: &Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("Could not stat {}", path.display()))?;
+        Ok(Self::of(&metadata))
+    }
+}
+
+/// SHA-256 of the file at `path`, with its identity when the file stayed the
+/// same while it was read. `None` means it was written to mid-read, so the
+/// digest may describe bytes that never existed together.
+pub fn sha256_stable(path: &Path) -> Result<(String, Option<FileIdentity>)> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+    let before = FileIdentity::of(&file.metadata()?);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("Could not read {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let after = FileIdentity::of(&file.metadata()?);
+    Ok((
+        format!("{:x}", hasher.finalize()),
+        (before == after).then_some(before),
+    ))
+}
+
+/// Wait up to `settle.wait` for `path` to gain a complete line past
+/// `end_offset`, or to be replaced. Returns whether it did.
+pub fn wait_for_newer_receipts(
+    path: &Path,
+    end_offset: i64,
+    settle: &ReceiptSettle,
+) -> Result<bool> {
+    let deadline = Instant::now() + settle.wait;
+    loop {
+        if has_line_past(path, end_offset)? {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(settle.poll.min(deadline - now));
+    }
+}
+
+fn has_line_past(path: &Path, end_offset: i64) -> Result<bool> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Could not open receipts {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let end = u64::try_from(end_offset).unwrap_or(0);
+    if len < end {
+        // Truncated or replaced: the next read restarts the batch.
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(end))?;
+    let mut tail = Vec::new();
+    file.take(len - end).read_to_end(&mut tail)?;
+    Ok(tail.contains(&b'\n'))
+}
+
 #[cfg(unix)]
 fn file_inode(metadata: &std::fs::Metadata) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
@@ -248,5 +403,40 @@ mod tests {
             .map(|record| (record.logical_path.as_str(), record.seq))
             .collect();
         assert_eq!(latest, [("home/b", Some(2)), ("home/a", Some(3))]);
+    }
+
+    #[test]
+    fn waits_only_for_complete_lines_past_the_batch() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("receipts.jsonl");
+        let first = format!("{}\n", line("home/a", 1));
+        std::fs::write(&log, format!("{first}{{\"partial")).unwrap();
+        let settle = ReceiptSettle {
+            wait: std::time::Duration::from_millis(30),
+            poll: std::time::Duration::from_millis(5),
+            ..ReceiptSettle::default()
+        };
+        let end = first.len() as i64;
+        // A partial line is not a newer receipt.
+        assert!(!wait_for_newer_receipts(&log, end, &settle).unwrap());
+        std::fs::write(&log, format!("{first}{}\n", line("home/a", 2))).unwrap();
+        assert!(wait_for_newer_receipts(&log, end, &settle).unwrap());
+        // A log shorter than the batch was replaced.
+        std::fs::write(&log, "").unwrap();
+        assert!(wait_for_newer_receipts(&log, end, &settle).unwrap());
+    }
+
+    #[test]
+    fn a_stable_hash_carries_the_identity_that_later_writes_change() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a.jsonl");
+        std::fs::write(&file, "one\n").unwrap();
+        let (digest, identity) = sha256_stable(&file).unwrap();
+        assert_eq!(digest, format!("{:x}", Sha256::digest(b"one\n")));
+        assert_eq!(identity, Some(FileIdentity::of_path(&file).unwrap()));
+        let staged = dir.path().join("a.staged");
+        std::fs::write(&staged, "two\n").unwrap();
+        std::fs::rename(&staged, &file).unwrap();
+        assert_ne!(identity, Some(FileIdentity::of_path(&file).unwrap()));
     }
 }
