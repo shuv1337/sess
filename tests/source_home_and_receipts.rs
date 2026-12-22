@@ -1554,3 +1554,36 @@ fn a_receipt_log_replaced_during_a_recheck_fails_closed() {
     assert_eq!(snapshot(&hub, logical), before);
     assert!(search(&indexer, "rotateforgedmarker", None).is_empty());
 }
+
+#[test]
+fn a_raw_file_emptied_without_a_receipt_after_verification_fails_closed() {
+    let hub = Hub::new();
+    let logical = "home/.claude/projects/-w/emptied.jsonl";
+    let file = hub.path("view/h").join(logical);
+    let original = claude("emptied", "emptiedoriginalmarker");
+    write(&file, &original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", logical, &sha256(original.as_bytes()), 1));
+
+    // An empty transcript parses to no conversation, so nothing reaches the
+    // pre-write check; the post-parse check still sees the replacement.
+    let hook_file = file.clone();
+    let mut emptied = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !emptied {
+            emptied = true;
+            replace(&hook_file, "");
+        }
+    });
+
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), None);
+    assert!(hub.rows().is_empty());
+}

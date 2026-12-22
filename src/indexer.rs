@@ -840,9 +840,9 @@ impl Indexer {
                         complete = false;
                     }
                 }
-                // A store rewritten after its last conversation was read
-                // must still be accounted for by a newer receipt.
-                guard.settle_stores(&log, &batch, &mut budget)?;
+                // Files changed after their last conversation was read (or
+                // that yielded none) must still be accounted for.
+                guard.settle(&log, &batch, &mut budget)?;
 
                 if guard.replaced.is_empty() {
                     return Ok(());
@@ -1993,25 +1993,31 @@ impl ReceiptGuard {
         Ok(admit)
     }
 
-    /// Check every verified store not yet accounted for once more.
-    fn settle_stores(
+    /// After parsing, check every verified file once more: a parse can
+    /// read a replaced file without yielding a conversation (an emptied
+    /// transcript), which `admit` never sees. A replaced raw file takes
+    /// another pass; a rewritten store needs a newer receipt.
+    fn settle(
         &mut self,
         log: &ReceiptLog,
         batch: &receipts::ReceiptBatch,
         budget: &mut receipts::SettleBudget,
     ) -> Result<()> {
-        let changed: Vec<String> = self
+        let changed: Vec<(String, bool)> = self
             .files
             .iter()
-            .filter(|(logical_path, (path, identity, sqlite))| {
-                *sqlite
-                    && !self.superseded.contains(*logical_path)
+            .filter(|(logical_path, (path, identity, _))| {
+                !self.superseded.contains(*logical_path)
                     && receipts::FileIdentity::of_path(path).ok() != Some(*identity)
             })
-            .map(|(logical_path, _)| logical_path.clone())
+            .map(|(logical_path, (_, _, sqlite))| (logical_path.clone(), *sqlite))
             .collect();
-        for logical_path in changed {
-            self.store_superseded(log, batch, budget, &logical_path)?;
+        for (logical_path, sqlite) in changed {
+            if sqlite {
+                self.store_superseded(log, batch, budget, &logical_path)?;
+            } else {
+                self.replaced.insert(logical_path);
+            }
         }
         Ok(())
     }

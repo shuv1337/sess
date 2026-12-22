@@ -301,12 +301,23 @@ pub fn sha256_stable(path: &Path) -> Result<(String, Option<FileIdentity>)> {
 /// replaced or truncated since `batch` was read, so a batch is only ever
 /// extended, never silently restarted.
 pub fn read_appended(path: &Path, host: &str, batch: &ReceiptBatch) -> Result<ReceiptBatch> {
-    let appended = read_batch(path, host, Some(&batch.cursor()))?;
-    if appended.file_inode != batch.file_inode || appended.start_offset != batch.end_offset {
-        bail!(
+    let replaced = || {
+        anyhow::anyhow!(
             "Receipt log {} was replaced or truncated while it was being indexed; receipt cursor not advanced",
             path.display()
-        );
+        )
+    };
+    // Refuse a replaced log before reading any of it.
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("Could not stat receipts {}", path.display()))?;
+    let len = i64::try_from(metadata.len()).context("Receipt log too large")?;
+    if file_inode(&metadata) != batch.file_inode || len < batch.end_offset {
+        return Err(replaced());
+    }
+    let appended = read_batch(path, host, Some(&batch.cursor()))?;
+    // It may have been replaced between the check and the read.
+    if appended.file_inode != batch.file_inode || appended.start_offset != batch.end_offset {
+        return Err(replaced());
     }
     Ok(appended)
 }
@@ -468,6 +479,8 @@ mod tests {
             std::fs::metadata(&log).unwrap().len() as i64
         );
 
+        // Keep the batch's inode allocated so no replacement can reuse it.
+        std::fs::hard_link(&log, dir.path().join("pinned.jsonl")).unwrap();
         // Truncated, or replaced by another file of any length.
         std::fs::write(&log, "").unwrap();
         assert!(read_appended(&log, "h", &batch).is_err());
@@ -476,6 +489,11 @@ mod tests {
         std::fs::write(&other, full).unwrap();
         std::fs::rename(&other, &log).unwrap();
         assert!(read_appended(&log, "h", &batch).is_err());
+        // Even when the new log would not parse.
+        std::fs::write(&other, "not json\n".repeat(64)).unwrap();
+        std::fs::rename(&other, &log).unwrap();
+        let error = format!("{:#}", read_appended(&log, "h", &batch).unwrap_err());
+        assert!(error.contains("replaced or truncated"), "{error}");
     }
 
     #[test]
