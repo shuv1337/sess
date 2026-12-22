@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use crate::connectors::source_home::{
     DigestCache, Normalized, SourceHomeConfig, SourceHomeContext, apply_source_digests,
-    warn_containment,
+    is_sqlite_store, warn_containment,
 };
 use crate::connectors::{Connector, ScanSummary, all_connectors};
 use crate::connectors::{cursor, parse_database_source_path};
@@ -75,6 +75,10 @@ pub struct Indexer {
     receipt_crash_before_tantivy_commit: bool,
     /// Fault injection: fail the next Tantivy rebuild before it writes.
     fail_next_tantivy_rebuild: bool,
+    /// How receipt batches wait for files the receiver is still updating.
+    receipt_settle: receipts::ReceiptSettle,
+    /// Test hook run before each receipt verification pass.
+    receipt_verify_hook: Option<ReceiptVerifyHook>,
 }
 
 impl Indexer {
@@ -125,7 +129,25 @@ impl Indexer {
             host,
             receipt_crash_before_tantivy_commit: false,
             fail_next_tantivy_rebuild: false,
+            receipt_settle: receipts::ReceiptSettle::default(),
+            receipt_verify_hook: None,
         })
+    }
+
+    /// How long receipt batches wait for a file the archive receiver is
+    /// still updating to gain its newer receipt.
+    pub fn set_receipt_settle(&mut self, settle: receipts::ReceiptSettle) {
+        self.receipt_settle = settle;
+    }
+
+    /// Test hook: run `hook` at each [`receipts::VerifyHookPoint`] of a
+    /// receipt verification pass, where a concurrent receive could land.
+    #[doc(hidden)]
+    pub fn set_receipt_verify_hook(
+        &mut self,
+        hook: impl FnMut(receipts::VerifyHookPoint) + Send + 'static,
+    ) {
+        self.receipt_verify_hook = Some(Box::new(hook));
     }
 
     /// Test hook: make the next receipt batch stop after its SQLite writes and
@@ -716,46 +738,25 @@ impl Indexer {
             );
         }
         let cursor = self.storage.receipt_cursor(host)?;
-        let batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
-        let mut report = ReceiptIndexReport {
-            receipts: batch.records.len(),
-            start_offset: batch.start_offset,
-            end_offset: batch.end_offset,
-            ..Default::default()
+        let log = ReceiptLog {
+            path: receipts_path,
+            host,
         };
+        let mut budget = receipts::SettleBudget::new(self.receipt_settle);
+        // Digests of files already hashed, by identity, so a re-check does
+        // not re-read an unchanged (possibly very large) store.
+        let mut known = HashMap::new();
 
         // Verify every received file before parsing anything.
-        let mut digests = DigestCache::default();
-        let mut paths = Vec::new();
-        for record in batch.latest_by_path() {
-            let path = context.view_path(&record.logical_path)?;
-            if let Err(error) = context.check_contained(&path) {
-                warn_containment(host, None, &error);
-                anyhow::bail!(
-                    "Receipt for {} cannot be read: {error}; receipt cursor not advanced",
-                    record.logical_path
-                );
-            }
-            let actual = receipts_sha256(&path).with_context(|| {
-                format!(
-                    "Receipt source {} is missing or unreadable; receipt cursor not advanced",
-                    record.logical_path
-                )
-            })?;
-            if actual != record.sha256 {
-                anyhow::bail!(
-                    "{} changed since its receipt (sha256 {actual}, receipt {}); receipt cursor not advanced",
-                    record.logical_path,
-                    record.sha256
-                );
-            }
-            let logical_path = context
-                .logical_path(&path)
-                .unwrap_or_else(|| record.logical_path.clone());
-            digests.insert(logical_path, actual);
-            paths.push(path);
-        }
-        report.files = paths.len();
+        let mut batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
+        let mut verified = verify_receipt_batch(
+            &context,
+            &log,
+            &mut batch,
+            &mut budget,
+            &mut self.receipt_verify_hook,
+            &mut known,
+        )?;
 
         // A batch that began writing but never advanced the cursor may have
         // left rows in SQLite without Tantivy documents (a crash between the
@@ -773,67 +774,123 @@ impl Indexer {
         let mut changed_ids = Vec::new();
         let mut complete = true;
         let mut routed = HashSet::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
 
         let ingest = (|| -> Result<()> {
-            for connector in &connectors {
-                let agent = connector.agent();
-                let roots = context.scan_roots(connector.as_ref());
-                let route = route_receipts(agent, &roots, &paths);
-                routed.extend(route.routed.iter().cloned());
-                if !route.rescan && route.targets.is_empty() {
-                    continue;
+            let mut pass = 0;
+            loop {
+                pass += 1;
+                paths = verified.iter().map(|file| file.path.clone()).collect();
+                let mut digests = DigestCache::default();
+                for file in &verified {
+                    digests.insert(file.logical_path.clone(), file.sha256.clone());
                 }
-                let findings = if route.rescan {
-                    context.audit_connector(connector.as_ref(), &roots, &roots)
-                } else {
-                    context.audit_connector(connector.as_ref(), &route.also_read, &roots)
-                };
-                if !findings.is_empty() {
-                    for finding in &findings {
-                        warn_containment(host, Some(agent), finding);
+                let mut guard = ReceiptGuard::new(&verified);
+                complete = true;
+                routed.clear();
+                for connector in &connectors {
+                    let agent = connector.agent();
+                    let roots = context.scan_roots(connector.as_ref());
+                    let route = route_receipts(agent, &roots, &paths);
+                    routed.extend(route.routed.iter().cloned());
+                    if !route.rescan && route.targets.is_empty() {
+                        continue;
                     }
-                    complete = false;
-                    continue;
+                    let findings = if route.rescan {
+                        context.audit_connector(connector.as_ref(), &roots, &roots)
+                    } else {
+                        context.audit_connector(connector.as_ref(), &route.also_read, &roots)
+                    };
+                    if !findings.is_empty() {
+                        for finding in &findings {
+                            warn_containment(host, Some(agent), finding);
+                        }
+                        complete = false;
+                        continue;
+                    }
+                    let mut dropped = false;
+                    let mut visit = |conv: Conversation| -> Result<()> {
+                        // Nothing is written unless the receipted files it
+                        // was read from are still the verified bytes.
+                        if !guard.admit(&context, &log, &batch, &mut budget, &conv)? {
+                            return Ok(());
+                        }
+                        let ingested = Self::ingest_source_home_conversation(
+                            &context,
+                            &mut digests,
+                            &self.redactor,
+                            &mut self.storage,
+                            &mut self.tantivy,
+                            &mut stats,
+                            &mut changed_ids,
+                            unchanged,
+                            conv,
+                        )?;
+                        dropped |= !ingested;
+                        Ok(())
+                    };
+                    let summary = if route.rescan {
+                        connector.scan_streaming(&roots, None, &mut visit)
+                    } else {
+                        connector.scan_paths_streaming(&roots, &route.targets, &mut visit)
+                    }
+                    .context("Receipt batch failed; receipt cursor not advanced")?;
+                    stats.files_scanned += summary.conversations;
+                    if !summary.complete || dropped {
+                        complete = false;
+                    }
                 }
-                let mut dropped = false;
-                let mut visit = |conv: Conversation| -> Result<()> {
-                    let ingested = Self::ingest_source_home_conversation(
-                        &context,
-                        &mut digests,
-                        &self.redactor,
-                        &mut self.storage,
-                        &mut self.tantivy,
-                        &mut stats,
-                        &mut changed_ids,
-                        unchanged,
-                        conv,
-                    )?;
-                    dropped |= !ingested;
-                    Ok(())
-                };
-                let summary = if route.rescan {
-                    connector.scan_streaming(&roots, None, &mut visit)?
-                } else {
-                    connector.scan_paths_streaming(&roots, &route.targets, &mut visit)?
-                };
-                stats.files_scanned += summary.conversations;
-                if !summary.complete || dropped {
-                    complete = false;
+                // Files changed after their last conversation was read (or
+                // that yielded none) must still be accounted for.
+                guard.settle(&log, &batch, &mut budget)?;
+
+                if guard.replaced.is_empty() {
+                    return Ok(());
                 }
+                let replaced: Vec<String> = guard.replaced.into_iter().collect();
+                if pass >= budget.settle().max_passes {
+                    anyhow::bail!(
+                        "{} changed while its receipt batch was being indexed ({pass} passes); receipt cursor not advanced",
+                        replaced.join(", ")
+                    );
+                }
+                tracing::info!(
+                    host,
+                    pass,
+                    files = replaced.join(", "),
+                    "Verified receipt sources were replaced before indexing; verifying them again"
+                );
+                // The replacements' receipts extend this batch, and their
+                // files are verified against them before the next pass.
+                batch.extend(receipts::read_appended(receipts_path, host, &batch)?);
+                verified = verify_receipt_batch(
+                    &context,
+                    &log,
+                    &mut batch,
+                    &mut budget,
+                    &mut self.receipt_verify_hook,
+                    &mut known,
+                )?;
             }
-            Ok(())
         })();
         if let Err(error) = ingest {
             self.sync_interrupted_ingest(changed_ids)
                 .with_context(|| format!("Could not synchronize index after: {error:#}"))?;
-            return Err(error.context("Receipt batch failed; receipt cursor not advanced"));
+            return Err(error);
         }
         if std::mem::take(&mut self.receipt_crash_before_tantivy_commit) {
             anyhow::bail!("Injected crash before the receipt batch's Tantivy commit");
         }
         self.tantivy.commit()?;
 
-        report.unrouted = paths.iter().filter(|path| !routed.contains(*path)).count();
+        let mut report = ReceiptIndexReport {
+            receipts: batch.records.len(),
+            files: paths.len(),
+            unrouted: paths.iter().filter(|path| !routed.contains(*path)).count(),
+            start_offset: batch.start_offset,
+            end_offset: batch.end_offset,
+            ..Default::default()
+        };
         if !complete {
             anyhow::bail!(
                 "Receipt batch for {host} was only partly indexed; receipt cursor not advanced"
@@ -1720,8 +1777,272 @@ fn source_home_detects(context: &SourceHomeContext, connector: &dyn Connector) -
             .any(|root| root.exists())
 }
 
-fn receipts_sha256(path: &Path) -> Result<String> {
-    crate::connectors::source_home::sha256_file(path)
+type ReceiptVerifyHook = Box<dyn FnMut(receipts::VerifyHookPoint) + Send>;
+
+/// A received file whose bytes matched its latest receipt.
+struct VerifiedReceipt {
+    path: PathBuf,
+    logical_path: String,
+    sha256: String,
+    /// The file as it was when hashed; any later write or replacement
+    /// changes it.
+    identity: receipts::FileIdentity,
+    sqlite: bool,
+}
+
+/// The receipt log a batch is read from.
+struct ReceiptLog<'a> {
+    path: &'a Path,
+    host: &'a str,
+}
+
+impl ReceiptLog<'_> {
+    /// Wait, within `budget`, for a receipt for `logical_path` appended after
+    /// `batch`: the receive that changed the file has landed.
+    fn wait_for_newer(
+        &self,
+        batch: &receipts::ReceiptBatch,
+        logical_path: &str,
+        budget: &mut receipts::SettleBudget,
+    ) -> Result<bool> {
+        budget.wait_for(|| {
+            Ok(receipts::read_appended(self.path, self.host, batch)?
+                .records
+                .iter()
+                .any(|record| record.logical_path == logical_path))
+        })
+    }
+}
+
+/// Verify that every file `batch` names matches its latest receipt.
+///
+/// A file that does not match may be mid-receive: the receiver updates a
+/// file before it hashes it and appends the newer receipt. After a mismatch
+/// the batch is extended with the lines appended since (once there are
+/// any) and every file is checked against its now-latest receipt. A file
+/// still unmatched when the batch's wait budget or re-checks run out fails
+/// the batch closed. A log replaced or truncated meanwhile fails it too.
+fn verify_receipt_batch(
+    context: &SourceHomeContext,
+    log: &ReceiptLog,
+    batch: &mut receipts::ReceiptBatch,
+    budget: &mut receipts::SettleBudget,
+    hook: &mut Option<ReceiptVerifyHook>,
+    known: &mut HashMap<PathBuf, (receipts::FileIdentity, String)>,
+) -> Result<Vec<VerifiedReceipt>> {
+    let host = log.host;
+    'verify: loop {
+        if let Some(hook) = hook.as_mut() {
+            hook(receipts::VerifyHookPoint::BeforeHashing);
+        }
+        let mut verified = Vec::new();
+        for record in batch.latest_by_path() {
+            let path = context.view_path(&record.logical_path)?;
+            if let Err(error) = context.check_contained(&path) {
+                warn_containment(host, None, &error);
+                anyhow::bail!(
+                    "Receipt for {} cannot be read: {error}; receipt cursor not advanced",
+                    record.logical_path
+                );
+            }
+            let unreadable = || {
+                format!(
+                    "Receipt source {} is missing or unreadable; receipt cursor not advanced",
+                    record.logical_path
+                )
+            };
+            let current = receipts::FileIdentity::of_path(&path).with_context(unreadable)?;
+            let (actual, identity) = match known.get(&path) {
+                Some((identity, sha256)) if *identity == current => {
+                    (sha256.clone(), Some(*identity))
+                }
+                _ => {
+                    let (sha256, identity) =
+                        receipts::sha256_stable(&path).with_context(unreadable)?;
+                    if let Some(identity) = identity {
+                        known.insert(path.clone(), (identity, sha256.clone()));
+                    }
+                    (sha256, identity)
+                }
+            };
+            if let Some(identity) = identity.filter(|_| actual == record.sha256) {
+                let logical_path = context
+                    .logical_path(&path)
+                    .unwrap_or_else(|| record.logical_path.clone());
+                verified.push(VerifiedReceipt {
+                    sqlite: is_sqlite_store(&path),
+                    path,
+                    logical_path,
+                    sha256: actual,
+                    identity,
+                });
+                continue;
+            }
+
+            let changed = |why: String| {
+                anyhow::anyhow!(
+                    "{} changed since its receipt (sha256 {actual}, receipt {}){why}; receipt cursor not advanced",
+                    record.logical_path,
+                    record.sha256
+                )
+            };
+            if !budget.take_mismatch() {
+                return Err(changed(format!(
+                    " after {} re-checks against newer receipts",
+                    budget.settle().max_mismatches
+                )));
+            }
+            tracing::info!(
+                host,
+                logical_path = record.logical_path,
+                sha256 = actual,
+                receipt = record.sha256,
+                stable = identity.is_some(),
+                "Receipt source differs from its receipt; waiting for a newer receipt"
+            );
+            let mut appended = None;
+            let arrived = budget.wait_for(|| {
+                let lines = receipts::read_appended(log.path, host, batch)?;
+                let any = !lines.records.is_empty();
+                appended = Some(lines);
+                Ok(any)
+            })?;
+            if !arrived {
+                return Err(changed(format!(
+                    " and no newer receipt arrived within the {:?} wait budget",
+                    budget.settle().wait
+                )));
+            }
+            batch.extend(appended.expect("a newer line arrived"));
+            continue 'verify;
+        }
+        if let Some(hook) = hook.as_mut() {
+            hook(receipts::VerifyHookPoint::Verified);
+        }
+        return Ok(verified);
+    }
+}
+
+/// One pass's check that conversations are written only from verified bytes.
+///
+/// Before a conversation is written, every receipted file it was read from
+/// must still have the identity it had when its digest was verified:
+/// otherwise the parse may have read bytes no receipt vouches for.
+/// - A raw file replaced since is not written this pass; the batch is
+///   extended and verified again for another pass.
+/// - A SQLite store is rewritten in place by every receive, and rescanning
+///   it again would only race the next one. Its conversations are written
+///   when a newer receipt for it has been appended past the batch, which
+///   then stays queued: the next batch verifies the store against it. With
+///   no such receipt within the wait budget the batch fails closed.
+struct ReceiptGuard {
+    /// Verified files by logical path: view path, identity, SQLite.
+    files: HashMap<String, (PathBuf, receipts::FileIdentity, bool)>,
+    /// SQLite stores a newer receipt accounts for.
+    superseded: HashSet<String>,
+    /// Raw files replaced since verification.
+    replaced: std::collections::BTreeSet<String>,
+}
+
+impl ReceiptGuard {
+    fn new(verified: &[VerifiedReceipt]) -> Self {
+        Self {
+            files: verified
+                .iter()
+                .map(|file| {
+                    (
+                        file.logical_path.clone(),
+                        (file.path.clone(), file.identity, file.sqlite),
+                    )
+                })
+                .collect(),
+            superseded: HashSet::new(),
+            replaced: Default::default(),
+        }
+    }
+
+    /// Whether `conv` may be written.
+    fn admit(
+        &mut self,
+        context: &SourceHomeContext,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+        conv: &Conversation,
+    ) -> Result<bool> {
+        let mut admit = true;
+        for file in &conv.source_files {
+            let Some(logical_path) = context.logical_path(&file.path) else {
+                continue;
+            };
+            let Some((path, identity, sqlite)) = self.files.get(&logical_path) else {
+                continue;
+            };
+            if receipts::FileIdentity::of_path(path).ok() == Some(*identity)
+                || self.superseded.contains(&logical_path)
+            {
+                continue;
+            }
+            if !sqlite {
+                self.replaced.insert(logical_path);
+                admit = false;
+                continue;
+            }
+            self.store_superseded(log, batch, budget, &logical_path)?;
+        }
+        Ok(admit)
+    }
+
+    /// After parsing, check every verified file once more: a parse can
+    /// read a replaced file without yielding a conversation (an emptied
+    /// transcript), which `admit` never sees. A replaced raw file takes
+    /// another pass; a rewritten store needs a newer receipt.
+    fn settle(
+        &mut self,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+    ) -> Result<()> {
+        let changed: Vec<(String, bool)> = self
+            .files
+            .iter()
+            .filter(|(logical_path, (path, identity, _))| {
+                !self.superseded.contains(*logical_path)
+                    && receipts::FileIdentity::of_path(path).ok() != Some(*identity)
+            })
+            .map(|(logical_path, (_, _, sqlite))| (logical_path.clone(), *sqlite))
+            .collect();
+        for (logical_path, sqlite) in changed {
+            if sqlite {
+                self.store_superseded(log, batch, budget, &logical_path)?;
+            } else {
+                self.replaced.insert(logical_path);
+            }
+        }
+        Ok(())
+    }
+
+    fn store_superseded(
+        &mut self,
+        log: &ReceiptLog,
+        batch: &receipts::ReceiptBatch,
+        budget: &mut receipts::SettleBudget,
+        logical_path: &str,
+    ) -> Result<()> {
+        if !log.wait_for_newer(batch, logical_path, budget)? {
+            anyhow::bail!(
+                "{logical_path} changed since its receipt was verified and no newer receipt arrived within the {:?} wait budget; receipt cursor not advanced",
+                budget.settle().wait
+            );
+        }
+        tracing::info!(
+            host = log.host,
+            logical_path,
+            "Receipt source was received again while indexing; its newer receipt stays queued"
+        );
+        self.superseded.insert(logical_path.to_string());
+        Ok(())
+    }
 }
 
 /// Dry-run preview for `sess index --dry-run`.
