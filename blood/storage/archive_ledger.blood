@@ -1,0 +1,34 @@
+namespace sess.storage
+
+pub struct LedgerFingerprint {
+    pub relative:str,pub raw_class:str,pub first_at_ms:i64,
+}
+
+/// A separate read-only SQLite reader for the upstream-compatible ledger.
+/// It never initializes the DB or mutates the archive.
+pub struct LedgerQuery {pub host:str,pub logical_path:str,pub sha256:str}
+pub fn archived_fingerprints(path:str,q:LedgerQuery)
+    ->Vec<LedgerFingerprint> needs {Sqlite} fails {DbError} {
+    if path.is_empty() || path.len()>4096 || q.host.len()>63 || q.logical_path.len()>4096 || q.sha256.len()!=64 {fail .Shape}
+    for b in std.bytes.of_str(path).view_of(){if b==0u8{fail .Shape}}
+    let out:[u64;1]=[0u64]
+    let code=Sqlite.open(bytes_0(path),mut out,0x01010001,0)
+    if code!=0 || out[0]==0 {
+        if out[0]!=0{let _=Sqlite.close(out[0])}
+        fail .Open
+    }
+    let db=Db{raw:out[0]}
+    defer db_close(move db)
+    exec(db,"PRAGMA query_only=ON; PRAGMA busy_timeout=2000; PRAGMA trusted_schema=OFF;")?
+    let stmt=prepare(db,"SELECT physical_rel,storage_class,first_verified_at FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3 AND storage_class IN ('raw_live','raw_versioned') AND length(physical_rel)<=8192 ORDER BY CASE storage_class WHEN 'raw_live' THEN 0 ELSE 1 END,physical_rel LIMIT 4097")?
+    defer finalize(move stmt)
+    bind(stmt,1,q.host)?; bind(stmt,2,q.logical_path)?; bind(stmt,3,q.sha256)?
+    let entries:Vec<LedgerFingerprint>=[]
+    loop {
+        let step=Sqlite.step(stmt.raw)
+        if step==101{break}
+        if step!=100||entries.len()>=4096{fail .Read}
+        entries.push(LedgerFingerprint{relative:text(stmt,0)?,raw_class:text(stmt,1)?,first_at_ms:Sqlite.read_int(stmt.raw,2)})
+    }
+    move entries
+}

@@ -1,0 +1,6 @@
+Package {
+    name:"sess.archive_receive"
+    caps:[.Fs,.Random,.Clock,.Process]
+    ffi:.Some {value:Ffi{symbols:["mkdirat","renameat","linkat","unlinkat","symlinkat","ftruncate"]}}
+    deps:[Dep{name:"sess.archive",allow_ffi:true},Dep{name:"sess.storage",allow_ffi:true}]
+}

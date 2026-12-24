@@ -1,0 +1,39 @@
+namespace sess.archive_receive
+
+pub fn private_snapshot_dir(path:str)->std.os.Fd needs {std.os.Libc} fails {PromotionError} {
+    let dir=open_absolute_dir(path)?
+    errdefer std.os.close_quiet(move dir)
+    if !private_directory(dir){fail .Refused}
+    move dir
+}
+pub fn acquire_snapshot_writer(root:std.os.Fd)->std.os.Fd
+    needs {std.os.Libc,std.sys.Fs} fails {PromotionError} {
+    if !private_directory(root){fail .Refused}
+    let fd=open_regular(root,".publication.lock",std.os.O_RDWR|std.os.O_CREAT)?
+    errdefer std.os.close_quiet(move fd)
+    let snap:Option<std.sys.CStat>=try fd.fstat()
+    let stat=snap ?? {fail .Refused}
+    let owner=std.os.current_euid() ?? {fail .Refused}
+    if std.sys.stat_uid(stat)!=owner||std.sys.stat_nlink(stat)!=1||(std.sys.stat_mode(stat)&511u16)!=384u16{fail .Refused}
+    let locked:Option<()>=try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)
+    if locked.is_none(){fail .Conflict}
+    move fd
+}
+pub fn write_snapshot_leaf(root:std.os.Fd,leaf:str,data:[u8])->()
+    needs {std.os.Libc,std.sys.Random,PosixArchive} fails {PromotionError} {
+    if !private_directory(root)||data.len==0||data.len>67108864{fail .Refused}
+    if leaf!="manifest.json"&&leaf!=".publication-epoch"&&!(leaf.starts_with("snapshot-")&&leaf.ends_with(".db")){fail .Invalid}
+    overwrite(root,leaf,data)?
+}
+pub fn erase_snapshot_leaf(root:std.os.Fd,leaf:str)->()
+    needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    if !private_directory(root){fail .Refused}
+    if leaf!="manifest.json"&&!(leaf.starts_with("snapshot-")&&leaf.ends_with(".db")){fail .Invalid}
+    let candidate=name(leaf)?
+    let result=try PosixArchive.unlink_at(raw(root),candidate,0u32)
+    match result{
+        .Ok(r)=>if r!=0i32{fail .Write},
+        .Err(e)=>if e.code!=2i32{fail .Write},
+    }
+    sync(root)?
+}

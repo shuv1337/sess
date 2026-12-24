@@ -1,0 +1,238 @@
+namespace sess.cli
+
+@derive(std.Json)
+struct NativeReceipt {schema:str,host:str,logical_path:str,sha256:str,size_bytes:u64,seq:Option<i64>}
+fn receipt_sha(raw:[u8])->str {
+    let h=std.crypto.Sha256.new()
+    h.update(raw)
+    std.enc.hex_32(h.finish())
+}
+fn logical_path(s:str)->bool {
+    if !(s.starts_with("home/") || s.starts_with("ext/")) || s.len()>2048 || s.ends_with("/") {return false}
+    for part in s.split("/") {
+        if part.is_empty() || part=="." || part==".." || part.len()>255 {return false}
+        for b in std.bytes.of_str(part).view_of() {if b<32u8 || b==92u8 || b==127u8 {return false}}
+    }
+    true
+}
+fn receipt_hash(s:str)->bool {
+    if s.len()!=64 {return false}
+    for b in std.bytes.of_str(s).view_of() {if !((b>=48u8&&b<=57u8)||(b>=97u8&&b<=102u8)) {return false}}
+    true
+}
+fn receipt_index(db:sess.storage.Db,h:Home,log_path:str,extra:str,independent:bool)->() needs
+    {std.os.Libc,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,sess.redaction.Pcre,sess.provider_db.ProviderSqlite}
+    fails {CliError} {
+    if !h.archive {fail .Args}
+    let root=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+    defer std.os.DirFd.close_quiet(move root)
+    let state=sess.storage.receipt_cursor(db,h.host) catch {_=>fail .Storage}
+    let log=load(log_path,16777216u64)?
+    let bytes=log.view_of()
+    let pos:u64=0;let next:u64=0;let seq:i64=0
+    if state is .Some(s) {
+        if s.log_path!=log_path || s.offset<0 || s.offset.to_u64()>log.len() {fail .Input}
+        pos=s.offset.to_u64();next=pos;seq=s.last_seq
+        if receipt_sha(bytes[..pos])!=s.prefix_digest {fail .Input}
+    }
+    let latest=Map.new<str,NativeReceipt>()
+    let order=Vec.new<str>()
+    let lines:u64=0
+    for i in pos..log.len() {
+        if bytes[i]!=10u8 {continue}
+        if i-next>65536u64 || i==next {fail .Input}
+        let row=std.bytes.Bytes.new()
+        row.push_bytes(bytes[next..i])
+        let text=row.to_str() catch {_=>fail .Input}
+        let claim=std.json.decode<NativeReceipt>(text) catch {_=>fail .Input}
+        if claim.schema!="sess-receipt.v1" || claim.host!=h.host || !logical_path(claim.logical_path) ||
+           !receipt_hash(claim.sha256) || claim.size_bytes>67108864u64 {fail .Input}
+        if claim.seq is .Some(n) {
+            if n<=seq {fail .Input}
+            seq=n
+        }
+        let old:Option<NativeReceipt>=try latest.get(claim.logical_path)
+        if old.is_none() {order.push(claim.logical_path.clone())}
+        latest.insert(claim.logical_path.clone(),claim)
+        next=i+1
+        lines+=1
+        if lines>4096 {fail .Input}
+    }
+    if lines==0 {
+        if state.is_some() {
+            sess.discovery.validate_idle_receipt_roots(root,h.host) catch {_=>fail .Input}
+            // Detect a path replacement during this poll: the pathname
+            // must still resolve (without following links) to our open root.
+            let held=root.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Input}
+            let current=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+            defer std.os.DirFd.close_quiet(move current)
+            let observed=current.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Input}
+            if std.sys.stat_dev(held)!=std.sys.stat_dev(observed)||std.sys.stat_ino(held)!=std.sys.stat_ino(observed){fail .Input}
+        }else{
+            // First use still establishes that ordinary bounded discovery
+            // would accept the archive before reporting an empty log.
+            let _=sess.discovery.archive_inventory(root,h.host) catch {_=>fail .Input}
+        }
+        out("{\"receipts\":0,\"indexed\":0}")?;return
+    }
+    if order.len()>256 {fail .Input}
+    let routes=Map.new<str,sess.discovery.Source>()
+    let root_digest:Option<str>=if independent {
+        // Explicit partial inventory: refuse the entire batch unless every
+        // claimed path is independently ingestible. Never fall back.
+        let registry=sess.discovery.checked_receipt_file_routes(root,h.host) catch {_=>fail .Input}
+        for key in order {
+            let provider=sess.discovery.classify_receipt_file(registry,key) ?? {fail .Input}
+            routes.insert(key.clone(),sess.discovery.Source{provider,relative:key.clone(),kind:"file"})
+        }
+        .Some(registry.roots_sha256.clone())
+    }else{
+        let inv=sess.discovery.archive_inventory(root,h.host) catch {_=>fail .Input}
+        for e in inv {
+            routes.insert(e.relative.clone(),sess.discovery.Source{provider:e.provider.clone(),relative:e.relative.clone(),kind:e.kind.clone()})
+        }
+        .None
+    }
+    let extras=if extra.is_empty() {""}else{
+        let raw=load(extra,65536u64)?
+        raw.to_str() catch {_=>fail .Input}
+    }
+    let safety=hash(std.bytes.of_str(extras).view_of())
+    let red=sess.redaction.make_with_extra(extras) catch {_=>fail .Input}
+    defer sess.redaction.close(move red)
+    let records=Vec.new<sess.storage.TicketedReceiptInput>()
+    let total:u64=0;let routed:u64=0
+    let row_cap:u64=256
+    let compound_paths=Vec.new<str>()
+    let consumed=Map.new<str,bool>()
+    let db_count=Map.new<str,u64>()
+    let opened=Map.new<str,bool>()
+    let matched_groups=Map.new<str,bool>()
+    let open_legacy_families=Vec.new<str>()
+    for (_,e) in routes.entries() {
+        if e.provider=="opencode" && e.kind=="sqlite" {
+            let family=std.text.rsplit_once(e.relative,"/") catch {_=>fail .Input}
+            let old:Option<u64>=try db_count.get(family.before)
+            db_count.insert(family.before.clone(),(old??0)+1)
+        } else if e.kind=="opencode-legacy" {
+            let p=std.text.split_once(e.relative,"/session/") catch {_=>fail .Input}
+            let family=if p.before.ends_with("/storage") {p.before[..p.before.len()-8].clone()}else{p.before.clone()}
+            if !open_legacy_families.contains(family) {open_legacy_families.push(family.clone())}
+        }
+    }
+    for key in order {
+        let found:Option<NativeReceipt>=try latest.get(key)
+        let claim=found ?? {fail .Storage}
+        let owned:Option<sess.discovery.Source>=try routes.get(key)
+        let .Some(e)=owned else {fail .Input}
+        if e.kind=="cursor-compound" || e.kind=="opencode-legacy" || e.kind=="companion" {
+            compound_paths.push(key.clone())
+            routed+=1
+            continue
+        }
+        let raw=if e.kind=="sqlite" {
+            sess.discovery.read_snapshot(root,key) catch {_=>fail .Input}
+        } else if independent {sess.discovery.read_source_exact(root,key,67108864u64) catch {_=>fail .Input}} else {sess.discovery.read_source(root,key,67108864u64) catch {_=>fail .Input}}
+        if raw.len()!=claim.size_bytes || receipt_sha(raw.view_of())!=claim.sha256 {fail .Input}
+        if raw.len()>67108864u64-total {fail .Input}
+        total+=raw.len()
+        routed+=1
+        if e.kind=="archive-only" {continue}
+        if e.kind=="file" {
+            let parsed=sess.connectors.parse_checked(e.provider,key,raw.view_of()) catch {_=>fail .Input}
+            let .Some(c)=move parsed else {fail .Input}
+            let meta=sess.connectors.inspect_source(e.provider,raw.view_of()) catch {_=>fail .Input}
+            let b3=hash(raw.view_of())
+            let fp="home-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$safety:$b3"
+            let input=prepared_input(move c,fp,meta,red)?
+            let evidence=sess.storage.MigrationFileReceipt{logical_path:key.clone(),sha256:claim.sha256.clone(),blake3:b3,kind:"file"}
+            records.push(sess.storage.TicketedReceiptInput{input:move input,evidence:[move evidence]})
+        } else if e.kind=="sqlite" {
+            let sqlite=sess.provider_db.read_image_details(e.provider,key,raw.view_of(),row_cap) catch {_=>fail .Input}
+            let b3=hash(raw.view_of())
+            let family=std.text.rsplit_once(e.relative,"/") catch {_=>fail .Input}
+            let legacy=Map.new<str,sess.discovery.Source>()
+            if e.provider=="opencode" && open_legacy_families.contains(family.before) {
+                let count:Option<u64>=try db_count.get(family.before)
+                if count!=.Some(1u64) {fail .Input}
+                for (_,candidate) in routes.entries() {
+                    if candidate.kind!="opencode-legacy" {continue}
+                    let loc=std.text.split_once(candidate.relative,"/session/") catch {_=>fail .Input}
+                    let base=if loc.before.ends_with("/storage") {loc.before[..loc.before.len()-8].clone()}else{loc.before.clone()}
+                    if base!=family.before {continue}
+                    let header=sess.discovery.read_source(root,candidate.relative,16777216u64) catch {_=>fail .Input}
+                    if header.len()>67108864u64-total {fail .Input}
+                    total+=header.len()
+                    let id=sess.connectors.legacy_session_id(header.view_of()) catch {_=>fail .Input}
+                    let seen:Option<sess.discovery.Source>=try legacy.get(id)
+                    if seen.is_some() {fail .Input}
+                    legacy.insert(id,sess.discovery.Source{provider:candidate.provider.clone(),relative:candidate.relative.clone(),kind:candidate.kind.clone()})
+                }
+                opened.insert(family.before.clone(),true)
+            }
+            for item in move sqlite {
+                let related:Option<sess.discovery.Source>=try legacy.get(item.conversation.source_id)
+                if related is .Some(other) {
+                    let parsed=sess.discovery.read_composite(root,other,other.relative) catch {_=>fail .Input}
+                    let .Some(left)=move parsed else {fail .Input}
+                    let combo=merge_plain_opencode(move left,move item,key,claim.sha256,b3,raw.len())?
+                    let verified=scoped_compound_input(db,h,move combo,safety,red,latest,mut consumed,mut total,.Some(key.clone()))?
+                    let .Some(input)=move verified else {fail .Input}
+                    records.push(move input)
+                    matched_groups.insert(other.relative.clone(),true)
+                } else {
+                    let fp="home-db-v1:${sess.redaction.VERSION}:$safety:${item.metadata.fingerprint}"
+                    let input=prepared_input(move item.conversation,fp,item.metadata,red)?
+                    let evidence=sess.storage.MigrationFileReceipt{logical_path:key.clone(),sha256:claim.sha256.clone(),blake3:b3.clone(),kind:"sqlite"}
+                    records.push(sess.storage.TicketedReceiptInput{input:move input,evidence:[move evidence]})
+                }
+                if records.len()>row_cap {fail .Input}
+            }
+        } else {fail .Input}
+        if records.len()>row_cap {fail .Input}
+    }
+    if compound_paths.len()>0 {
+        let candidates=0u64
+        let stable=routes.entries()
+        stable.sort_by_key(|v|v.0.clone())
+        for (_,route) in stable {
+            let matched:Option<bool>=try matched_groups.get(route.relative)
+            if matched.is_some() {continue}
+            if !plausible_compound(root,route,compound_paths,mut total)? {continue}
+            candidates+=1
+            if candidates>256 {fail .Input}
+            if route.kind=="opencode-legacy" {
+                let p=std.text.split_once(route.relative,"/session/") catch {_=>fail .Input}
+                let family=if p.before.ends_with("/storage") {p.before[..p.before.len()-8].clone()}else{p.before.clone()}
+                let db:Option<u64>=try db_count.get(family)
+                let checked:Option<bool>=try opened.get(family)
+                if db.is_some() && checked.is_none() {fail .Input}
+            }
+            let parsed=sess.discovery.read_composite(root,route,route.relative) catch {_=>fail .Input}
+            if parsed is .Some(row) {
+                if scoped_compound_input(db,h,move row,safety,red,latest,mut consumed,mut total,.None)? is .Some(input) {
+                    records.push(move input)
+                    if records.len()>row_cap {fail .Input}
+                }
+            }
+        }
+        for path in compound_paths {
+            let was:Option<bool>=try consumed.get(path)
+            if was.is_none() {fail .Input}
+        }
+    }
+    if root_digest is .Some(expected) {
+        let observed=sess.discovery.checked_receipt_file_routes(root,h.host) catch {_=>fail .Input}
+        if observed.roots_sha256!=expected{fail .Input}
+        let held=root.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Input}
+        let current=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+        defer std.os.DirFd.close_quiet(move current)
+        let identity=current.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Input}
+        if std.sys.stat_dev(held)!=std.sys.stat_dev(identity)||std.sys.stat_ino(held)!=std.sys.stat_ino(identity){fail .Input}
+    }
+    let head=sess.storage.ReceiptCheckpoint{log_path:log_path.clone(),offset:next.to_i64(),prefix_digest:receipt_sha(bytes[..next]),last_seq:seq}
+    let touched=sess.storage.commit_receipt_batch(db,h.host,state,head,records,!extra.is_empty()) catch {_=>fail .Storage}
+    let files=order.len()
+    let old=pos
+    out("{\"receipts\":$lines,\"files\":$files,\"routed\":$routed,\"start_offset\":$old,\"end_offset\":$next,\"indexed\":$touched}")?
+}

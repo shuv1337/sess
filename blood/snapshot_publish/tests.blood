@@ -1,0 +1,77 @@
+namespace sess.snapshot_publish
+
+fn fixture(db:sess.storage.Db,host:str,scope:str,source:str,content:str)->i64 needs {sess.storage.Sqlite} fails {sess.storage.DbError} {
+    let row=sess.model.Conversation{id:source.clone(),source_id:source.clone(),source_path:"/not-exportable/inventory.jsonl",
+        agent:"codex",project:.None,cwd:.Some(scope.clone()),title:.Some("API_KEY=only-synthetic-title overview"),
+        started_at:1i64,ended_at:2i64,messages:[
+            sess.model.Message{id:"m",role:"user",content:content.clone(),timestamp:2i64}]}
+    sess.storage.upsert(db,host,"synthetic",row)?.id
+}
+fn detect(root:std.os.Fd)->Option<sess.recall.SnapshotGrant> needs {std.os.Libc,std.sys.Clock} {
+    provide {sess.recall.PinnedSnapshotFiles(root)} {sess.recall.SnapshotAuthority.grant()}
+}
+test "publisher rebuilds a redacted detached database with stable ID, exact scope, a fresh generation and revocation" {
+    provide {std.os.Libc,std.sys.SystemFs,std.sys.Random.Live,std.sys.Clock.Live,sess.archive_receive.PosixArchive,
+        sess.storage.Sqlite,sess.storage.SnapshotExport,sess.storage.SnapshotSqlite,sess.redaction.Pcre} {
+        let tmp=std.r#test.TempDir.new_in(if std.os.linux(){"/tmp"}else{"/private/tmp"},"sess-publish")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=sess.archive_receive.private_snapshot_dir(tmp.path())?
+        defer std.os.close_quiet(move root)
+        let idx=tmp.join("source.sqlite")?
+        let local=sess.storage.db_open(idx)?
+        let target:i64={
+            defer sess.storage.db_close(move local)
+            let _=fixture(local,"other","/project/main","external","PRIVATE_OTHER_HOST hidden unique")?
+            let _=fixture(local,"test","/project/else","elsewhere","PRIVATE_OTHER_PROJECT hidden unique")?
+            fixture(local,"test","/project/main","included","bearer sk-fixturetoken012345678901234567890 radishes")?
+        }
+        assert target>=3i64
+        let q=PublishSpec{host:"test",project:.Some("/project/main"),index_path:idx.clone(),ttl_seconds:120u64}
+        let first=publish(root,q)?
+        assert first.sessions==1&&first.messages==1
+        let initial=detect(root) ?? {assert false;return}
+        provide {sess.recall.BoundSnapshotFiles(root,sess.recall.SnapshotScope{host:"test",project:.Some("/project/main")})} {
+            let d=sess.recall.SnapshotAuthority.detached_bytes(initial.revision) ?? {assert false;return}
+            assert std.enc.hex_32(std.crypto.sha256(d.view_of()))==initial.expected_sha256
+            let inspected=std.bytes.Bytes.new()
+            inspected.push_bytes(d.view_of())
+            let scanned=inspected.into_str_lossy()
+            assert !scanned.contains("PRIVATE_OTHER")&&!scanned.contains("fixturetoken")&&
+                !scanned.contains("only-synthetic-title")&&!scanned.contains("not-exportable")
+            let v=std.bytes.of_str("{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"view\",\"request\":{\"corpus\":\"central\",\"projectPath\":\"/project/main\",\"conversationId\":\"central:$target\"}}")
+            let page=sess.recall.serve_detached_rpc(v.view_of(),0i64)
+            assert page.code==0u8&&page.body.contains("radishes")&&page.body.contains("***")
+        }
+        provide {sess.recall.BoundSnapshotFiles(root,sess.recall.SnapshotScope{host:"test",project:.Some("/project/else")})} {
+            assert sess.recall.SnapshotAuthority.grant().is_none()
+        }
+        let second=publish(root,q)?
+        assert second.generation!=first.generation
+        let next=detect(root) ?? {assert false;return}
+        assert next.revision!=initial.revision
+        provide {sess.recall.PinnedSnapshotFiles(root)} {
+            assert !sess.recall.SnapshotAuthority.still_authorized(initial.revision,initial.expected_sha256)
+            assert sess.recall.SnapshotAuthority.detached_bytes(initial.revision).is_none()
+        }
+        let pending=supersede(root)?
+        revoke(root)?
+        assert !still_current(root,pending)&&detect(root).is_none()
+        assert (try finalize_publish(root,q,pending,b"stale",second.expires_wall_ms,1,1)) is .Err(.Cancelled)
+    }
+}
+
+test "expired grant and normal SSH writes fail closed without reaching snapshot data" {
+    provide {std.os.Libc,std.sys.SystemFs,std.sys.Random.Live,std.sys.Clock.Live,sess.archive_receive.PosixArchive} {
+        let tmp=std.r#test.TempDir.new_in(if std.os.linux(){"/tmp"}else{"/private/tmp"},"sess-expiry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=sess.archive_receive.private_snapshot_dir(tmp.path())?
+        defer std.os.close_quiet(move root)
+        let body=std.json.encode(sess.recall.DetachedManifest{schema:"sess-redacted-snapshot.v1",
+            snapshot_sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            host:"test",project_path:.None,redactor_version:sess.redaction.VERSION,completed:true,expires_wall_ms:1i64})
+        put(root,"manifest.json",std.bytes.of_str(body).view_of())?
+        assert detect(root).is_none()
+        revoke(root)?
+        assert detect(root).is_none()
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name:"sess.minilm", caps:[.Fs], deps:[],
+    ffi:.Some{value:Ffi{
+        symbols:["dlopen","dlsym","dlclose","mmap","munmap","memcmp","memcpy","calloc","free","ffi_prep_cif","ffi_call"],
+        macos:Link{libs:["ffi"]},linux:Link{libs:["ffi","dl"]}
+    }}
+}

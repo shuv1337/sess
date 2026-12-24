@@ -1,0 +1,133 @@
+namespace sess.recall
+
+/// All authority originates from the trusted SSH/HTTP endpoint configuration.
+/// It cannot be constructed from the app's RPC JSON or a claimed sender host.
+pub struct SnapshotGrant {
+    pub revision:str,
+    pub expected_sha256:str,
+    pub host:str,
+    pub project_path:Option<str>,
+    pub redaction_policy:str,
+    pub completed:bool,
+    pub expires_ms:u64,
+}
+pub service SnapshotAuthority {
+    fn grant()->Option<SnapshotGrant>;
+    fn detached_bytes(revision:str)->Option<std.bytes.Bytes>;
+    fn still_authorized(revision:str,digest:str)->bool;
+}
+
+fn remote_scope(requested:Option<str>,grant:Option<str>)->bool {
+    if grant.is_none(){return true}
+    requested==grant
+}
+fn scrubbed(detector:sess.redaction.Redactor,t:str)->str needs {sess.redaction.Pcre} fails {RecallError} {
+    let result=try sess.redaction.scrub(detector,t)
+    let .Ok(clean)=result else{fail .Unavailable}
+    clean.text.clone()
+}
+fn search_snapshot(db:sess.storage.Db,request:SearchRequest,grant:SnapshotGrant,r:sess.redaction.Redactor)
+    ->Reply needs {sess.storage.Sqlite,sess.redaction.Pcre,std.sys.Clock} fails {RecallError} {
+    if request.hybrid||request.no_group {fail .Unsupported}
+    if request.host.is_some()&&request.host!=.Some(grant.host.clone()) {fail .NotFound}
+    if !remote_scope(request.project_path,grant.project_path){fail .NotFound}
+    let start=std.sys.Clock.now()
+    let result=try sess.storage.query(db,sess.storage.Filter {query:request.query.clone(),host:.Some(grant.host.clone()),
+        agent:request.agent.clone(),workspace:request.project_path.clone(),since:request.since,until:request.until,
+        offset:request.offset.to_i64(),limit:request.limit.to_i64(),relevance:true})
+    let .Ok(hits)=result else{fail .Invalid}
+    let w=std.json.Writer.new()
+    w.begin_object();w.field_str("corpus","central")
+    w.field_str("query",scrubbed(r,request.query)?);w.field_i64("totalHits",hits.total)
+    w.field_u64("queryTimeMs",(std.sys.Clock.now()-start)/1000000u64);w.field_bool("truncated",false)
+    w.key("results");w.begin_array()
+    for h in hits.hits {
+        if h.host!=grant.host{fail .Unavailable}
+        w.begin_object()
+        w.field_str("conversationId","central:${h.id}")
+        w.field_str("host",scrubbed(r,h.host)?)
+        w.field_str("agent",scrubbed(r,h.agent)?)
+        w.field("title",optional(scrubbed(r,h.title)?))
+        w.field("workspace",optional(scrubbed(r,h.workspace)?))
+        w.field_i64("startedAt",h.started);w.field_i64("score",h.match_count)
+        // SQLite clips snippets before this layer. Do not export a partial
+        // token that no longer has enough context for defensive screening.
+        w.field_str("snippet","")
+        w.key("providerLinks");w.begin_array();w.end_array()
+        w.end_object()
+    }
+    w.end_array();w.end_object()
+    counted(move w)
+}
+fn view_snapshot(db:sess.storage.Db,request:ViewRequest,grant:SnapshotGrant,r:sess.redaction.Redactor)
+    ->Reply needs {sess.storage.Sqlite,sess.redaction.Pcre} fails {RecallError} {
+    if request.corpus!=.Central||!remote_scope(request.project_path,grant.project_path){fail .NotFound}
+    // Request whole messages and scrub before applying an output budget. A
+    // source that already clipped a message is unavailable for remote view.
+    let result=try sess.storage.recall_page_for_host(db,request.id,.Some(grant.host.clone()),request.project_path,
+        request.offset.to_i64(),request.limit.to_i64(),500000u64)
+    let .Ok(got)=result else{fail .Unavailable}
+    let p=got ?? {fail .NotFound}
+    if p.host!=grant.host||p.payload_clipped{fail .Unavailable}
+    let w=std.json.Writer.new()
+    w.begin_object();w.field_str("corpus","central");w.field_str("conversationId","central:${request.id}")
+    w.field_str("host",scrubbed(r,p.host)?);w.field_str("agent",scrubbed(r,p.agent)?)
+    w.field("title",optional(scrubbed(r,p.title)?));w.field("workspace",optional(scrubbed(r,p.workspace)?))
+    w.field_i64("startedAt",p.started);w.field_i64("totalMessages",p.total)
+    w.field_u64("offset",request.offset);w.field_u64("limit",request.limit)
+    w.key("providerLinks");w.begin_array();w.end_array()
+    w.key("messages");w.begin_array()
+    let chars:u64=0
+    let emitted:u64=0
+    let clipped=false
+    for m in p.messages {
+        let body=scrubbed(r,m.content)?
+        let raw=std.bytes.of_str(body)
+        let boundary:u64=0
+        for b in raw.view_of() {
+            if (b&192u8)!=128u8{
+                if chars>=request.max_chars {clipped=true;break}
+                chars+=1
+            }
+            boundary+=1
+        }
+        if boundary==0&&clipped {break}
+        w.begin_object();w.field_i64("index",m.index);w.field_str("role",scrubbed(r,m.role)?)
+        w.field_i64("createdAt",m.timestamp);w.field_str("text",body[..boundary]);w.end_object()
+        emitted+=1
+        if clipped{break}
+    }
+    w.end_array();w.field_bool("hasMore",p.total.to_u64()>request.offset+emitted||clipped)
+    w.field_bool("truncated",clipped);w.end_object()
+    counted(move w)
+}
+pub fn serve_detached_rpc(input:[u8],wall_ms:i64)->Reply needs {
+    SnapshotAuthority,sess.storage.Sqlite,sess.storage.SnapshotSqlite,sess.redaction.Pcre,std.sys.Clock
+} {
+    let g=SnapshotAuthority.grant() ?? {return failed(.Unavailable)}
+    if !g.completed||g.revision.is_empty()||!sess.model.valid_host(g.host)||
+        g.redaction_policy!=sess.redaction.VERSION||!sess.archive.valid_digest(g.expected_sha256)||
+        std.sys.Clock.now()/1000000u64>=g.expires_ms {return failed(.Unavailable)}
+    let decoded:Option<Request>=try decode_rpc(input,wall_ms)
+    let request=decoded ?? {return failed(.Invalid)}
+    if request is .Verify(_) {return failed(.Unsupported)}
+    let raw=SnapshotAuthority.detached_bytes(g.revision) ?? {return failed(.Unavailable)}
+    if raw.len()>67108864||std.enc.hex_32(std.crypto.sha256(raw.view_of()))!=g.expected_sha256||
+        !SnapshotAuthority.still_authorized(g.revision,g.expected_sha256){return failed(.Unavailable)}
+    let pending=try sess.storage.open_readonly_snapshot(raw.view_of())
+    let .Ok(db)=move pending else{return failed(.Unavailable)}
+    defer sess.storage.db_close(move db)
+    let detector=try sess.redaction.make()
+    let .Ok(redactor)=move detector else{return failed(.Unavailable)}
+    defer sess.redaction.close(move redactor)
+    let result:Result<Reply,RecallError>=match request {
+        .Search(req)=>try search_snapshot(db,req,g,redactor),
+        .View(req)=>try view_snapshot(db,req,g,redactor),
+        .Verify(_)=>.Err(RecallError.Unsupported),
+    }
+    // A concurrent authorization revocation cancels output even when all
+    // native DB/redaction primitives previously succeeded.
+    if std.sys.Clock.now()/1000000u64>=g.expires_ms ||
+       !SnapshotAuthority.still_authorized(g.revision,g.expected_sha256) {return failed(.Unavailable)}
+    match result {.Ok(reply)=>move reply,.Err(reason)=>failed(reason)}
+}

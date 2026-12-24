@@ -1,0 +1,99 @@
+namespace sess.recall
+
+@derive(std.Json)
+pub struct DetachedManifest {
+    pub schema:str,pub snapshot_sha256:str,pub host:str,pub project_path:Option<str>,
+    pub redactor_version:str,pub completed:bool,pub expires_wall_ms:i64,pub generation:Option<str>=.None,
+}
+pub fn snapshot_name(generation:str)->Option<str> {
+    if generation.len()!=36 {return .None}
+    for i in 0u64..36u64 {
+        let c=generation.byte(i)
+        if i==8||i==13||i==18||i==23 {if c!=45u8{return .None}}
+        else if (c<48u8||c>57u8)&&(c<97u8||c>102u8){return .None}
+    }
+    .Some("snapshot-$generation.db")
+}
+pub fn valid_snapshot_scope(p:str)->bool {
+    if p.len()<2||p.len()>4096||!p.starts_with("/")||p.ends_with("/"){return false}
+    let parts=p.split("/")
+    for i in 1u64..parts.len(){
+        let u=parts[i]
+        if u.is_empty()||u=="."||u==".."{return false}
+        for c in std.bytes.of_str(u).view_of(){if c<32u8||c==127u8||c==92u8{return false}}
+    }
+    true
+}
+struct FileGrant {pub data:DetachedManifest,pub full_revision:str}
+fn peek_grant(root:std.os.Fd)->Option<FileGrant> needs {std.os.Libc} {
+    let raw:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,"manifest.json",8192)
+    let data=raw ?? {return .None}
+    let d:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(data.view_of(),std.json.ParseOptions{max_depth:4,surrogates:.Reject})
+    let doc=d ?? {return .None}
+    let node=doc.root()
+    if !node.is_object(){return .None}
+    let seen:Vec<str>=[]
+    let fields=node.fields()
+    while fields.next(node) is .Some(f){
+        let k=f.key_str()
+        if seen.contains(k){return .None}
+        if !(k=="schema"||k=="snapshot_sha256"||k=="host"||k=="project_path"||k=="redactor_version"||
+            k=="completed"||k=="expires_wall_ms"||k=="generation"){return .None}
+        seen.push(k.clone())
+    }
+    let proof:Option<DetachedManifest>=try std.json.decode_bytes<DetachedManifest>(data.view_of())
+    let m=proof ?? {return .None}
+    if m.schema!="sess-redacted-snapshot.v1"||!m.completed||!sess.archive.valid_digest(m.snapshot_sha256)||
+        !sess.model.valid_host(m.host)||m.redactor_version!=sess.redaction.VERSION {return .None}
+    if m.generation is .Some(g){if snapshot_name(g).is_none(){return .None}}
+    if m.project_path is .Some(p){if !valid_snapshot_scope(p){return .None}}
+    .Some(FileGrant{data:move m,full_revision:std.enc.hex_32(std.crypto.sha256(data.view_of()))})
+}
+/// Caller configures a private owner-only snapshot directory out of band via
+/// an authenticated forced-command/service binding. The request cannot choose
+/// either filename, root or redaction policy. Full manifest hash is the grant
+/// revision, so even a policy-only rotation revokes the current response.
+pub struct SnapshotScope {pub host:str,pub project:Option<str>}
+fn authorized(root:std.os.Fd,scope:Option<SnapshotScope>)->Option<FileGrant> needs {std.os.Libc} {
+    let item=peek_grant(root) ?? {return .None}
+    if scope is .Some(bound) {
+        if bound.host!=item.data.host||bound.project!=item.data.project_path{return .None}
+    }
+    .Some(move item)
+}
+fn grant_file(root:std.os.Fd,scope:Option<SnapshotScope>)->Option<SnapshotGrant>
+    needs {std.os.Libc,std.sys.Clock} {
+    let item=authorized(root,scope) ?? {return .None}
+    let now=std.sys.Clock.wall().ns/1000000i64
+    if now<=0||item.data.expires_wall_ms<=now{return .None}
+    let left=(item.data.expires_wall_ms-now).to_u64()
+    if left>86400000u64{return .None}
+    let local=std.sys.Clock.now()/1000000u64
+    .Some(SnapshotGrant{revision:item.full_revision.clone(),expected_sha256:item.data.snapshot_sha256.clone(),
+        host:item.data.host.clone(),project_path:item.data.project_path.clone(),redaction_policy:item.data.redactor_version.clone(),
+        completed:true,expires_ms:local+left})
+}
+fn read_file(root:std.os.Fd,scope:Option<SnapshotScope>,revision:str)->Option<std.bytes.Bytes>
+    needs {std.os.Libc,std.sys.Clock} {
+    let current=authorized(root,scope) ?? {return .None}
+    if current.full_revision!=revision||current.data.expires_wall_ms<=std.sys.Clock.wall().ns/1000000i64{return .None}
+    let leaf=if current.data.generation is .Some(gen){snapshot_name(gen) ?? {return .None}}else{"snapshot.db"}
+    let raw:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,leaf,67108864)
+    raw
+}
+fn check_file(root:std.os.Fd,scope:Option<SnapshotScope>,revision:str,digest:str)->bool
+    needs {std.os.Libc,std.sys.Clock} {
+    let current=authorized(root,scope) ?? {return false}
+    current.full_revision==revision&&current.data.snapshot_sha256==digest&&
+        current.data.expires_wall_ms>std.sys.Clock.wall().ns/1000000i64
+}
+pub layer PinnedSnapshotFiles(root:std.os.Fd):SnapshotAuthority needs {std.os.Libc,std.sys.Clock} {
+    fn grant()->Option<SnapshotGrant>{grant_file(root,.None)}
+    fn detached_bytes(revision:str)->Option<std.bytes.Bytes>{read_file(root,.None,revision)}
+    fn still_authorized(revision:str,digest:str)->bool{check_file(root,.None,revision,digest)}
+}
+pub layer BoundSnapshotFiles(root:std.os.Fd,move scope:SnapshotScope):SnapshotAuthority needs {std.os.Libc,std.sys.Clock} {
+    fn grant()->Option<SnapshotGrant>{grant_file(root,.Some(scope.clone()))}
+    fn detached_bytes(revision:str)->Option<std.bytes.Bytes>{read_file(root,.Some(scope.clone()),revision)}
+    fn still_authorized(revision:str,digest:str)->bool{check_file(root,.Some(scope.clone()),revision,digest)}
+}

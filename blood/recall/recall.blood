@@ -1,0 +1,163 @@
+namespace sess.recall
+
+pub const MAX_INPUT:u64=16384
+pub const MAX_OUTPUT:u64=1048576
+@derive(Copy,Eq)
+pub enum RecallError { Invalid, Unsupported, Unavailable, NotFound, Oversized }
+
+@derive(Copy,Eq)
+pub enum RecallOp { Search, View, Verify }
+@derive(Copy,Eq)
+pub enum Corpus { Local, Central }
+pub struct SearchRequest {
+    pub query:str,pub host:Option<str>,pub agent:Option<str>,pub project_path:Option<str>,
+    pub since:i64,pub until:i64,pub limit:u64,pub offset:u64,
+    pub hybrid:bool,pub no_group:bool,
+}
+pub struct ViewRequest {
+    pub corpus:Corpus,pub id:i64,pub project_path:Option<str>,pub offset:u64,pub limit:u64,pub max_chars:u64,
+}
+pub enum Request { Search(SearchRequest),View(ViewRequest),Verify(sess.archive.VerifyInput) }
+
+fn permitted_key(n:std.json.DocNode,allowed:[str])->() fails {RecallError} {
+    if !n.is_object() || n.len()>allowed.len {fail .Invalid}
+    let it=n.fields()
+    let seen:Vec<str>=[]
+    while it.next(n) is .Some(f) {
+        let name=f.key_str()
+        let ok=for good in allowed {if name==good {break true}} else {false}
+        if !ok||seen.contains(name){fail .Invalid}
+        seen.push(name.clone())
+    }
+}
+fn text(n:std.json.DocNode,key:str)->Option<str> fails {RecallError} {
+    let .Some(node)=n.get(key) else {return .None}
+    if node.is_null(){return .None}
+    let .Some(value)=node.as_str() else {fail .Invalid}
+    for b in std.bytes.of_str(value).view_of(){if b==0u8{fail .Invalid}}
+    .Some(value.clone())
+}
+fn string(n:std.json.DocNode,key:str)->str fails {RecallError} {
+    let value=text(n,key)?
+    value ?? {fail .Invalid}
+}
+fn number(n:std.json.DocNode,key:str,low:u64,high:u64,fallback:u64)->u64 fails {RecallError} {
+    let .Some(node)=n.get(key) else {return fallback}
+    if node.is_null(){return fallback}
+    let .Some(v)=node.as_u64() else {fail .Invalid}
+    if v<low||v>high {fail .Invalid}
+    v
+}
+fn flag(n:std.json.DocNode,key:str)->bool fails {RecallError} {
+    let .Some(node)=n.get(key) else {return false}
+    if node.is_null(){return false}
+    node.as_bool() ?? {fail .Invalid}
+}
+fn scoped(n:std.json.DocNode)->Option<str> fails {RecallError} {
+    let mode=text(n,"scope")? ?? "project"
+    let offered=text(n,"projectPath")?
+    if mode=="all" {return .None}
+    if mode!="project" {fail .Invalid}
+    let p=offered ?? {fail .Invalid}
+    if p.len()<2 || p.len()>4096 || !p.starts_with("/") || p.ends_with("/") {fail .Invalid}
+    let parts=p.split("/")
+    for i in 1u64..parts.len() {
+        let s=parts[i]
+        if s.is_empty() || s=="."||s==".." {fail .Invalid}
+        for b in std.bytes.of_str(s).view_of(){if b<32u8||b==127u8||b==92u8{fail .Invalid}}
+    }
+    .Some(p.clone())
+}
+fn uint_string(v:str)->u64 fails {RecallError} {
+    if v.is_empty()||v.len()>18 {fail .Invalid}
+    let n:u64=0
+    for c in std.bytes.of_str(v).view_of() {
+        if c<48u8||c>57u8{fail .Invalid}
+        n=n*10+(c-48u8).to_u64()
+    }
+    n
+}
+fn temporal(value:Option<str>,now:i64,upper:bool)->i64 fails {RecallError} {
+    let msday:i64=86400000i64
+    let .Some(v)=value else {return if upper {std.i64.MAX} else {std.i64.MIN}}
+    if v=="today" {
+        let start=(now/msday)*msday
+        return if upper {start+msday-1} else {start}
+    }
+    if v.ends_with("d") && v.len()>1 {
+        let days=uint_string(v[..v.len()-1])?
+        if days>36500 {fail .Invalid}
+        return now-days.to_i64()*msday
+    }
+    if v.len()==10 {
+        let day:Option<std.time.Date>=try std.time.parse_date(v)
+        let d=day ?? {fail .Invalid}
+        let base=std.time.days_from_civil(d)*msday
+        return if upper {base+msday-1} else {base}
+    }
+    let result:Option<std.time.Timestamp>=try std.time.parse_rfc3339(v)
+    let t=result ?? {fail .Invalid}
+    t.ns/1000000i64
+}
+fn parse_node(n:std.json.DocNode,op:RecallOp,now_ms:i64)->Request fails {RecallError} {
+    if !n.is_object(){fail .Invalid}
+    match op {
+        .Search=>{
+            permitted_key(n,["query","host","agent","projectPath","scope","since","until","limit","offset","mode","noGroup"])?
+            let q=string(n,"query")?
+            if q.is_empty()||q.trim().is_empty()||q.len()>1024{fail .Invalid}
+            let host=text(n,"host")?
+            if host is .Some(h) && !sess.model.valid_host(h){fail .Invalid}
+            let agent=text(n,"agent")?
+            if agent is .Some(a) && !sess.model.known_agent(a){fail .Invalid}
+            let mode=text(n,"mode")? ?? "lexical"
+            if mode!="lexical"&&mode!="hybrid"{fail .Invalid}
+            let since=temporal(text(n,"since")?,now_ms,false)?
+            let until=temporal(text(n,"until")?,now_ms,true)?
+            if since>until{fail .Invalid}
+            .Search(SearchRequest{query:move q,host:move host,agent:move agent,project_path:scoped(n)?,
+                since,until,limit:number(n,"limit",1,20,20)?,offset:number(n,"offset",0,1000,0)?,
+                hybrid:mode=="hybrid",no_group:flag(n,"noGroup")?})
+        },
+        .View=>{
+            permitted_key(n,["corpus","conversationId","projectPath","scope","offset","limit","maxChars"])?
+            let kind=string(n,"corpus")?
+            let prefix:[str;2]=["local:","central:"]
+            let corpus=match kind{"local"=>Corpus.Local,"central"=>Corpus.Central,_=>{fail .Invalid}}
+            let offset=if corpus==.Local {prefix[0]}else{prefix[1]}
+            let identifier=string(n,"conversationId")?
+            if !identifier.starts_with(offset){fail .Invalid}
+            let id=uint_string(identifier[offset.len()..])?.to_i64()
+            if id<=0{fail .Invalid}
+            .View(ViewRequest{corpus,id,project_path:scoped(n)?,offset:number(n,"offset",0,1000000,0)?,
+                limit:number(n,"limit",1,50,50)?,max_chars:number(n,"maxChars",1,500000,65536)?})
+        },
+        .Verify=>{
+            if n.raw_bytes().len>4096{fail .Invalid}
+            permitted_key(n,["host","logicalPath","sha256"])?
+            let host=string(n,"host")?
+            let path=string(n,"logicalPath")?
+            let hash=string(n,"sha256")?
+            if !sess.archive.valid_host(host)||!sess.archive.valid_rel(path)||!sess.archive.valid_digest(hash){fail .Invalid}
+            .Verify(sess.archive.VerifyInput{host:move host,logical_path:move path,sha256:move hash})
+        },
+    }
+}
+fn doc(data:[u8])->std.json.Doc fails {RecallError} {
+    if data.len==0||data.len>MAX_INPUT{fail .Invalid}
+    let valid:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(data,std.json.ParseOptions{max_depth:12,surrogates:.Reject})
+    valid ?? {fail .Invalid}
+}
+pub fn decode_json(op:RecallOp,data:[u8],now_ms:i64)->Request fails {RecallError} {
+    let d=doc(data)?
+    parse_node(d.root(),op,now_ms)?
+}
+pub fn decode_rpc(data:[u8],now_ms:i64)->Request fails {RecallError} {
+    let d=doc(data)?
+    let n=d.root()
+    permitted_key(n,["schema","op","request"])?
+    if string(n,"schema")?!="sess-recall-rpc.v1" {fail .Invalid}
+    let op=match string(n,"op")? {"search"=>RecallOp.Search,"view"=>RecallOp.View,"verify"=>RecallOp.Verify,_=>{fail .Invalid}}
+    let payload=n.get("request") ?? {fail .Invalid}
+    parse_node(payload,op,now_ms)?
+}

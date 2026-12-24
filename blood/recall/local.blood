@@ -1,0 +1,109 @@
+namespace sess.recall
+
+pub struct Reply{pub code:u8,pub body:str}
+fn failed(e:RecallError)->Reply {
+    let code=match e {
+        .Invalid=>"invalid_request",.Unsupported=>"unsupported",.Unavailable=>"unavailable",
+        .NotFound=>"not_found",.Oversized=>"response_too_large",
+    }
+    let message=match e {
+        .Invalid=>"Invalid recall request",.Unsupported=>"This operation is not available on the native local corpus",
+        .Unavailable=>"The native local corpus is not available",.NotFound=>"Conversation not found in the selected scope",
+        .Oversized=>"Response exceeds the size limit",
+    }
+    Reply{code:1u8,body:"{\"error\":{\"code\":\"$code\",\"message\":\"$message\"}}"}
+}
+fn counted(move write:std.json.Writer)->Reply {
+    if write.len()>MAX_OUTPUT{return failed(.Oversized)}
+    Reply{code:0u8,body:write.finish()}
+}
+fn optional(x:str)->Option<str> {if x.is_empty(){.None}else{.Some(x.clone())}}
+fn local_search(db:sess.storage.Db,r:SearchRequest)->Reply needs {sess.storage.Sqlite,std.sys.Clock} {
+    if r.hybrid||r.no_group{return failed(.Unsupported)}
+    let start=std.sys.Clock.now()
+    let found=try sess.storage.query(db,sess.storage.Filter{query:r.query.clone(),host:r.host.clone(),agent:r.agent.clone(),workspace:r.project_path.clone(),
+        since:r.since,until:r.until,offset:r.offset.to_i64(),limit:r.limit.to_i64(),relevance:true})
+    let .Ok(res)=found else{return failed(.Invalid)}
+    let w=std.json.Writer.new()
+    w.begin_object()
+    w.field_str("corpus","local")
+    w.field_str("query",r.query)
+    w.field_i64("totalHits",res.total)
+    w.field_u64("queryTimeMs",(std.sys.Clock.now()-start)/1000000u64)
+    w.field_bool("truncated",false)
+    w.key("results")
+    w.begin_array()
+    for entry in res.hits {
+        w.begin_object()
+        w.field_str("conversationId","local:${entry.id}")
+        w.field_str("host",entry.host)
+        w.field_str("agent",entry.agent)
+        w.field("title",optional(entry.title))
+        w.field("workspace",optional(entry.workspace))
+        w.field_i64("startedAt",entry.started)
+        // A descriptive lexical count, not the upstream Tantivy/semantic score.
+        w.field_i64("score",entry.match_count)
+        w.field_str("snippet",entry.snippet)
+        w.key("providerLinks");w.begin_array();w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    counted(move w)
+}
+fn local_view(db:sess.storage.Db,r:ViewRequest)->Reply needs {sess.storage.Sqlite} {
+    if r.corpus!=.Local{return failed(.Unsupported)}
+    let page=try sess.storage.recall_page(db,r.id,r.project_path,r.offset.to_i64(),r.limit.to_i64(),r.max_chars)
+    let .Ok(value)=page else{return failed(.Unavailable)}
+    let .Some(p)=value else{return failed(.NotFound)}
+    let w=std.json.Writer.new()
+    w.begin_object()
+    w.field_str("corpus","local")
+    w.field_str("conversationId","local:${r.id}")
+    w.field_str("host",p.host)
+    w.field_str("agent",p.agent)
+    w.field("title",optional(p.title))
+    w.field("workspace",optional(p.workspace))
+    w.field_i64("startedAt",p.started)
+    w.field_i64("totalMessages",p.total)
+    w.field_u64("offset",r.offset)
+    w.field_u64("limit",r.limit)
+    w.field_bool("hasMore",p.total.to_u64()>r.offset+p.messages.len())
+    w.field_bool("truncated",p.payload_clipped)
+    w.key("providerLinks");w.begin_array();w.end_array()
+    w.key("messages");w.begin_array()
+    for m in p.messages {
+        w.begin_object()
+        w.field_i64("index",m.index)
+        w.field_str("role",m.role)
+        w.field_i64("createdAt",m.timestamp)
+        w.field_str("text",m.content)
+        w.end_object()
+    }
+    w.end_array();w.end_object()
+    counted(move w)
+}
+
+fn local(db_path:str,r:Request)->Reply needs {sess.storage.Sqlite,std.sys.Clock} {
+    if r is .Verify(_) {return failed(.Unsupported)}
+    let source=try sess.storage.recall_open(db_path)
+    let .Ok(db)=move source else{return failed(.Unavailable)}
+    defer sess.storage.db_close(move db)
+    match r {
+        .Search(req)=>local_search(db,req),
+        .View(req)=>local_view(db,req),
+        .Verify(_)=>failed(.Unsupported),
+    }
+}
+/// Direct local use only; this reads the local unredacted native database and
+/// must not be exposed via a hub SSH forced-command or remote web route.
+pub fn run_local_json(db_path:str,op:RecallOp,data:[u8],wall_ms:i64)->Reply needs {sess.storage.Sqlite,std.sys.Clock} {
+    let parsed=try decode_json(op,data,wall_ms)
+    if parsed is .Ok(req){return local(db_path,req)}
+    failed(.Invalid)
+}
+pub fn run_local_rpc(db_path:str,data:[u8],wall_ms:i64)->Reply needs {sess.storage.Sqlite,std.sys.Clock} {
+    let parsed=try decode_rpc(data,wall_ms)
+    if parsed is .Ok(req){return local(db_path,req)}
+    failed(.Invalid)
+}

@@ -1,0 +1,334 @@
+namespace sess.archive_receive
+
+pub const LEGACY_ENTRY_CAP:u64=4096
+const TREE_BYTE_CAP:u64=268435456
+pub struct StagedFile {pub path:str,pub bytes:u64,pub metadata:bool}
+
+/// An absolute directory opened component-by-component without symlinks.
+/// Exposed to a command entrypoint, not to untrusted remote request fields.
+pub fn open_absolute_dir(path:str)->std.os.Fd needs {std.os.Libc} fails {PromotionError} {
+    if !path.starts_with("/")||path.len()<2||path.len()>4096{fail .Invalid}
+    let root0:Option<std.os.Fd>=try std.os.open("/",std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)
+    let .Some(root)=move root0 else {fail .Read}
+    defer std.os.close_quiet(move root)
+    let pieces=path.split("/")
+    walk_existing(root,pieces,1u64)?
+}
+fn walk_existing(parent:std.os.Fd,parts:[str],i:u64)->std.os.Fd needs {std.os.Libc} fails {PromotionError} {
+    if i>=parts.len||i>64{fail .Invalid}
+    let _=name(parts[i])?
+    let loaded:Option<std.os.Fd>=try std.os.openat(parent,parts[i],std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow()|std.os.O_NONBLOCK,0u32)
+    let .Some(fd)=move loaded else {fail .Read}
+    errdefer std.os.close_quiet(move fd)
+    if filetype(fd)?!=DIR{fail .Refused}
+    if i+1==parts.len {return move fd}
+    let child=walk_existing(fd,parts,i+1)?
+    std.os.close_quiet(move fd)
+    move child
+}
+
+pub fn private_directory(fd:std.os.Fd)->bool needs {std.os.Libc} {
+    let outcome:Option<std.sys.CStat>=try fd.fstat()
+    let m=outcome ?? {return false}
+    let uid=std.os.current_euid() ?? {return false}
+    std.sys.stat_mode(m)==16832u16&&std.sys.stat_uid(m)==uid
+}
+
+fn current_limit(path:str,relative:str)->u64 needs {std.sys.Fs} fails {PromotionError} {
+    let status:Option<std.sys.Stat>=try std.sys.Fs.stat(path)
+    let m=status ?? {fail .Read}
+    if m.kind!=.File||m.len>MAX_BODY{fail .Read}
+    if relative==".sess-meta/roots.json"&&m.len>65536{fail .Read}
+    m.len
+}
+fn acceptable_dir(p:str)->bool {
+    p=="home"||p=="ext"||p==".sess-meta"||sess.archive.valid_rel("$p/x")
+}
+fn collect(stage:str,relative:str,mut result:Vec<StagedFile>,mut seen:u64,depth:u64)
+    ->() needs {std.sys.Fs} fails {PromotionError} {
+    if depth>64{fail .Invalid}
+    let dir=if relative.is_empty(){stage.clone()}else{"$stage/$relative"}
+    let entries:Option<Vec<std.sys.DirEntry>>=try std.sys.Fs.list(dir)
+    let list=entries ?? {fail .Read}
+    for f in list {
+        if seen>=LEGACY_ENTRY_CAP{fail .Invalid}
+        seen+=1
+        let _=name(f.name)?
+        let p=if relative.is_empty(){f.name.clone()}else{"$relative/${f.name}"}
+        match f.kind {
+            .Dir=>{
+                if !acceptable_dir(p){fail .Invalid}
+                collect(stage,p,mut result,mut seen,depth+1)?
+            },
+            .File=>{
+                let meta=p==".sess-meta/roots.json"
+                if !meta&&!sess.archive.valid_rel(p){fail .Invalid}
+                result.push(StagedFile{path:p.clone(),bytes:current_limit("$stage/$p",p)?,metadata:meta})
+            },
+            _=>fail .Refused,
+        }
+    }
+}
+pub fn validate_stock_stage(dir:str)->Vec<StagedFile> needs {std.sys.Fs} fails {PromotionError} {
+    let out:Vec<StagedFile>=[]
+    let seen:u64=0
+    collect(dir,"",mut out,mut seen,0)?
+    let total:u64=0
+    for member in out {
+        if member.bytes>TREE_BYTE_CAP-total{fail .Invalid}
+        total+=member.bytes
+    }
+    move out
+}
+pub fn load_stock_file(root:std.os.Fd,p:StagedFile)->std.bytes.Bytes needs {std.os.Libc} fails {PromotionError} {
+    if !sess.archive.valid_rel(p.path)&&p.path!=".sess-meta/roots.json"{fail .Invalid}
+    let pieces=p.path.split("/")
+    // Use an existing descriptor-relative directory walk even though a
+    // private, quiescent staging path was enumerated above.
+    let parent=walk_existing(root,pieces[..pieces.len()-1],0)?
+    defer std.os.close_quiet(move parent)
+    let cap=if p.metadata {65536u64}else{MAX_BODY}
+    let found=fragment(parent,pieces[pieces.len()-1],cap)?
+    let data=found ?? {fail .Read}
+    if data.len()!=p.bytes{fail .Conflict}
+    move data
+}
+pub fn stock_roots_valid(data:[u8],h:str)->bool {
+    if !sess.archive.valid_host(h)||data.len==0||data.len>65536{return false}
+    let parsed:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(data,std.json.ParseOptions{max_depth:12,surrogates:.Reject})
+    let doc=parsed ?? {return false}
+    let n=doc.root()
+    let scope=n.get("schema") ?? {return false}
+    let owner=n.get("host") ?? {return false}
+    scope.as_str()==.Some("sess-roots.v1")&&owner.as_str()==.Some(h.clone())
+}
+
+fn stable_name()->str needs {std.sys.Random} fails {PromotionError} {
+    let created:Option<std.Uuid>=try std.Uuid.v4()
+    let id=created ?? {fail .Write}
+    id.text()
+}
+fn nbytes(path:str)->Vec<u8> fails {PromotionError} {
+    if path.is_empty()||path.len()>8192 {fail .Invalid}
+    let out:Vec<u8>=[]
+    for b in std.bytes.of_str(path).view_of() {
+        if b<32u8||b==127u8{fail .Invalid}
+        out.push(b)
+    }
+    out.push(0u8)
+    move out
+}
+fn overwrite(parent:std.os.Fd,leaf:str,bytes:[u8])->() needs {std.os.Libc,std.sys.Random,PosixArchive} fails {PromotionError} {
+    let id=stable_name()?
+    let temp=".sess-tmp-$id"
+    write_new(parent,temp,bytes)?
+    let replaced:Option<i32>=try PosixArchive.rename_at(raw(parent),name(temp)?,raw(parent),name(leaf)?)
+    if replaced!=.Some(0i32){fail .Write}
+    sync(parent)?
+}
+
+pub fn publish_stock_roots(root:std.os.Fd,state:std.os.Fd,h:str,data:[u8])
+    ->() needs {std.os.Libc,std.sys.Fs,std.sys.Random,PosixArchive,sess.archive.ArchiveGuard} fails {PromotionError} {
+    if !stock_roots_valid(data,h){fail .Invalid}
+    checked(root)?
+    let held=lock_host(state,h)?
+    defer std.os.close_quiet(move held)
+    publish_roots_locked(root,state,h,data)?
+}
+priv fn publish_roots_locked(root:std.os.Fd,state:std.os.Fd,h:str,data:[u8])
+    ->() needs {std.os.Libc,std.sys.Random,PosixArchive,sess.archive.ArchiveGuard} fails {PromotionError} {
+    let metadata=make_parent(root,["raw",h.clone(),".sess-meta"],0)?
+    defer std.os.close_quiet(move metadata)
+    let view=make_parent(state,["view",h.clone(),".sess-meta"],0)?
+    defer std.os.close_quiet(move view)
+    overwrite(metadata,"roots.json",data)?
+    checked(root)?
+    overwrite(view,"roots.json",data)?
+}
+
+pub fn publish_stock_view(root:std.os.Fd,state:std.os.Fd,archive_path:str,h:str,logical:str)
+    ->() needs {std.os.Libc,std.sys.Fs,std.sys.Random,PosixArchive,sess.archive.ArchiveGuard} fails {PromotionError} {
+    if !archive_path.starts_with("/")||!sess.archive.valid_host(h)||!sess.archive.valid_rel(logical){fail .Invalid}
+    checked(root)?
+    let held=lock_host(state,h)?
+    defer std.os.close_quiet(move held)
+    publish_view_locked(root,state,archive_path,h,logical)?
+}
+priv fn publish_view_locked(root:std.os.Fd,state:std.os.Fd,archive_path:str,h:str,logical:str)
+    ->() needs {std.os.Libc,std.sys.Random,PosixArchive,sess.archive.ArchiveGuard} fails {PromotionError} {
+    checked(root)?
+    let actual="raw/$h/$logical"
+    if digest(root,actual).is_none(){fail .Conflict}
+    let pcs=logical.split("/")
+    let parents:Vec<str>=["view",h.clone()]
+    for i in 0u64..pcs.len()-1 {parents.push(pcs[i].clone())}
+    let dir=make_parent(state,parents,0)?
+    defer std.os.close_quiet(move dir)
+    let id=stable_name()?
+    let tmp=".link-$id"
+    let created:Option<i32>=try PosixArchive.symlink_at(nbytes("$archive_path/$actual")?,raw(dir),name(tmp)?)
+    if created!=.Some(0i32){fail .Write}
+    let renamed:Option<i32>=try PosixArchive.rename_at(raw(dir),name(tmp)?,raw(dir),name(pcs[pcs.len()-1])?)
+    if renamed!=.Some(0i32){
+        let removed:Option<i32>=try PosixArchive.unlink_at(raw(dir),name(tmp)?,0u32)
+        if removed.is_none(){fail .Write}
+        fail .Conflict
+    }
+    sync(dir)?
+}
+fn stock_args(args:[str])->Vec<str> fails {PromotionError} {
+    let out:Vec<str>=["--server"]
+    let i:u64=0
+    while i<args.len {
+        let f=args[i]
+        i+=1
+        if f=="." {break}
+        if f=="--backup-dir" {i+=1;continue}
+        if f.starts_with("--backup-dir=")||f=="--backup"{continue}
+        if f.starts_with("-")&&!f.starts_with("--"){
+            let clean:Vec<u8>=[45u8]
+            let tail=false
+            for x in 1u64..f.len() {
+                let c=f.byte(x)
+                if c==101u8{tail=true}
+                if c!=98u8||tail{clean.push(c)}
+            }
+            if clean.len()>1 {
+                let flag=std.bytes.to_str(clean) ?? {fail .Invalid}
+                out.push(flag.clone())
+            }
+        } else {out.push(f.clone())}
+    }
+    out.push("--no-links");out.push("--no-devices");out.push("--no-specials");out.push("--munge-links")
+    out.push(".");out.push(".")
+    move out
+}
+pub fn stock_rsync_args(original:str)->Vec<str> fails {PromotionError} {
+    let typed:Option<sess.archive.TransferIntent>=try sess.archive.parse_transfer_intent(original)
+    let .Rsync {args}=typed ?? {fail .Invalid} else{fail .Invalid}
+    stock_args(args)?
+}
+
+pub fn run_stock_protocol(program:str,argv:[str],cwd:str,timeout:u64)->()
+    needs {std.sys.Process} fails {PromotionError} {
+    // Caller supplies an administrator-selected, fixed executable (never a
+    // wire path). These are actual stock transport engines, not shell helpers.
+    if !(program=="/usr/bin/rsync"||program=="/usr/bin/sqlite3_rsync"||
+        program=="/opt/homebrew/bin/rsync"||program=="/opt/homebrew/bin/sqlite3_rsync")||
+        argv.len==0||argv.len>128||timeout==0||timeout>300000000000u64 {fail .Invalid}
+    let cmd=std.sys.command(program)
+    cmd.cwd=cwd.clone()
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LANG=C","LC_ALL=C","HOME=/nonexistent"])
+    for a in argv{std.sys.arg(mut cmd,a)}
+    let opts=std.sys.SpawnOptions {stdin:.Inherit,stdout:.Inherit,stderr:.Inherit,own_group:true,reset_sigpipe:true}
+    let made:Option<std.sys.IoChild>=try std.sys.spawn_io(cmd,opts)
+    let .Some(child)=move made else {fail .Write}
+    let result:Option<Option<std.sys.Exit>>=try child.wait_within(timeout)
+    let .Some(.Some(status))=result else{child.abort();fail .Interrupted}
+    let final:Option<std.sys.Exit>=try child.wait()
+    if !(status is .Code{code:0u8})||!(final is .Some(.Code{code:0u8})){fail .Write}
+}
+
+pub fn acquire_stock_lock(state:std.os.Fd,host:str)->std.os.Fd needs {std.os.Libc,std.sys.Fs,PosixArchive} fails {PromotionError} {
+    if !sess.archive.valid_host(host){fail .Invalid}
+    let d=open_dir(state,"native-stock-locks")?
+    defer std.os.close_quiet(move d)
+    let f=open_regular(d,"$host.lock",std.os.O_CREAT|std.os.O_RDWR)?
+    errdefer std.os.close_quiet(move f)
+    let held:Option<()>=try std.sys.Fs.lock(f,.ExclusiveNonBlocking)
+    if held.is_none(){fail .Conflict}
+    move f
+}
+
+pub fn prepare_legacy_state(state:std.os.Fd)->() needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    let d=open_dir(state,"state")?
+    std.os.close_quiet(move d)
+}
+
+pub fn stock_sqlite_args(original:str)->sess.archive.TransferIntent fails {PromotionError} {
+    let unit:Option<sess.archive.TransferIntent>=try sess.archive.parse_transfer_intent(original)
+    let parsed=unit ?? {fail .Invalid}
+    if !(parsed is .Sqlite{..}){fail .Invalid}
+    move parsed
+}
+pub fn load_old_replica(state:std.os.Fd,h:str,rel:str)->Option<std.bytes.Bytes>
+    needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    if !sess.archive.valid_host(h)||!sess.archive.valid_rel(rel)||!rel.ends_with(".db"){fail .Invalid}
+    let comps=rel.split("/")
+    let prefix:Vec<str>=["replica",h.clone()]
+    for i in 0u64..comps.len()-1{prefix.push(comps[i].clone())}
+    let d=make_parent(state,prefix,0)?
+    defer std.os.close_quiet(move d)
+    fragment(d,comps[comps.len()-1],MAX_BODY)?
+}
+pub fn seed_stock_replica(stage:std.os.Fd,data:[u8])->() needs {std.os.Libc,std.sys.Random,PosixArchive} fails {PromotionError} {
+    if data.len>MAX_BODY{fail .Invalid}
+    write_new(stage,"replica.db",data)?
+}
+pub fn load_final_replica(stage:std.os.Fd)->std.bytes.Bytes needs {std.os.Libc} fails {PromotionError} {
+    for side in ["replica.db-wal","replica.db-journal"] {
+        let p=fragment(stage,side,MAX_BODY)?
+        if p is .Some(b) && b.len()!=0 {fail .Conflict}
+    }
+    let ready=fragment(stage,"replica.db",MAX_BODY)?
+    let data=ready ?? {fail .Read}
+    if data.len()<100||std.bytes.cmp(data.view_of()[..16],b"SQLite format 3\0")!=.Equal{fail .Read}
+    move data
+}
+pub struct ReplicaCommit {pub host:str,pub logical_path:str,pub archive_state_path:str,pub received_at:i64}
+pub fn publish_stock_replica(root:std.os.Fd,state:std.os.Fd,plan:ReplicaCommit,body:[u8])
+    ->() needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,PosixArchive,sess.storage.Sqlite} fails {PromotionError} {
+    if !sess.archive.valid_host(plan.host)||!sess.archive.valid_rel(plan.logical_path)||
+        !plan.logical_path.ends_with(".db")||!plan.archive_state_path.starts_with("/")||body.len>MAX_BODY||
+        body.len<100||std.bytes.cmp(body[..16],b"SQLite format 3\0")!=.Equal||plan.received_at<0{fail .Invalid}
+    checked(root)?
+    let lock=lock_host(state,plan.host)?
+    defer std.os.close_quiet(move lock)
+    let pcs=plan.logical_path.split("/")
+    let prefix:Vec<str>=["replica",plan.host.clone()]
+    let view_prefix:Vec<str>=["view",plan.host.clone()]
+    for i in 0u64..pcs.len()-1 {prefix.push(pcs[i].clone());view_prefix.push(pcs[i].clone())}
+    let storage=make_parent(state,prefix,0)?
+    defer std.os.close_quiet(move storage)
+    let fname=pcs[pcs.len()-1]
+    let hash=std.enc.hex_32(std.crypto.sha256(body))
+    if digest(storage,fname)!=.Some(hash.clone()) {overwrite(storage,fname,body)?}
+    if digest(storage,fname)!=.Some(hash.clone()){fail .Conflict}
+    checked(root)?
+    let ledger="${plan.archive_state_path}/state/ledger.db"
+    let write=sess.storage.LedgerWrite{relative:plan.logical_path.clone(),raw_class:"sqlite_replica",sha256:hash.clone(),size:body.len.to_i64()}
+    let catalog:Option<()>=try sess.storage.record_archive_transaction(ledger,sess.storage.LedgerTransaction{
+        host:plan.host.clone(),logical:plan.logical_path.clone(),at:plan.received_at,members:[move write]})
+    if catalog.is_none(){fail .Write}
+    append_compat_receipt(state,LegacyReceipt {schema:"sess-receipt.v1",host:plan.host.clone(),logical_path:plan.logical_path.clone(),
+        physical_rel:plan.logical_path.clone(),storage_class:"sqlite_replica",size_bytes:body.len,sha256:hash.clone(),
+        received_at:plan.received_at,source:"sqlite3_rsync"})?
+    let v=make_parent(state,view_prefix,0)?
+    defer std.os.close_quiet(move v)
+    let id=stable_name()?
+    let temp=".link-$id"
+    let path="${plan.archive_state_path}/replica/${plan.host}/${plan.logical_path}"
+    let made:Option<i32>=try PosixArchive.symlink_at(nbytes(path)?,raw(v),name(temp)?)
+    if made!=.Some(0i32){fail .Write}
+    let replaced:Option<i32>=try PosixArchive.rename_at(raw(v),name(temp)?,raw(v),name(fname)?)
+    if replaced!=.Some(0i32){
+        let cleaned:Option<i32>=try PosixArchive.unlink_at(raw(v),name(temp)?,0u32)
+        if cleaned.is_none(){fail .Write}
+        fail .Conflict
+    }
+    sync(v)?
+}
+
+/// Local-rsh compatibility with sqlite3_rsync's fixed -e none -- prefix.
+/// The logical host still comes from pinned caller configuration, not this
+/// client's dummy destination argument.
+pub fn stock_local_original(args:[str])->str fails {PromotionError} {
+    let start:u64=if args.len>=3&&args[0]=="-e"&&args[1]=="none"&&args[2]=="--"{3}else{0}
+    if args.len<start+2{fail .Invalid}
+    let wire:Vec<str>=[]
+    for i in start+1..args.len {wire.push(args[i].clone())}
+    let original=std.text.join(wire," ")
+    let valid:Option<sess.archive.TransferIntent>=try sess.archive.parse_transfer_intent(original)
+    if valid.is_none(){fail .Invalid}
+    move original
+}

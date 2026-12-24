@@ -1,0 +1,82 @@
+namespace sess.recall
+
+test "strict recall envelope rejects duplicate and unknown fields, unsafe scopes, unsupported schema, and oversized docs" {
+    let good=decode_rpc(b"{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"blue jay\",\"scope\":\"all\",\"limit\":20,\"host\":\"fixture\",\"since\":\"7d\"}}",1000000000i64)?
+    let .Search(r)=good else {assert false;return}
+    assert r.project_path==.None
+    assert r.query=="blue jay" && r.since==395200000i64 && r.host==.Some("fixture")
+    for v in [
+        "{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"op\":\"view\",\"request\":{}}",
+        "{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"test\",\"scope\":\"all\",\"scop\\u0065\":\"all\"}}",
+        "{\"schema\":\"sess-recall-rpc.v2\",\"op\":\"search\",\"request\":{\"query\":\"test\",\"scope\":\"all\"}}",
+        "{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"test\",\"projectPath\":\"/a/../b\"}}",
+        "{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"test\",\"scope\":\"all\",\"alien\":\"secret\"}}",
+        "{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"view\",\"request\":{\"corpus\":\"central\",\"scope\":\"all\",\"conversationId\":\"local:4\"}}",
+    ] {
+        let data=std.bytes.of_str(v)
+        assert (try decode_rpc(data.view_of(),0i64)).is_err()
+    }
+}
+
+test "native direct recall searches scoped synthetic index and views one UTF8-bounded session" {
+    provide {std.sys.SystemFs,std.sys.Clock.Fixed,sess.storage.Sqlite} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-recall")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("scratch.db")?
+        let db=sess.storage.db_open(path)?
+        let session=sess.model.Conversation{id:"fixture",source_id:"first",source_path:"/synthetic/one",agent:"codex",
+            project:.None,cwd:.Some("/projects/alpha"),title:.Some("Only me"),started_at:4i64,ended_at:5i64,messages:[
+            sess.model.Message{id:"m1",role:"user",content:"😺: a synthetic llama",timestamp:5i64}]}
+        let saved=try sess.storage.upsert(db,"fixture","version1",session)
+        sess.storage.db_close(move db)
+        let change=saved?
+        let search=run_local_json(path,.Search,b"{\"query\":\"llama\",\"projectPath\":\"/projects/alpha\"}",0i64)
+        assert search.code==0u8 && search.body.contains("Only me")
+        let args=std.bytes.of_str("{\"corpus\":\"local\",\"conversationId\":\"local:${change.id}\",\"scope\":\"all\",\"maxChars\":1}")
+        let view=run_local_json(path,.View,args.view_of(),0i64)
+        assert view.code==0u8 && view.body.contains("😺") && !view.body.contains("synthetic llama")
+        let denied=std.bytes.of_str("{\"corpus\":\"local\",\"conversationId\":\"local:${change.id}\",\"projectPath\":\"/projects/beta\"}")
+        assert run_local_json(path,.View,denied.view_of(),0i64).code==1u8
+        let absent=run_local_json(t.join("not-created.db")?,.Search,b"{\"query\":\"llama\",\"scope\":\"all\"}",0i64)
+        assert absent.code==1u8 && !std.sys.Fs.exists(t.join("not-created.db")?)?
+    }
+}
+
+priv layer FixtureLedgerGuard:sess.archive.ArchiveGuard {
+    fn admit(_:std.os.Fd)->bool {true}
+}
+
+test "native archive adapter verifies actual upstream-style ledger row and disk bytes as v1 JSON without index assumptions" {
+    provide {std.sys.SystemFs,std.os.Libc,sess.storage.Sqlite,FixtureLedgerGuard} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-ledger")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db=t.join("ledger.db")?
+        let file=t.join("raw/synthetic/home")?
+        std.sys.Fs.make_dir_all(file)?
+        std.sys.write_text(t.join("raw/synthetic/home/example.jsonl")?,"synthetic archive")?
+        let hash=std.enc.hex_32(std.crypto.sha256(b"synthetic archive"))
+        let dst=std.bytes.of_str(db)
+        dst.push_bytes([0u8])
+        let handle:[u64;1]=[0u64]
+        assert sess.storage.Sqlite.open(dst.view_of(),mut handle,6,0)==0
+        let ptr=handle[0]
+        defer {
+            let _=sess.storage.Sqlite.close(ptr)
+        }
+        let sql=std.bytes.of_str("CREATE TABLE archive_entries(host TEXT,logical_path TEXT,sha256 TEXT,physical_rel TEXT,storage_class TEXT,first_verified_at INTEGER); INSERT INTO archive_entries VALUES ('synthetic','home/example.jsonl','$hash','home/example.jsonl','raw_live',1767225600000)")
+        sql.push_bytes([0u8])
+        assert sess.storage.Sqlite.exec(ptr,sql.view_of(),0,0,0)==0
+        let root=std.os.open(t.path(),std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move root)
+        let found=verify_guarded_archive(root,db,sess.archive.VerifyInput{host:"synthetic",logical_path:"home/example.jsonl",sha256:hash.clone()},4096)
+        assert found.code==0u8
+        let parsed=std.json.Value.parse(found.body)?
+        assert parsed.get("schema")?.as_str()==.Some("sess-verify.v1")
+        assert parsed.get("location")?.as_str()==.Some("live")
+        assert parsed.get("firstVerifiedAt")?.as_str()==.Some("2026-01-01T00:00:00.000Z")
+        assert parsed.get("indexedDigestMatch")?.as_bool()==.Some(false)
+        std.sys.write_text(t.join("raw/synthetic/home/example.jsonl")?,"changed file")?
+        let invalid=verify_guarded_archive(root,db,sess.archive.VerifyInput{host:"synthetic",logical_path:"home/example.jsonl",sha256:hash.clone()},4096)
+        assert invalid.code==1u8 && invalid.body.contains("digest_or_file_missing")
+    }
+}

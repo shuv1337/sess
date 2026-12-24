@@ -1,0 +1,66 @@
+namespace sess.cli
+
+fn preferred_open(a:Option<str>,b:Option<str>)->Option<str> {
+    let x=a??"";let y=b??""
+    let selected=if x.trim().is_empty() {y.clone()}else if y.trim().is_empty() {x.clone()}
+        else if x.len()>y.len() || (x.len()==y.len()&&x>y) {x.clone()}else{y.clone()}
+    if selected.is_empty() {.None}else{.Some(selected)}
+}
+fn merge_plain_opencode(move file:sess.discovery.CompositeRecord,move row:sess.provider_db.ProviderRecord,db_path:str,sha:str,b3:str,database_size:u64)->sess.discovery.CompositeRecord fails {CliError} {
+    if !file.plain_merge_safe || !row.plain_merge_safe || file.metadata.usage.len()>0 || row.metadata.usage.len()>0 ||
+       file.metadata.links.len()>0 || row.metadata.links.len()>0 || file.conversation.source_id!=row.conversation.source_id {fail .Input}
+    let family=std.text.split_once(file.conversation.source_path,"/.sess-db-sources/") catch {_=>fail .Input}
+    let db=std.text.rsplit_once(db_path,"/") catch {_=>fail .Input}
+    if family.before!=db.before || file.metadata.parent_source_id!=row.metadata.parent_source_id {fail .Input}
+    let c=move file.conversation
+    let r=move row.conversation
+    c.title=preferred_open(c.title,r.title);c.cwd=preferred_open(c.cwd,r.cwd)
+    if c.started_at==0 || (r.started_at!=0&&r.started_at<c.started_at) {c.started_at=r.started_at}
+    if r.ended_at>c.ended_at {c.ended_at=r.ended_at}
+    let bytes=0u64
+    for m in c.messages {bytes+=m.content.len()}
+    for m in r.messages {
+        bytes+=m.content.len()
+        if bytes>33554432 || c.messages.len()>=200000 {fail .Input}
+        c.messages.push(sess.model.Message{id:m.id.clone(),role:m.role.clone(),content:m.content.clone(),timestamp:m.timestamp})
+    }
+    c.messages.sort_by(|a,b| {
+        if a.timestamp<b.timestamp {.Less}else if a.timestamp>b.timestamp {.Greater}
+        else if a.role<b.role {.Less}else if a.role>b.role {.Greater}
+        else if a.content<b.content {.Less}else if a.content>b.content {.Greater}else{.Equal}
+    })
+    let turns=Vec.new<sess.model.Message>()
+    for m in c.messages {
+        if turns.len()>0 {
+            let p=turns[turns.len()-1]
+            if p.timestamp==m.timestamp&&p.role==m.role&&p.content==m.content {continue}
+        }
+        turns.push(sess.model.Message{id:"message:${turns.len()}",role:m.role.clone(),content:m.content.clone(),timestamp:m.timestamp})
+    }
+    c.messages=move turns
+    let details=move file.metadata
+    details.logical_source_id=preferred_open(details.logical_source_id,row.metadata.logical_source_id)
+    let material=std.bytes.of_str("${details.fingerprint}:${row.metadata.fingerprint}:$b3")
+    details.fingerprint=hash(material.view_of())
+    let proof=move file.receipts
+    proof.push(sess.discovery.CompositeReceipt{path:db_path.clone(),sha256:sha.clone(),blake3:b3.clone(),size:database_size})
+    proof.sort_by_key(|row|row.path.clone())
+    sess.discovery.CompositeRecord{conversation:c,metadata:details,receipts:proof}
+}
+
+fn store_composite(db:sess.storage.Db,h:Home,e:sess.discovery.Source,move v:sess.discovery.CompositeRecord,redact:sess.redaction.Redactor,signature:str,dry:bool,anchor:Option<str>)->i64
+    needs {sess.storage.Sqlite,sess.redaction.Pcre} fails {CliError} {
+    let fp="home-composite-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$signature:${v.metadata.fingerprint}"
+    let same=sess.storage.unchanged_path(db,h.host,e.provider,v.conversation.source_path,fp) catch {_=>fail .Storage}
+    if same {return 0}
+    let d=prepared_input(move v.conversation,fp,v.metadata,redact)?
+    if dry {return 1}
+    let proofs=Vec.new<sess.storage.MigrationFileReceipt>()
+    if h.archive {
+        for row in v.receipts {
+            let kind=if anchor==.Some(row.path.clone()) {"sqlite"}else{"file"}
+            proofs.push(sess.storage.MigrationFileReceipt{logical_path:row.path.clone(),sha256:row.sha256.clone(),blake3:row.blake3.clone(),kind})
+        }
+    }
+    sess.storage.upsert_composite_authorized_transition(db,h.host,d,proofs,anchor) catch {_=>fail .Storage}
+}

@@ -1,0 +1,221 @@
+namespace sess.discovery
+
+pub struct CompositeReceipt {pub path:str,pub sha256:str,pub blake3:str,pub size:u64=0}
+pub struct CompositeRecord {pub conversation:sess.model.Conversation,pub metadata:sess.connectors.SourceMetadata,pub receipts:Vec<CompositeReceipt>,pub plain_merge_safe:bool=false}
+
+fn legacy_inventory(root:std.os.DirFd,base:str,mut seen:Budget,mut out:Vec<Source>)
+    needs {std.os.Libc} fails {DiscoveryError} {
+    let top=optional_dirs(root.borrow_dir(),base.split("/"),0)?
+    let .Some(home)=move top else {return}
+    defer std.os.DirFd.close_quiet(move home)
+    let direct=optional_dirs(home.borrow_dir(),["session"],0)?
+    if move direct is .Some(d) {
+        std.os.DirFd.close_quiet(move d)
+        walk(home,Layout{provider:"opencode",root:base.clone(),rule:"legacy-json",depth:8},"",0,mut seen,mut out)?
+        return
+    }
+    let child=optional_dirs(home.borrow_dir(),["storage"],0)?
+    if move child is .Some(d) {
+        defer std.os.DirFd.close_quiet(move d)
+        walk(d,Layout{provider:"opencode",root:"$base/storage",rule:"legacy-json",depth:8},"",0,mut seen,mut out)?
+    }
+}
+
+fn stamped(root:std.os.DirFd,path:str,empty:bool,mut receipts:Vec<CompositeReceipt>,mut size:u64)->sess.connectors.CompositeFile
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    if size>=67108864 || receipts.len()>=4096 {fail .Limit}
+    let result=read_timed(root,path,std.num.min(67108864u64-size,16777216u64),empty)?
+    let h=std.hash.Blake3.new();h.update(result.bytes.view_of())
+    let b3=std.enc.hex_32(h.finish())
+    let sha=std.enc.hex_32(std.crypto.sha256(result.bytes.view_of()))
+    size+=result.bytes.len()
+    receipts.push(CompositeReceipt{path:path.clone(),sha256:sha,blake3:b3,size:result.bytes.len()})
+    let name=std.text.rsplit_once(path,"/")?.after catch {_=>fail .Invalid}
+    let before:Option<str>=try {std.text.rsplit_once(name,".")?.before}
+    let stem=before??name.clone()
+    sess.connectors.CompositeFile{stem,body:move result.bytes,mtime:result.mtime}
+}
+// Optional means genuinely absent. Unlike broad discovery, a selected
+// companion route cannot silently discard an existing symbolic directory.
+fn companion_dirs(d:std.os.BorrowedDirFd,parts:[str],at:u64)->Option<std.os.DirFd>
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if at>=parts.len || at>=32 || !segment(parts[at]) {fail .Invalid}
+    let name=parts[at]
+    let m:Option<std.sys.CStat>=try {.Some(d.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW)?)} catch {
+        std.os.Errno{code}=>{if code==std.os.ENOENT {.None}else{fail .Io}},
+    }
+    let .Some(stat)=m else {return .None}
+    if (std.sys.stat_mode(stat)&61440u16)!=16384u16 {fail .Changed}
+    let next=d.open_dir_at_nofollow(name) catch {_=>fail .Changed}
+    if at+1==parts.len {return .Some(move next)}
+    defer std.os.DirFd.close_quiet(move next)
+    companion_dirs(next.borrow_dir(),parts,at+1)?
+}
+
+fn list_children(root:std.os.DirFd,relative:str,starts:str,ends:str)->Vec<str>
+    needs {std.os.Libc} fails {DiscoveryError} {
+    let result=Vec.new<str>()
+    let q=companion_dirs(root.borrow_dir(),relative.split("/"),0)?
+    let .Some(dir)=move q else {return result}
+    defer std.os.DirFd.close_quiet(move dir)
+    for e in safe_entries(dir)? {
+        if e.name.starts_with(".") || !e.name.starts_with(starts) || !e.name.ends_with(ends) {continue}
+        // A relevant symlink or special node is an incomplete group, not a harmless absence.
+        if e.dtype!=8u8 {fail .Changed}
+        result.push("$relative/${e.name}")
+    }
+    result
+}
+fn find_cursor_meta(root:std.os.DirFd,base:str,id:str)->Option<str>
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if !segment(id) {fail .Invalid}
+    let area=companion_dirs(root.borrow_dir(),base.split("/"),0)?
+    let .Some(chats)=move area else {return .None}
+    defer std.os.DirFd.close_quiet(move chats)
+    let choice:Option<str>=.None
+    for ws in safe_entries(chats)? {
+        if ws.dtype!=4u8 || ws.name.starts_with(".") {continue}
+        let sub="$base/${ws.name}/$id"
+        let meta=list_children(root,sub,"meta.json","meta.json")?
+        for rel in meta {
+            if choice.is_some() {fail .Changed}
+            choice=.Some(rel.clone())
+        }
+    }
+    choice
+}
+fn source_hash(provider:str,receipts:[CompositeReceipt],start:i64,end:i64)->str {
+    let h=std.hash.Blake3.new()
+    h.update(std.bytes.of_str("sess-native-composite-v1:$provider:$start:$end").view_of())
+    for r in receipts {
+        h.update([0u8]);h.update(std.bytes.of_str(r.path).view_of());h.update([0u8]);h.update(std.bytes.of_str(r.blake3).view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+fn strip_agent(id:str)->str {
+    if id.starts_with("agent-") {id[6..id.len()].clone()}else{id.clone()}
+}
+fn read_cursor_group(root:std.os.DirFd,s:Source,label:str)->Option<CompositeRecord>
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let projects=std.text.split_once(s.relative,"/projects/") catch {_=>fail .Invalid}
+    let location=std.text.rsplit_once(s.relative,"/") catch {_=>fail .Invalid}
+    let folder=location.before.clone()
+    let receipts=Vec.new<CompositeReceipt>();let size=0u64
+    let doc=stamped(root,s.relative,false,mut receipts,mut size)?
+    let id=strip_agent(doc.stem)
+    if !segment(id) {fail .Invalid}
+    let parent:Option<str>=if folder.ends_with("/subagents") {
+        let before=std.text.rsplit_once(folder,"/") catch {_=>fail .Invalid}
+        let up=std.text.rsplit_once(before.before,"/") catch {_=>fail .Invalid}
+        let name=strip_agent(up.after)
+        if !segment(name) {fail .Invalid}
+        .Some(name)
+    } else {.None}
+    let meta_path=find_cursor_meta(root,"${projects.before}/chats",parent??id.clone())?
+    let meta:Option<sess.connectors.CompositeFile>=if meta_path is .Some(p) {
+        .Some(stamped(root,p,false,mut receipts,mut size)?)
+    } else {.None}
+    let segments=Vec.new<sess.connectors.CompositeFile>()
+    for path in list_children(root,"$folder/compaction","segment_",".md")? {
+        segments.push(stamped(root,path,true,mut receipts,mut size)?)
+    }
+    let row=sess.connectors.compose_cursor(label,id,parent,doc,meta,segments) catch {_=>fail .Invalid}
+    if row is .Some(r) {
+        receipts.sort_by_key(|r|r.path.clone())
+        r.metadata.fingerprint=source_hash("cursor",receipts,r.conversation.started_at,r.conversation.ended_at)
+        .Some(CompositeRecord{conversation:move r.conversation,metadata:move r.metadata,receipts:move receipts,plain_merge_safe:r.plain_merge_safe})
+    } else {.None}
+}
+fn read_open_group(root:std.os.DirFd,s:Source,label:str)->Option<CompositeRecord>
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let orphan=s.kind=="opencode-orphan"
+    let loc=std.text.split_once(s.relative,if orphan{"/message/"}else{"/session/"}) catch {_=>fail .Invalid}
+    let base=loc.before.clone()
+    let receipts=Vec.new<CompositeReceipt>();let size=0u64
+    let session:Option<sess.connectors.CompositeFile>=if orphan {.None}else{.Some(stamped(root,s.relative,false,mut receipts,mut size)?)}
+    let id=if session is .Some(v) {sess.connectors.legacy_session_id(v.body.view_of()) catch {_=>fail .Invalid}}else{loc.after.clone()}
+    if !segment(id) {fail .Invalid}
+    let turns=Vec.new<sess.connectors.LegacyTurn>()
+    for rel in list_children(root,"$base/message/$id","",".json")? {
+        let m=stamped(root,rel,false,mut receipts,mut size)?
+        let mid=sess.connectors.legacy_message_id(m.body.view_of(),id) catch {_=>fail .Invalid}
+        let parts=Vec.new<sess.connectors.CompositeFile>()
+        for part in list_children(root,"$base/part/$mid","",".json")? {
+            parts.push(stamped(root,part,false,mut receipts,mut size)?)
+        }
+        turns.push(sess.connectors.LegacyTurn{info:move m,parts:move parts})
+    }
+    if orphan&&turns.len()==0 {return .None}
+    let label_head=std.text.split_once(label,if orphan{"/message/"}else{"/session/"}) catch {_=>fail .Invalid}
+    let family=if label_head.before.ends_with("/storage") {label_head.before[..label_head.before.len()-8].clone()}else{label_head.before.clone()}
+    let bytes=std.bytes.of_str(id)
+    let encoded_len=std.enc.base64_encoded_len(bytes.len(),.UrlNoPad)
+    let encoded=std.bytes.Bytes.zeroed(encoded_len)
+    let used=std.enc.base64_encode_into(bytes.view_of(),.UrlNoPad,mut encoded.slice_mut(0,encoded_len))
+    if used!=encoded_len {fail .Invalid}
+    let key=encoded.into_str() catch {_=>fail .Invalid}
+    let generated=std.json.encode(RecoveredHeader{id:id.clone(),projectID:"recovered",title:"Recovered OpenCode session $id"})
+    let synthesized=std.bytes.of_str(generated)
+    let row=if session is .Some(file) {
+        sess.connectors.compose_legacy_opencode("$family/.sess-db-sources/opencode/$key",file.body.view_of(),turns) catch {_=>fail .Invalid}
+    } else {
+        sess.connectors.compose_legacy_opencode("$family/.sess-db-sources/opencode/$key",synthesized.view_of(),turns) catch {_=>fail .Invalid}
+    }
+    if row is .Some(r) {
+        receipts.sort_by_key(|r|r.path.clone())
+        r.metadata.fingerprint=source_hash("opencode",receipts,r.conversation.started_at,r.conversation.ended_at)
+        .Some(CompositeRecord{conversation:move r.conversation,metadata:move r.metadata,receipts:move receipts,plain_merge_safe:r.plain_merge_safe})
+    } else {.None}
+}
+pub fn read_composite(root:std.os.DirFd,s:Source,label:str)->Option<CompositeRecord>
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    if s.provider=="cursor"&&s.kind=="cursor-compound" {return read_cursor_group(root,s,label)?}
+    if s.provider=="opencode"&&(s.kind=="opencode-legacy"||s.kind=="opencode-orphan") {return read_open_group(root,s,label)?}
+    fail .Invalid
+}
+
+/// Enumerate explicit orphan candidates only when invoked by an opt-in
+/// maintenance command; known session metadata always outranks recovery.
+pub fn opencode_orphans(root:std.os.DirFd,existing:[Source],archive:bool)->Vec<Source>
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let candidates=Vec.new<Source>()
+    let known=Map.new<str,bool>()
+    for s in existing {
+        if s.kind!="opencode-legacy" {continue}
+        let location=std.text.split_once(s.relative,"/session/") catch {_=>fail .Invalid}
+        let bytes=read_source(root,s.relative,16777216u64)?
+        let id=sess.connectors.legacy_session_id(bytes.view_of()) catch {_=>fail .Invalid}
+        known.insert("${location.before}/message/$id",true)
+    }
+    let primary=if archive {"home/.local/share"}else{".local/share"}
+    let bases=Vec.new<str>()
+    for family in ["opencode","shuvcode"] {
+        let base="$primary/$family"
+        // Stock's opt-in can find a message root without a session folder.
+        let direct=companion_dirs(root.borrow_dir(),("$base/message").split("/"),0)?
+        if move direct is .Some(d) {
+            std.os.DirFd.close_quiet(move d)
+            bases.push("$base/message")
+        } else {bases.push("$base/storage/message")}
+    }
+    for base in bases {
+        let q=companion_dirs(root.borrow_dir(),base.split("/"),0)?
+        if move q is .Some(d) {
+            defer std.os.DirFd.close_quiet(move d)
+            for e in safe_entries(d)? {
+                if e.dtype==10u8 {continue}
+                if e.dtype!=4u8 || e.name.starts_with(".") {continue}
+                let rel="$base/${e.name}"
+                let has_header:Option<bool>=try known.get(rel)
+                if has_header.is_none() {
+                    if candidates.len()>=20000 {fail .Limit}
+                    candidates.push(Source{provider:"opencode",relative:rel,kind:"opencode-orphan"})
+                }
+            }
+        }
+    }
+    candidates
+}
+
+@derive(std.Json)
+struct RecoveredHeader {id:str,projectID:str,title:str}

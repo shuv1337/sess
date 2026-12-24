@@ -1,0 +1,11 @@
+Package {
+    name: "sess.storage"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep {name:"sess.model"},Dep{name:"sess.redaction",allow_ffi:true}]
+    ffi: .Some {value:Ffi {
+        symbols:["sqlite3_*","memcpy"],
+        macos:Link {libs:["sqlite3"]},
+        linux:Link {libs:["sqlite3"]},
+    }}
+}

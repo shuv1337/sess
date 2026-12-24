@@ -1,0 +1,86 @@
+namespace sess.cli
+
+fn cursor_id(stem:str)->str {
+    if stem.starts_with("agent-"){stem[6..stem.len()].clone()}else{stem.clone()}
+}
+fn cursor_related(s:str,path:str)->bool {
+    if s==path {return true}
+    let anchor=std.text.rsplit_once(s,"/") catch {_=>return false}
+    let folder=anchor.before.clone()
+    if path.starts_with("$folder/compaction/") {return true}
+    let expected:Option<str>=if folder.ends_with("/subagents") {
+        let up:Option<str>=try {std.text.rsplit_once(folder,"/")?.before}
+        if up is .Some(p) {try {std.text.rsplit_once(p,"/")?.after}}else{.None}
+    }else{try {std.text.rsplit_once(anchor.after,".")?.before}}
+    if expected.is_none() {return false}
+    let id=cursor_id(expected??"")
+    let family=std.text.split_once(s,"/projects/") catch {_=>return false}
+    if !path.starts_with("${family.before}/chats/") {return false}
+    let parent=std.text.rsplit_once(path,"/") catch {_=>return false}
+    let chat=std.text.rsplit_once(parent.before,"/") catch {_=>return false}
+    parent.after=="meta.json"&&chat.after==id
+}
+fn plausible_compound(root:std.os.DirFd,s:sess.discovery.Source,paths:[str],mut budget:u64)->bool
+    needs {std.os.Libc,std.sys.Fs} fails {CliError} {
+    if s.kind=="cursor-compound" {
+        for p in paths {if cursor_related(s.relative,p) {return true}}
+        return false
+    }
+    if s.kind!="opencode-legacy" {return false}
+    let located=std.text.split_once(s.relative,"/session/") catch {_=>fail .Input}
+    let base=located.before
+    let need_id=false
+    for p in paths {
+        if p==s.relative || p.starts_with("$base/part/") {return true}
+        if p.starts_with("$base/message/") {need_id=true}
+    }
+    if !need_id {return false}
+    let blob=sess.discovery.read_source(root,s.relative,16777216u64) catch {_=>fail .Input}
+    if blob.len()>67108864u64-budget {fail .Input}
+    budget+=blob.len()
+    let id=sess.connectors.legacy_session_id(blob.view_of()) catch {_=>fail .Input}
+    for p in paths {if p.starts_with("$base/message/$id/") {return true}}
+    false
+}
+fn scoped_compound_input(db:sess.storage.Db,h:Home,move v:sess.discovery.CompositeRecord,safety:str,red:sess.redaction.Redactor,
+    latest:Map<str,NativeReceipt>,mut consumed:Map<str,bool>,mut budget:u64,anchor:Option<str>)->Option<sess.storage.TicketedReceiptInput>
+    needs {sess.storage.Sqlite,sess.redaction.Pcre} fails {CliError} {
+    let affected=false
+    for r in v.receipts {
+        if r.size>67108864u64-budget {fail .Input}
+        budget+=r.size
+        let changed:Option<NativeReceipt>=try latest.get(r.path)
+        if changed.is_some() {affected=true}
+    }
+    if !affected {return .None}
+    let prior=sess.storage.prior_receipt_set(db,h.host,v.conversation.agent,v.conversation.source_id) catch {_=>fail .Storage}
+    let by_path=Map.new<str,str>()
+    for r in prior.files {
+        if r.kind!="file" && anchor!=.Some(r.logical_path.clone()) {fail .Input}
+        by_path.insert(r.logical_path.clone(),"${r.kind}:${r.sha256}:${r.blake3}")
+    }
+    let proofs=Vec.new<sess.storage.MigrationFileReceipt>()
+    let current=Map.new<str,bool>()
+    for r in v.receipts {
+        let kind=if anchor==.Some(r.path.clone()) {"sqlite"}else{"file"}
+        let claim:Option<NativeReceipt>=try latest.get(r.path)
+        if claim is .Some(c) {
+            if c.sha256!=r.sha256 || c.size_bytes!=r.size {fail .Input}
+            consumed.insert(r.path.clone(),true)
+        } else {
+            let name:Option<str>=try by_path.get(r.path)
+            if name!=.Some("$kind:${r.sha256}:${r.blake3}") {fail .Input}
+        }
+        current.insert(r.path.clone(),true)
+        proofs.push(sess.storage.MigrationFileReceipt{logical_path:r.path.clone(),sha256:r.sha256.clone(),blake3:r.blake3.clone(),kind})
+    }
+    // No implicit removals: a missing prior companion has no ordinary
+    // positive receipt proving a deletion. Leave old indexed state untouched.
+    for (path,_) in by_path.entries() {
+        let found:Option<bool>=try current.get(path)
+        if found.is_none() {fail .Input}
+    }
+    let fp="home-composite-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$safety:${v.metadata.fingerprint}"
+    let input=prepared_input(move v.conversation,fp,v.metadata,red)?
+    .Some(sess.storage.TicketedReceiptInput{input:move input,evidence:proofs,verify_prior:true,prior_fingerprint:prior.fingerprint.clone(),merged_sqlite:anchor.clone()})
+}

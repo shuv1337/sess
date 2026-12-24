@@ -1,0 +1,57 @@
+namespace sess.remote_cli
+
+priv layer VerifyGrant(scope:Option<str>,host:str,revoked:bool):sess.recall.SnapshotAuthority {
+    fn grant()->Option<sess.recall.SnapshotGrant>{
+        .Some(sess.recall.SnapshotGrant{revision:"synthetic",expected_sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            host:host.clone(),project_path:scope.clone(),redaction_policy:sess.redaction.VERSION,completed:true,expires_ms:1000})
+    }
+    fn detached_bytes(_:str)->Option<std.bytes.Bytes>{.None}
+    fn still_authorized(revision:str,sha:str)->bool{
+        !revoked&&revision=="synthetic"&&sha=="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+}
+priv layer FixtureMount(move pin:sess.archive_receive.KernelMountPin,info:str):sess.archive.ArchiveGuard needs {std.os.Libc} {
+    fn admit(root:std.os.Fd)->bool{sess.archive_receive.attest_mountinfo(root,pin,info)}
+}
+test "remote Verify composes host scope, local detached grant, kernel-attestation fixture and exact body hash" {
+    provide {std.sys.SystemFs,std.os.Libc,std.sys.Clock.Fixed,sess.storage.Sqlite} {
+        let tmp=std.r#test.TempDir.new_in("/tmp","sess-verify-rpc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("raw/fixture/home")?)?
+        std.sys.write_text(tmp.join(".archive-marker")?,"fixture marker")?
+        let entry=tmp.join("raw/fixture/home/fixture.jsonl")?
+        std.sys.write_text(entry,"only synthetic content")?
+        let f=std.os.open(tmp.path(),std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move f)
+        let st=f.fstat()?
+        let device=std.sys.stat_dev(st)
+        let major=((device>>8)&0xfffu64)|((device>>32)&0xfffff000u64)
+        let minor=(device&0xffu64)|((device>>12)&0xffffff00u64)
+        let marker=std.enc.hex_32(std.crypto.sha256(b"fixture marker"))
+        let pin=sess.archive_receive.KernelMountPin{mount:sess.archive_receive.MountExpectation{
+            mountpoint:"/fixture",source:"fixture:/nfs",filesystem:"nfs4"},device,
+            inode:std.sys.stat_ino(st),marker_sha:marker.clone(),marker_lf_sha:marker}
+        let mount="3 0 $major:$minor / /fixture rw - nfs4 fixture:/nfs rw"
+        let sha=std.enc.hex_32(std.crypto.sha256(b"only synthetic content"))
+        let db=tmp.join("ledger.db")?
+        sess.storage.record_archive_transaction(db,sess.storage.LedgerTransaction{host:"fixture",logical:"home/fixture.jsonl",at:123i64,members:[
+            sess.storage.LedgerWrite{relative:"home/fixture.jsonl",raw_class:"raw_live",sha256:sha.clone(),size:22i64}]})?
+        let body=std.bytes.of_str("{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"verify\",\"request\":{\"host\":\"fixture\",\"logicalPath\":\"home/fixture.jsonl\",\"sha256\":\"$sha\"}}")
+        provide {FixtureMount(pin.clone(),mount.clone())} {
+            let proven=provide {VerifyGrant(.None,"fixture",false)} {sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)}
+            assert proven.code==0u8&&proven.body.contains("\"verified\":true")&&!proven.body.contains("synthetic content")
+            let scoped=provide {VerifyGrant(.Some("/fixture"),"fixture",false)} {sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)}
+            let wrong=provide {VerifyGrant(.None,"other",false)} {sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)}
+            let revoked=provide {VerifyGrant(.None,"fixture",true)} {sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)}
+            assert scoped.code==1u8&&wrong.code==1u8&&revoked.code==1u8
+            std.sys.write_text(entry,"changed")?
+            let drift=provide {VerifyGrant(.None,"fixture",false)} {sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)}
+            assert drift.code==1u8&&drift.body.contains("digest_or_file_missing")
+        }
+        let swapped="3 0 $major:$minor / /fixture rw - nfs4 wrong:/nfs rw"
+        provide {FixtureMount(move pin,swapped),VerifyGrant(.None,"fixture",false)} {
+            let refusal=sess.recall.serve_archive_rpc(body.view_of(),0i64,f,db,4096)
+            assert refusal.code==1u8&&refusal.body.contains("nas_guard_failed")
+        }
+    }
+}

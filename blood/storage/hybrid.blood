@@ -1,0 +1,102 @@
+namespace sess.storage
+
+@derive(std.Json)
+pub struct EmbeddingRow {pub id:i64,pub vector:Vec<f64>}
+@derive(std.Json)
+pub struct EmbeddingSnapshot {
+    pub schema:str,pub host:str,pub query:str,pub model:str,pub query_vector:Vec<f64>,
+    pub rows:Vec<EmbeddingRow>,
+}
+struct Neighbor {id:i64,score:f64}
+fn cosine(a:[f64],b:[f64])->f64 fails {DbError} {
+    if a.len!=b.len || a.len==0 || a.len>4096 {fail .Query}
+    let dot=0.0f64
+    let p=0.0f64
+    let q=0.0f64
+    for i in 0..a.len {
+        let x=a[i];let y=b[i]
+        if !x.is_finite() || !y.is_finite() || x>1000000.0f64 || x< -1000000.0f64 ||
+            y>1000000.0f64 || y< -1000000.0f64 {fail .Query}
+        dot+=x*y;p+=x*x;q+=y*y
+    }
+    if p==0.0f64 || q==0.0f64 {return 0.0f64}
+    dot/(std.f64.sqrt(p)*std.f64.sqrt(q))
+}
+@derive(Copy)
+struct Fusion {at:u64,score:f64}
+fn hybrid_order(docs:[sess.model.SearchHit],neighbors:Map<i64,u64>,k:u64)->Vec<Fusion> {
+    let out=Vec.new<Fusion>()
+    for i in 0..docs.len {
+        let n:Option<u64>=try neighbors.get(docs[i].id)
+        let score=1.0f64/(k+i+1).to_f64()
+        if n is .Some(rank) {score+=1.0f64/(k+rank).to_f64()}
+        out.push(Fusion{at:i,score})
+    }
+    out.sort_by(|a,b| if a.score>b.score {.Less} else if a.score<b.score {.Greater} else if a.at<b.at {.Less} else if a.at>b.at {.Greater} else {.Equal})
+    out
+}
+/// RRF boosts only scoped lexical candidates. Explicit export format and
+/// bounded lexical set, no inference, network request, or ambient model.
+pub fn query_hybrid(db:Db,f:Filter,ranking:Ranking,now:i64,snapshot:EmbeddingSnapshot,k:u64)
+    ->Results needs {Sqlite} fails {DbError} {
+    if snapshot.schema!="sess.native-embedding-snapshot.v1" || snapshot.query!=f.query ||
+       snapshot.model.is_empty() || snapshot.model.len()>128 || snapshot.rows.len()>8192 ||
+       snapshot.query_vector.len()==0 || snapshot.query_vector.len()>4096 || k>10000 ||
+       f.limit<1 || f.limit>1000 || f.offset<0 || f.offset>1000000 {fail .Query}
+    let .Some(h)=f.host else {fail .Query}
+    if !sess.model.valid_host(h) || h!=snapshot.host {fail .Query}
+    let retrieval=Filter{query:f.query.clone(),host:f.host.clone(),agent:f.agent.clone(),workspace:f.workspace.clone(),
+        since:f.since,until:f.until,limit:1000,offset:0,relevance:f.relevance}
+    let lexical=query_ranked(db,retrieval,ranking,now)?
+    // No partially reranked page or deceptively complete totals.
+    if lexical.total>1000 || lexical.hits.len().to_i64()!=lexical.total {fail .Query}
+    let scope=prepare(db,"SELECT 1 FROM conversations WHERE id=?1 AND host=?2 AND (?3 IS NULL OR agent=?3) AND ${workspace_sql("workspace","?4",false)} AND started BETWEEN ?5 AND ?6")?
+    defer finalize(move scope)
+    let seen=Map.new<i64,bool>()
+    let scores=Vec.new<Neighbor>()
+    let _=cosine(snapshot.query_vector,snapshot.query_vector)?
+    for row in snapshot.rows {
+        let already:Option<bool>=try seen.get(row.id)
+        if row.id<=0 || already.is_some() {fail .Query}
+        seen.insert(row.id,true)
+        if Sqlite.reset(scope.raw)!=0 || Sqlite.clear(scope.raw)!=0 {fail .Read}
+        num(scope,1,row.id)?;bind(scope,2,h)?;bind_opt(scope,3,f.agent)?;bind_opt(scope,4,f.workspace)?
+        num(scope,5,f.since)?;num(scope,6,f.until)?
+        let status=Sqlite.step(scope.raw)
+        if status==101 {continue}
+        if status!=100 {fail .Read}
+        let score=cosine(snapshot.query_vector,row.vector)?
+        scores.push(Neighbor{id:row.id,score})
+    }
+    scores.sort_by(|a,b| if a.score>b.score {.Less} else if a.score<b.score {.Greater} else if a.id<b.id {.Less} else if a.id>b.id {.Greater} else {.Equal})
+    let positions=Map.new<i64,u64>()
+    for i in 0..std.num.min(scores.len(),50u64) {positions.insert(scores[i].id,i+1)}
+    let ranked=hybrid_order(lexical.hits,positions,k)
+    let out=Vec.new<sess.model.SearchHit>()
+    for at in f.offset.to_u64()..std.num.min((f.offset+f.limit).to_u64(),ranked.len()) {
+        let h1=lexical.hits[ranked[at].at]
+        out.push(sess.model.SearchHit{id:h1.id,agent:h1.agent.clone(),title:h1.title.clone(),workspace:h1.workspace.clone(),
+            host:h1.host.clone(),source:h1.source.clone(),started:h1.started,match_count:h1.match_count,snippet:h1.snippet.clone()})
+    }
+    Results{hits:move out,total:lexical.total}
+}
+
+test "Detached RRF boosts a scoped lexical neighbor and cannot inject a nonmatch" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let a=fixture("fixture lexeme")
+        let first=upsert(db,"host","f1",a)?
+        let b=fixture("fixture lexeme")
+        b.source_id="second";b.started_at=6;b.ended_at=7
+        let _=upsert(db,"host","f2",b)?
+        let c=fixture("red herring")
+        c.source_id="alien"
+        let other=upsert(db,"other-host","f3",c)?
+        let f=Filter{query:"lexeme",host:.Some("host"),agent:.None,workspace:.None,since:0,until:50,offset:0,limit:1,relevance:false}
+        let emb=EmbeddingSnapshot{schema:"sess.native-embedding-snapshot.v1",host:"host",query:"lexeme",model:"fixture",
+            query_vector:[1.0f64,0.0f64],rows:[EmbeddingRow{id:first.id,vector:[0.5f64,0.5f64]},EmbeddingRow{id:other.id,vector:[1.0f64,0.0f64]}]}
+        let fused=query_hybrid(db,f,.Newest,8,emb,60)?
+        assert fused.total==2 && fused.hits[0].id==first.id
+    }
+}

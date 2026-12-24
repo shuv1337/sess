@@ -1,0 +1,84 @@
+namespace sess.storage
+
+const SHA_A:str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const SHA_B:str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const B3_A:str="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+const B3_B:str="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+fn prepare_legacy(path:str) needs {Sqlite} fails {DbError} {
+    let out:[u64;1]=[0u64]
+    if Sqlite.open(bytes_0(path),mut out,0x01010006,0)!=0 || out[0]==0 {fail .Open}
+    let db=Db{raw:out[0]}
+    defer db_close(move db)
+    exec(db,"CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at INTEGER); INSERT INTO schema_migrations VALUES(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0);
+      CREATE TABLE conversations(id,host,agent,external_id,source_fingerprint,parent_external_id,logical_session_id,title,workspace,started_at,ended_at,is_synthetic,record_kind);
+      INSERT INTO conversations VALUES(1,'fixture','codex','same','$SHA_A',NULL,'same',NULL,NULL,0,0,0,'top_level');
+      CREATE TABLE messages(id,conversation_id,idx,role,content,timestamp,model);
+      CREATE TABLE usage_events(conversation_id,timestamp,provider,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,reported_total_tokens,actual_cost_usd,estimated_cost_usd,cost_status,cost_source,task,billing_base_url,billing_mode,pricing_version,cost_currency,request_attempts,interval_start,interval_end);
+      CREATE TABLE conversation_links(conversation_id,link_kind,agent,external_id);
+      CREATE TABLE conversation_source_digests(conversation_id,host,logical_path,sha256);
+      INSERT INTO conversation_source_digests VALUES(1,'fixture','home/a.jsonl','$SHA_A'),(1,'fixture','home/b.jsonl','$SHA_B');")?
+}
+fn records(a:str,b:str)->Vec<MigrationFileReceipt> {
+    let files=Vec.new<MigrationFileReceipt>()
+    files.push(MigrationFileReceipt{logical_path:a.clone(),sha256:SHA_A,blake3:B3_A,kind:"file"})
+    files.push(MigrationFileReceipt{logical_path:b.clone(),sha256:SHA_B,blake3:B3_B,kind:"file"})
+    files
+}
+
+fn external_proof(all:bool)->Vec<MigrationDigest> {
+    let rows=Vec.new<MigrationDigest>()
+    rows.push(MigrationDigest{host:"fixture",path:"home/a.jsonl",legacy_sha256:SHA_A,new_blake3:B3_A})
+    if all {rows.push(MigrationDigest{host:"fixture",path:"home/b.jsonl",legacy_sha256:SHA_B,new_blake3:B3_B})}
+    rows
+}
+
+test "migration requires complete exact composite source receipts and ignores stale bindings" {
+    provide {Sqlite,std.sys.SystemFs,sess.redaction.Pcre} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-migration-composite")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let prior=t.join("old.db")?;let next_db=t.join("new.db")?
+        prepare_legacy(prior)?
+        let db=db_open(next_db)?
+        defer db_close(move db)
+        let c=sess.model.Conversation{id:"codex:same",source_id:"same",source_path:"home/a.jsonl",agent:"codex",project:.None,cwd:.None,title:.None,started_at:0,ended_at:0,messages:[]}
+        let _=upsert(db,"fixture","composite.fingerprint",c)?
+        let inputs=records("home/a.jsonl","home/b.jsonl")
+        assert (try {record_migration_receipts(db,"fixture","codex","same","stale",inputs)?;false} catch {DbError.Shape=>true,_=>false})
+        assert (try {record_migration_receipts(db,"fixture","codex","same","composite.fingerprint",records("home/a.jsonl","home/a.jsonl"))?;false} catch {DbError.Shape=>true,_=>false})
+        assert (try {record_migration_receipts(db,"fixture","codex","same","composite.fingerprint",records("home/a.jsonl","home/../b.jsonl"))?;false} catch {DbError.Shape=>true,_=>false})
+        record_migration_receipts(db,"fixture","codex","same","composite.fingerprint",inputs)?
+        let good=migration_report(prior,next_db,external_proof(true))?
+        assert good.ready && good.composite_sources_verified==1 && good.source_digests_verified==2
+        let partial=migration_report(prior,next_db,external_proof(false))?
+        assert !partial.ready && partial.unverified_source==1 && partial.source_digests_verified==1
+        exec(db,"UPDATE conversations SET fingerprint='new-revision'")?
+        let stale=migration_report(prior,next_db,external_proof(true))?
+        assert !stale.ready && stale.composite_sources_verified==0
+    }
+}
+
+test "native SQLite receipt is diagnosed but cannot stand in for unrecorded legacy store provenance" {
+    provide {Sqlite,std.sys.SystemFs,sess.redaction.Pcre} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-migration-db")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let prior=t.join("old.db")?;let next_db=t.join("new.db")?
+        prepare_legacy(prior)?
+        let out:[u64;1]=[0u64]
+        assert Sqlite.open(bytes_0(prior),mut out,0x01010002,0)==0
+        {
+            let legacy=Db{raw:out[0]}
+            defer db_close(move legacy)
+            exec(legacy,"DELETE FROM conversation_source_digests; UPDATE conversations SET agent='hermes';")?
+        }
+        let db=db_open(next_db)?
+        defer db_close(move db)
+        let c=sess.model.Conversation{id:"hermes:same",source_id:"same",source_path:"home/.hermes/state.db#hermes:same",agent:"hermes",project:.None,cwd:.None,title:.None,started_at:0,ended_at:0,messages:[]}
+        let _=upsert(db,"fixture","provider-db:normalized",c)?
+        record_migration_receipts(db,"fixture","hermes","same","provider-db:normalized",[
+            MigrationFileReceipt{logical_path:"home/.hermes/state.db",sha256:SHA_A,blake3:B3_A,kind:"sqlite"}
+        ])?
+        let r=migration_report(prior,next_db,[MigrationDigest{host:"fixture",path:"home/.hermes/state.db",legacy_sha256:SHA_A,new_blake3:B3_A}])?
+        assert r.matched==1 && r.database_receipts_verified==1 && r.unverified_source==1 && !r.ready
+    }
+}

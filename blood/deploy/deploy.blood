@@ -1,0 +1,125 @@
+namespace sess.deploy
+
+@derive(Copy,Eq)
+pub enum DeployError {Invalid,Unavailable,Conflict}
+pub const MINIMUM:[str;4]=["sess","sess-archive-receive","sess-remote","sess-snapshot-publish"]
+const RELEASE_CAP:u64=262144
+const DOC_CAP:u64=65536
+
+@derive(std.Json)
+pub struct ArchivePlan {pub mount:str,pub raw_root:str,pub state:str,pub nfs_source:str,pub nfs_type:str,
+    pub marker:str,pub hosts:Vec<str>}
+@derive(std.Json)
+pub struct RecallPlan {pub name:str,pub host:str,pub project:Option<str>,pub snapshot_dir:str}
+@derive(std.Json)
+pub struct Plan {
+    pub schema:str,pub deployment:str,pub profile:str,pub platform:str,pub commit:str,
+    pub install_root:str,pub local_index:str,pub local_source:str,pub local_host:str,
+    pub archive_index:str,pub archive:Option<ArchivePlan>,pub recall:Vec<RecallPlan>,
+}
+@derive(std.Json)
+pub struct Binary {pub name:str,pub sha256:str,pub bytes:u64}
+@derive(std.Json)
+pub struct Receipt {pub schema:str,pub deployment:str,pub profile:str,pub platform:str,pub commit:str,
+    pub install_root:str,pub release_prefix:str,pub plan_sha256:str,pub release_sha256:str,pub binaries:Vec<Binary>,
+    pub files:Vec<Binary>,pub checks:Vec<str>}
+pub struct TextFile {pub name:str,pub text:str}
+
+fn hex_exact(x:str,n:u64)->bool {
+    if x.len()!=n{return false}
+    for c in std.bytes.of_str(x).view_of(){if (c<48u8||c>57u8)&&(c<97u8||c>102u8){return false}}
+    true
+}
+fn token(x:str,colon:bool)->bool {
+    if x.is_empty()||x.len()>4096{return false}
+    for c in std.bytes.of_str(x).view_of(){
+        if !((c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||
+         c==45u8||c==46u8||c==47u8||c==95u8||colon&&c==58u8){return false}
+    }
+    true
+}
+fn path(x:str)->bool {token(x,false)&&sess.recall.valid_snapshot_scope(x)}
+fn marker(x:str)->bool {
+    if x.is_empty()||x.len()>255||x.trim()!=x{return false}
+    for c in std.bytes.of_str(x).view_of(){
+        if !((c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||c==32u8||c==45u8||c==95u8||c==46u8){return false}
+    }
+    true
+}
+fn below(x:str,parent:str)->bool {x.starts_with("$parent/")}
+fn apart(x:str,y:str)->bool {x!=y&&!below(x,y)&&!below(y,x)}
+fn safe_arch(x:str)->bool {x=="Linux-x86_64"||x=="Linux-aarch64"||x=="Darwin-arm64"}
+pub fn validate(p:Plan)->() fails {DeployError} {
+    if p.schema!="sess-deployment-plan.v1"||!sess.archive.valid_host(p.deployment)||
+        !(p.profile=="stage"||p.profile=="fixture")||!safe_arch(p.platform)||
+        p.profile=="stage"&&!p.platform.starts_with("Linux-")||!hex_exact(p.commit,40)||
+        !path(p.install_root)||!path(p.local_index)||!path(p.local_source)||!path(p.archive_index)||
+        !sess.archive.valid_host(p.local_host)||!apart(p.local_index,p.local_source)||!apart(p.local_index,p.archive_index)||
+        !apart(p.install_root,p.local_index)||!apart(p.install_root,p.local_source)||!apart(p.install_root,p.archive_index)||
+        p.recall.len()>16{fail .Invalid}
+    if p.archive is .Some(a){
+        if !path(a.mount)||!path(a.raw_root)||!below(a.raw_root,a.mount)||!path(a.state)||
+           !apart(a.mount,a.state)||!apart(p.install_root,a.mount)||!apart(p.install_root,a.state)||
+           !apart(p.archive_index,a.mount)||!token(a.nfs_source,true)||!a.nfs_source.contains(":/")||
+           !(a.nfs_type=="nfs"||a.nfs_type=="nfs4")||!marker(a.marker)||a.hosts.len()==0||a.hosts.len()>16{fail .Invalid}
+        let known:Vec<str>=[]
+        for h in a.hosts{
+            if !sess.archive.valid_host(h)||known.contains(h){fail .Invalid}
+            known.push(h.clone())
+        }
+    }
+    let names:Vec<str>=[];let snapshot_roots:Vec<str>=[]
+    for grant in p.recall {
+        if !sess.archive.valid_host(grant.name)||!sess.model.valid_host(grant.host)||!path(grant.snapshot_dir)||
+           names.contains(grant.name)||snapshot_roots.contains(grant.snapshot_dir)||
+           !apart(grant.snapshot_dir,p.archive_index)||!apart(grant.snapshot_dir,p.local_source)||
+           !apart(grant.snapshot_dir,p.local_index)||!apart(grant.snapshot_dir,p.install_root){fail .Invalid}
+        if grant.project is .Some(proj){if !path(proj){fail .Invalid}}
+        if p.archive is .Some(a){if !apart(grant.snapshot_dir,a.mount)||!apart(grant.snapshot_dir,a.state){fail .Invalid}}
+        names.push(grant.name.clone());snapshot_roots.push(grant.snapshot_dir.clone())
+    }
+}
+pub fn prefix(p:Plan)->str {"${p.install_root}/releases/${p.commit}"}
+fn timer(desc:str,unit:str,timing:str)->str {
+    "[Unit]\nDescription=$desc\n\n[Timer]\n$timing\nUnit=$unit\n\n[Install]\nWantedBy=timers.target\n"
+}
+fn service(desc:str,command:str)->str {
+    "[Unit]\nDescription=$desc\nAfter=default.target\n\n[Service]\nType=oneshot\nUMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nNice=10\nIOSchedulingClass=idle\n$command\n"
+}
+fn receiver(p:Plan)->str {"${prefix(p)}/sess-archive-receive --config ${prefix(p)}/etc/receiver.toml"}
+pub fn render(p:Plan)->Vec<TextFile> fails {DeployError} {
+    validate(p)?
+    let out:Vec<TextFile>=[]
+    let dir=prefix(p)
+    let exe="$dir/sess"
+    out.push(TextFile{name:"sess-native-index.service",text:service("Sess native private index",
+        "ExecStart=$exe --data-dir ${p.local_index} --no-semantic index --source-home ${p.local_host}=${p.local_source} --host ${p.local_host}")})
+    out.push(TextFile{name:"sess-native-index.timer",text:timer("Refresh the native private index","sess-native-index.service",
+        "OnStartupSec=2min\nOnUnitActiveSec=15min\nAccuracySec=1min\nPersistent=true")})
+    if p.archive is .Some(a){
+        let rx=receiver(p)
+        out.push(TextFile{name:"receiver.toml",text:"nas_mount = '${a.mount}'\nnas_root = '${a.raw_root}'\nstate_dir = '${a.state}'\nexpected_source = '${a.nfs_source}'\nexpected_fstype = '${a.nfs_type}'\nexpected_marker = '${a.marker}'\n"})
+        for h in a.hosts{
+            let index="sess-native-central-$h.service"
+            let rec="sess-native-reconcile-$h.service"
+            let check="ExecStartPre=$rx check-nas-guard"
+            out.push(TextFile{name:index.clone(),text:service("Index Sess receipts for $h",
+              "$check\nExecStart=$exe --data-dir ${p.archive_index} --no-semantic index --archive-home $h=${a.state}/view/$h --host $h --paths-from ${a.state}/receipts/$h.jsonl")})
+            out.push(TextFile{name:"sess-native-central-$h.timer",text:timer("Refresh Sess central index for $h",index,
+                "OnStartupSec=5min\nOnUnitActiveSec=5min\nAccuracySec=1min")})
+            out.push(TextFile{name:rec.clone(),text:service("Reconcile native archive ledger for $h",
+                "$check\nExecStart=$rx reconcile $h")})
+            out.push(TextFile{name:"sess-native-reconcile-$h.timer",text:timer("Reconcile native archive ledger for $h",rec,
+                "OnCalendar=daily\nRandomizedDelaySec=30min\nPersistent=true")})
+            out.push(TextFile{name:"receive-$h.authorized_keys.example",
+                text:"# Template only. Add one separately verified per-host public key; this placeholder cannot authenticate.\nrestrict,command=\"$rx receive $h\" INSERT_APPROVED_PUBLIC_KEY\n"})
+        }
+    }
+    for grant in p.recall {
+        let scope=if grant.project is .Some(x){"--scope-project $x"}else{"--host-wide"}
+        let cmd="$dir/sess-remote --serve-stdin --snapshot-root ${grant.snapshot_dir} --scope-host ${grant.host} $scope"
+        out.push(TextFile{name:"recall-${grant.name}.authorized_keys.example",
+            text:"# Template only. Use a distinct read-only grant key and owner-private detached snapshot.\nrestrict,command=\"$cmd\" INSERT_APPROVED_PUBLIC_KEY\n"})
+    }
+    move out
+}

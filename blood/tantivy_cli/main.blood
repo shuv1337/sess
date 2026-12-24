@@ -1,0 +1,68 @@
+namespace sess.tantivy_cli
+
+extern service PrivateFiles {fn mask(mode:u32)->u32="umask";}
+
+@derive(Copy)
+enum CliError { Arguments, Storage, Output }
+fn output(message:str) needs {std.sys.Stdio} fails {CliError} {
+    std.sys.Stdio.write_out(std.bytes.of_str("$message\n")) catch {_=>fail .Output}
+}
+fn command(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,sess.storage.Sqlite,std.os.Libc} fails {CliError} {
+    if args.len<2 {fail .Arguments}
+    let p=args[1]
+    if !p.starts_with("/") {fail .Arguments}
+    if args[0]=="init-packed" {
+        if args.len!=2 || p.ends_with("/") {fail .Arguments}
+        let parent=std.text.rsplit_once(p,"/") catch {_=>fail .Arguments}
+        let stat=std.sys.Fs.lstat(parent.before) catch {_=>fail .Arguments}
+        if stat.kind!=.Dir || (stat.mode&511)!=448 {fail .Arguments}
+        if parent.after=="."||parent.after==".."||parent.after.is_empty(){fail .Arguments}
+        let guard=sess.discovery.open_root(parent.before) catch {_=>fail .Arguments}
+        defer std.os.DirFd.close_quiet(move guard)
+        let owner=guard.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Arguments}
+        if std.sys.stat_uid(owner)!=(std.os.current_euid() ?? {fail .Arguments}) ||
+            std.sys.stat_mode(owner)!=16832u16{fail .Arguments}
+        // lstat followed by ordinary CREATE is not exclusive. Reserve the
+        // name before the SQLite opener so an existing empty file is refused.
+        let reserved=std.os.open(p,std.os.O_RDWR|std.os.O_CLOEXEC|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow(),384u32) catch {_=>fail .Arguments}
+        std.os.close_quiet(move reserved)
+        let db=sess.storage.db_open(p) catch {_=>fail .Storage}
+        defer sess.storage.db_close(move db)
+        sess.storage.initialize_packed_empty(db) catch {_=>fail .Storage}
+        output("{\"schema_version\":4,\"profile\":\"packed\"}")?
+        return 0
+    }
+    let st=std.sys.Fs.lstat(p) catch {_=>fail .Arguments}
+    if st.kind!=.File || (st.mode&63)!=0 {fail .Arguments}
+    if args[0]=="build" {
+        if args.len!=2 {fail .Arguments}
+        let db=sess.storage.db_open(p) catch {_=>fail .Storage}
+        defer sess.storage.db_close(move db)
+        let d=sess.storage.rebuild_stock_lexical(db) catch {_=>fail .Storage}
+        output("{\"lexical_documents\":$d}")?
+        return 0
+    }
+    if args[0]!="search" || args.len<4 || args.len>7 {fail .Arguments}
+    let rank:sess.storage.Ranking=match args[2] {
+        "recent"=>.Recent,"balanced"=>.Balanced,"relevance"=>.Relevance,"newest"=>.Newest,"oldest"=>.Oldest,_=>fail .Arguments,
+    }
+    let off=if args.len>4 {std.num.parse_i64(args[4]) ?? {fail .Arguments}} else {0}
+    let size=if args.len>5 {std.num.parse_i64(args[5]) ?? {fail .Arguments}} else {20}
+    let host:Option<str>=if args.len>6 {.Some(args[6].clone())}else{.None}
+    let db=sess.storage.db_open_read(p) catch {_=>fail .Storage}
+    defer sess.storage.db_close(move db)
+    let now=std.sys.Clock.wall().ns/1000000i64
+    let f=sess.storage.Filter{query:args[3].clone(),host,agent:.None,workspace:.None,since:std.i64.MIN,until:std.i64.MAX,offset:off,limit:size,relevance:false}
+    let r=sess.storage.query_stock_lexical(db,f,rank,now) catch {_=>fail .Storage}
+    output(std.json.encode(r))?
+    0
+}
+pub fn main()->u8 {
+    provide {std.sys.Host,sess.storage.Sqlite,PrivateFiles,std.os.Libc} {
+        let _=PrivateFiles.mask(63u32)
+        try {command(std.os.args())?} catch {
+            CliError.Arguments=>{std.sys.Stdio.eprintln("Usage: sess-lexical init-packed NEW_PRIVATE_DATABASE | build PRIVATE_DATABASE | search PRIVATE_DATABASE RANK QUERY [OFFSET LIMIT HOST]");2u8},
+            _=>{std.sys.Stdio.eprintln("No compatible current lexical snapshot; rebuild it on the explicit private candidate.");1u8},
+        }
+    }
+}

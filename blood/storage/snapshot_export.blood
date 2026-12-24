@@ -1,0 +1,100 @@
+namespace sess.storage
+
+pub extern service SnapshotExport {
+    fn serialize(db:u64,@ptr schema:[u8],@ptr mut length:[i64],flags:u32)->u64 = "sqlite3_serialize";
+    fn free(bytes:u64)->() = "sqlite3_free";
+}
+pub struct ExportSession {pub id:i64,pub agent:str,pub title:str,pub workspace:str,pub started:i64,pub ended:i64}
+pub struct ExportLine {pub seq:i64,pub role:str,pub content:str,pub timestamp:i64}
+pub fn export_reader(path:str)->Db needs {Sqlite} fails {DbError} {
+    if path.len()==0||path.len()>4096{fail .Shape}
+    for b in std.bytes.of_str(path).view_of(){if b==0u8{fail .Shape}}
+    let ptr:[u64;1]=[0]
+    if Sqlite.open(bytes_0(path),mut ptr,0x01010001,0)!=0||ptr[0]==0 {
+        if ptr[0]!=0 {let _=Sqlite.close(ptr[0])}
+        fail .Open
+    }
+    let db=Db{raw:ptr[0]}
+    errdefer db_close(move db)
+    exec(db,"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1500; BEGIN;")?
+    let app=prepare(db,"PRAGMA application_id")?
+    defer finalize(move app)
+    let ver=prepare(db,"PRAGMA user_version")?
+    defer finalize(move ver)
+    if Sqlite.step(app.raw)!=100||Sqlite.read_int(app.raw,0)!=1936028482||
+        Sqlite.step(ver.raw)!=100||(Sqlite.read_int(ver.raw,0)!=1&&Sqlite.read_int(ver.raw,0)!=2&&Sqlite.read_int(ver.raw,0)!=3&&Sqlite.read_int(ver.raw,0)!=4){fail .Version}
+    move db
+}
+pub fn export_sessions(db:Db,host:str,scope:Option<str>)->Vec<ExportSession> needs {Sqlite} fails {DbError} {
+    if frozen_file_plan_complete(db,host)?==.Some(false){fail .Shape}
+    if legacy_host_retained(db,host)?{fail .Shape}
+    let cmd=prepare(db,"SELECT id,agent,title,workspace,started,ended FROM conversations WHERE host=?1 AND (?2 IS NULL OR workspace=?2) ORDER BY id LIMIT 10001")?
+    defer finalize(move cmd)
+    bind(cmd,1,host)?;bind_opt(cmd,2,scope)?
+    let out:Vec<ExportSession>=[]
+    loop {
+        let s=Sqlite.step(cmd.raw)
+        if s==101{break}
+        if s!=100||out.len()>=10000{fail .Read}
+        let id=Sqlite.read_int(cmd.raw,0)
+        let agent=text(cmd,1)?
+        if id<=0||!sess.model.known_agent(agent){fail .Shape}
+        out.push(ExportSession{id,agent:move agent,title:text(cmd,2)?,workspace:text(cmd,3)?,started:Sqlite.read_int(cmd.raw,4),ended:Sqlite.read_int(cmd.raw,5)})
+    }
+    move out
+}
+pub fn export_lines(db:Db,id:i64)->Vec<ExportLine> needs {Sqlite} fails {DbError} {
+    let cmd=prepare(db,"SELECT seq,role,content,timestamp FROM messages WHERE conversation=?1 ORDER BY seq LIMIT 10001")?
+    defer finalize(move cmd)
+    num(cmd,1,id)?
+    let out:Vec<ExportLine>=[]
+    let total:u64=0
+    loop {
+        let s=Sqlite.step(cmd.raw)
+        if s==101{break}
+        if s!=100||out.len()>=10000{fail .Read}
+        let role=text(cmd,1)?
+        let content=text(cmd,2)?
+        let seq=Sqlite.read_int(cmd.raw,0)
+        total+=content.len()
+        if !sess.model.valid_role(role)||total>8388608||seq!=out.len().to_i64(){fail .Shape}
+        out.push(ExportLine{seq,role:move role,content:move content,timestamp:Sqlite.read_int(cmd.raw,3)})
+    }
+    move out
+}
+pub fn import_redacted_rows(db:Db,host:str,row:ExportSession,lines:[ExportLine])->()
+    needs {Sqlite} fails {DbError} {
+    if row.id<=0||row.ended<row.started||!sess.model.known_agent(row.agent)||!sess.model.valid_host(host){fail .Shape}
+    let repopulate=stock_clean(db)?
+    let cmd=prepare(db,"INSERT INTO conversations(id,host,agent,source,path,fingerprint,title,workspace,started,ended) VALUES(?1,?2,?3,?4,'/detached','content-redacted',?5,?6,?7,?8)")?
+    defer finalize(move cmd)
+    num(cmd,1,row.id)?;bind(cmd,2,host)?;bind(cmd,3,row.agent)?;bind(cmd,4,"detached:${row.id}")?
+    bind_opt(cmd,5,if row.title.is_empty(){.None}else{.Some(row.title.clone())})?
+    bind_opt(cmd,6,if row.workspace.is_empty(){.None}else{.Some(row.workspace.clone())})?
+    num(cmd,7,row.started)?;num(cmd,8,row.ended)?;done(cmd)?
+    let stmt=prepare(db,"INSERT INTO messages(conversation,seq,role,content,timestamp) VALUES(?1,?2,?3,?4,?5)")?
+    defer finalize(move stmt)
+    for line in lines {
+        num(stmt,1,row.id)?;num(stmt,2,line.seq)?;bind(stmt,3,line.role)?;bind(stmt,4,line.content)?;num(stmt,5,line.timestamp)?
+        done(stmt)?
+        if Sqlite.reset(stmt.raw)!=0||Sqlite.clear(stmt.raw)!=0{fail .Write}
+    }
+    if repopulate {stock_update_after_upsert(db,row.id)?}
+}
+pub fn immutable_export(db:Db)->std.bytes.Bytes needs {Sqlite,SnapshotExport} fails {DbError} {
+    let sizes:[i64;1]=[0i64]
+    let ptr=SnapshotExport.serialize(db.raw,bytes_0("main"),mut sizes,0u32)
+    if ptr==0u64 {fail .Read}
+    defer SnapshotExport.free(ptr)
+    if sizes[0]<100i64||sizes[0]>67108864i64{fail .Shape}
+    let o=std.bytes.Bytes.new()
+    let chunk:[u8;16384]=[0u8;16384]
+    let read:u64=0
+    while read<sizes[0].to_u64(){
+        let get=std.num.min(sizes[0].to_u64()-read,16384u64)
+        let _=Sqlite.copy(mut chunk,ptr+read,get)
+        o.push_bytes(chunk[..get])
+        read+=get
+    }
+    move o
+}

@@ -1,0 +1,248 @@
+namespace sess.storage
+
+@derive(std.Json)
+pub struct MigrationReport {
+    pub schema:str,pub ready:bool,
+    pub old_conversations:i64,pub new_conversations:i64,pub matched:i64,pub missing:i64,pub additional:i64,
+    pub unkeyed:i64,pub ambiguous:i64,pub renumbered:i64,pub message_drift:i64,pub usage_drift:i64,
+    pub lineage_drift:i64,pub conversation_metadata_drift:i64,pub unverified_source:i64,pub legacy_only_metadata:i64,
+    pub old_raw_digests:i64,pub source_digests_verified:i64,pub composite_sources_verified:i64,
+    pub database_receipts_verified:i64,pub usage_event_drift:i64,pub legacy_receipt_fold_drift:i64,pub legacy_wrapped_fingerprints:i64,
+    pub historical_bound_rows:i64,pub expected_redacted_messages:i64,pub expected_redacted_titles:i64,
+    pub legacy_estimated_cost_rows:i64,pub legacy_rich_usage_rows:i64,pub legacy_message_model_rows:i64,pub usage_cost_provenance_drift:i64,
+}
+
+pub struct MigrationDigest {pub host:str,pub path:str,pub legacy_sha256:str,pub new_blake3:str}
+const OLD_SUM:str="SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(reasoning_tokens),0),coalesce(sum(total_tokens),0),count(actual_cost_usd),CAST(round(coalesce(sum(actual_cost_usd),0)*1000000) AS INTEGER) FROM usage_events WHERE conversation_id=?1"
+const OLD_LEDGER:str="SELECT CAST(coalesce(timestamp,0) AS TEXT),coalesce(provider,''),coalesce(model,''),CAST(input_tokens AS TEXT),CAST(output_tokens AS TEXT),CAST(cache_read_tokens AS TEXT),CAST(cache_write_tokens AS TEXT),CAST(reasoning_tokens AS TEXT),CAST(total_tokens AS TEXT),coalesce(CAST(reported_total_tokens AS TEXT),''),coalesce(CAST(CAST(round(actual_cost_usd*1000000) AS INTEGER) AS TEXT),'') FROM usage_events WHERE conversation_id=?1 ORDER BY 1,2,3,4,5,6,7,8,9,10,11"
+const NEW_LEDGER:str="SELECT CAST(at_ms AS TEXT),coalesce(provider,''),coalesce(model,''),CAST(input_tokens AS TEXT),CAST(output_tokens AS TEXT),CAST(cache_read AS TEXT),CAST(cache_write AS TEXT),CAST(reasoning AS TEXT),CAST(total AS TEXT),coalesce(CAST(reported_total AS TEXT),''),coalesce(CAST(cost_micros AS TEXT),'') FROM usage_events WHERE conversation=?1 ORDER BY 1,2,3,4,5,6,7,8,9,10,11"
+const OLD_COST_FACTS:str="SELECT CAST(coalesce(timestamp,0) AS TEXT),coalesce(provider,''),coalesce(model,''),CAST(input_tokens AS TEXT),CAST(output_tokens AS TEXT),CAST(cache_read_tokens AS TEXT),CAST(cache_write_tokens AS TEXT),CAST(reasoning_tokens AS TEXT),CAST(total_tokens AS TEXT),coalesce(CAST(reported_total_tokens AS TEXT),''),coalesce(CAST(actual_cost_usd AS TEXT),''),coalesce(CAST(estimated_cost_usd AS TEXT),''),coalesce(cost_status,''),coalesce(cost_source,''),coalesce(cost_currency,'') FROM usage_events WHERE conversation_id=?1 AND (actual_cost_usd IS NOT NULL OR estimated_cost_usd IS NOT NULL OR coalesce(cost_status,'unknown') NOT IN ('unknown','')) ORDER BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+const NEW_COST_FACTS:str="SELECT CAST(u.at_ms AS TEXT),coalesce(u.provider,''),coalesce(u.model,''),CAST(u.input_tokens AS TEXT),CAST(u.output_tokens AS TEXT),CAST(u.cache_read AS TEXT),CAST(u.cache_write AS TEXT),CAST(u.reasoning AS TEXT),CAST(u.total AS TEXT),coalesce(CAST(u.reported_total AS TEXT),''),coalesce(CAST(f.actual_usd AS TEXT),''),coalesce(CAST(f.estimated_usd AS TEXT),''),f.cost_status,coalesce(f.cost_source,''),coalesce(f.cost_currency,'') FROM usage_events u JOIN usage_facts f ON f.conversation=u.conversation AND f.event=u.event WHERE u.conversation=?1 AND (f.actual_usd IS NOT NULL OR f.estimated_usd IS NOT NULL OR f.cost_status NOT IN ('unknown','')) ORDER BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+const NEW_SUM:str="SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read),0),coalesce(sum(cache_write),0),coalesce(sum(reasoning),0),coalesce(sum(total),0),count(cost_micros),coalesce(sum(cost_micros),0) FROM usage_events WHERE conversation=?1"
+
+fn migration_scalar(db:Db,sql:str)->i64 needs {Sqlite} fails {DbError} {
+    let s=prepare(db,sql)?
+    defer finalize(move s)
+    if Sqlite.step(s.raw)!=100 {fail .Read}
+    Sqlite.read_int(s.raw,0)
+}
+fn migration_read(path:str)->Db needs {Sqlite} fails {DbError} {
+    if !path.starts_with("/") || path.len()>4096 {fail .Shape}
+    for ch in std.bytes.of_str(path).view_of() {if ch==0 || ch==37 || ch==63 || ch==35 || ch<32 {fail .Shape}}
+    let out:[u64;1]=[0u64]
+    let rc=Sqlite.open(bytes_0("file:${path}?mode=ro&immutable=1"),mut out,0x01010041,0)
+    if rc!=0 || out[0]==0 {
+        if out[0]!=0 {let _=Sqlite.close(out[0])}
+        fail .Open
+    }
+    let db=Db{raw:out[0]}
+    errdefer db_close(move db)
+    exec(db,"PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;")?
+    move db
+}
+
+fn next(s:Stmt)->bool needs {Sqlite} fails {DbError} {
+    let rc=Sqlite.step(s.raw)
+    if rc==100 {return true}
+    if rc==101 {return false}
+    fail .Read
+}
+fn rebind(s:Stmt,id:i64) needs {Sqlite} fails {DbError} {
+    if Sqlite.reset(s.raw)!=0 || Sqlite.clear(s.raw)!=0 {fail .Read}
+    num(s,1,id)?
+}
+fn compare_groups(a:Stmt,a_id:i64,b:Stmt,b_id:i64,columns:i32,integers:bool)
+    ->bool needs {Sqlite} fails {DbError} {
+    rebind(a,a_id)?;rebind(b,b_id)?
+    let equal=true
+    loop {
+        let ar=next(a)?;let br=next(b)?
+        if ar!=br {return false}
+        if !ar {return equal}
+        for i in 0i32..columns {
+            if integers {
+                if Sqlite.read_int(a.raw,i)!=Sqlite.read_int(b.raw,i) {equal=false}
+            } else if text(a,i)?!=text(b,i)? {equal=false}
+        }
+    }
+}
+fn migration_archive_key(host:str,path:str)->str { "${host.len()}:${host}:${path}" }
+
+/// Compare two already-detached, sidecar-free SQLite snapshots. The caller
+/// supplies independently recomputed digests from explicit pinned archives.
+/// Report contains numbers only, never old session text, paths, or IDs.
+fn compare_historical_messages(old:Stmt,new:Stmt,old_id:i64,new_id:i64,red:sess.redaction.Redactor)->(bool,i64)
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    rebind(old,old_id)?;rebind(new,new_id)?
+    let equal=true;let expected=0i64
+    loop {
+        let a=next(old)?;let b=next(new)?
+        if a!=b{return (false,expected)}
+        if !a{return (equal,expected)}
+        let raw=text(old,1)?
+        let got=text(new,1)?
+        let edit=sess.redaction.scrub(red,raw) catch {_=>fail .Shape}
+        if got!=edit.text||text(old,0)?!=text(new,0)?||text(old,2)?!=text(new,2)?{equal=false}
+        if got==edit.text&&got!=raw{expected+=1}
+    }
+}
+pub fn migration_report(old_path:str,new_path:str,proof:[MigrationDigest])->MigrationReport
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    let old=migration_read(old_path)?
+    defer db_close(move old)
+    let new=migration_read(new_path)?
+    defer db_close(move new)
+    let native_version=migration_scalar(new,"PRAGMA user_version")?
+    if migration_scalar(old,"PRAGMA application_id")?!=0 ||
+       migration_scalar(old,"SELECT CASE WHEN count(*)=7 AND min(version)=1 AND max(version)=7 THEN 7 ELSE 0 END FROM schema_migrations")?!=7 ||
+       migration_scalar(new,"PRAGMA application_id")?!=1936028482 ||
+       (native_version!=2&&native_version!=3&&native_version!=4) {fail .Version}
+    let valid_proof=Map.new<str,str>()
+    for item in proof {
+        let key=migration_archive_key(item.host,item.path)
+        let known:Option<str>=try valid_proof.get(key)
+        if item.legacy_sha256.len()!=64 || item.new_blake3.len()!=64 || known.is_some() {fail .Shape}
+        valid_proof.insert(key,"${item.legacy_sha256}:${item.new_blake3}")
+    }
+    let old_n=migration_scalar(old,"SELECT count(*) FROM conversations")?
+    let new_n=migration_scalar(new,"SELECT count(*) FROM conversations")?
+    let ambiguous=migration_scalar(old,"SELECT coalesce(sum(n),0) FROM (SELECT count(*) n FROM conversations WHERE coalesce(external_id,'')<>'' GROUP BY host,agent,external_id HAVING count(*)>1)")?
+    let digest_count=migration_scalar(old,"SELECT count(*) FROM conversation_source_digests")?
+    let estimate_rows=migration_scalar(old,"SELECT count(*) FROM usage_events WHERE estimated_cost_usd IS NOT NULL OR (cost_status NOT IN ('unknown','reported_actual') AND coalesce(cost_status,'')<>'')")?
+    let rich_rows=migration_scalar(old,"SELECT count(*) FROM usage_events WHERE coalesce(task,'')<>'' OR coalesce(billing_base_url,'')<>'' OR coalesce(billing_mode,'')<>'' OR coalesce(pricing_version,'')<>'' OR coalesce(cost_currency,'USD')<>'USD' OR request_attempts>1 OR (interval_start IS NOT NULL AND interval_start<>coalesce(timestamp,0)) OR (interval_end IS NOT NULL AND interval_end<>coalesce(timestamp,0))")?
+    let message_model_rows=migration_scalar(old,"SELECT count(*) FROM messages WHERE coalesce(model,'')<>''")?
+    let legacy_metadata=migration_scalar(old,"SELECT (SELECT count(*) FROM usage_events WHERE request_attempts>1 OR coalesce(task,'')<>'' OR coalesce(billing_base_url,'')<>'')+(SELECT count(*) FROM conversation_links WHERE link_kind<>'s2code_provider')+(SELECT count(*) FROM conversations WHERE is_synthetic<>0 OR record_kind NOT IN('top_level','child'))")?
+    let historical=table_known(new,"legacy_v7_conversations")?
+    let key_column=if historical{"logical_source_key"}else{"''"}
+    let legacy=prepare(old,"SELECT id,host,agent,coalesce(external_id,''),source_fingerprint,coalesce(parent_external_id,''),coalesce(logical_session_id,external_id,''),coalesce(title,''),coalesce(workspace,''),coalesce(started_at,0),coalesce(ended_at,0),$key_column FROM conversations ORDER BY id")?
+    defer finalize(move legacy)
+    let policy=sess.redaction.make() catch {_=>fail .Shape}
+    defer sess.redaction.close(move policy)
+    let candidate=prepare(new,if historical{
+        "SELECT c.id,c.fingerprint,coalesce(l.parent,''),coalesce(l.logical,v.external_id,''),coalesce(c.title,''),coalesce(c.workspace,''),c.started,c.ended
+          FROM legacy_v7_conversations v JOIN conversations c ON c.id=v.id AND c.host=v.host AND c.agent=v.agent AND c.fingerprint=v.source_fingerprint
+          LEFT JOIN source_lineage l ON l.conversation=c.id
+          WHERE v.host=?1 AND v.agent=?2 AND v.logical_source_key=?3 AND v.id=?4 AND coalesce(v.external_id,'')=?5 AND v.source_fingerprint=?6"
+     }else{"SELECT c.id,c.fingerprint,coalesce(l.parent,''),coalesce(l.logical,c.source,''),coalesce(c.title,''),coalesce(c.workspace,''),c.started,c.ended FROM conversations c LEFT JOIN source_lineage l ON l.conversation=c.id WHERE c.host=?1 AND c.agent=?2 AND c.source=?3"})?
+    defer finalize(move candidate)
+    let old_msg=prepare(old,"SELECT role,content,CAST(coalesce(timestamp,0) AS TEXT) FROM messages WHERE conversation_id=?1 ORDER BY idx,id")?
+    defer finalize(move old_msg)
+    let new_msg=prepare(new,"SELECT role,content,CAST(timestamp AS TEXT) FROM messages WHERE conversation=?1 ORDER BY seq,id")?
+    defer finalize(move new_msg)
+    let old_usage=prepare(old,OLD_SUM)?
+    defer finalize(move old_usage)
+    let new_usage=prepare(new,NEW_SUM)?
+    defer finalize(move new_usage)
+    let old_ledger=prepare(old,OLD_LEDGER)?
+    defer finalize(move old_ledger)
+    let new_ledger=prepare(new,NEW_LEDGER)?
+    defer finalize(move new_ledger)
+    let previous_cost=prepare(old,OLD_COST_FACTS)?
+    defer finalize(move previous_cost)
+    let fact_table=table_known(new,"usage_facts")?
+    let native_cost=prepare(new,if fact_table {NEW_COST_FACTS}else{"SELECT '','','','','','','','','','','','','','','' WHERE ?1<0"})?
+    defer finalize(move native_cost)
+    let has_receipts=receipt_table(new)?
+    let native_set=prepare(new,if has_receipts {"SELECT path,sha256,blake3,kind FROM migration_source_receipts WHERE conversation=?1 AND fingerprint=(SELECT fingerprint FROM conversations WHERE id=?1) ORDER BY path"} else {"SELECT '','','','' WHERE ?1<0"})?
+    defer finalize(move native_set)
+    let native_files=Map.new<str,str>()
+    let old_links=prepare(old,"SELECT agent,external_id FROM conversation_links WHERE conversation_id=?1 AND link_kind='s2code_provider' GROUP BY agent,external_id ORDER BY agent,external_id")?
+    defer finalize(move old_links)
+    let new_links=prepare(new,"SELECT provider,source_id FROM provider_links WHERE conversation=?1 ORDER BY provider,source_id")?
+    defer finalize(move new_links)
+    let digests=prepare(old,"SELECT host,logical_path,sha256 FROM conversation_source_digests WHERE conversation_id=?1 ORDER BY logical_path")?
+    defer finalize(move digests)
+    let matched=0i64;let missing=0i64;let unkeyed=0i64;let renumbered=0i64
+    let seen=Map.new<i64,bool>()
+    let cost_provenance_drift=0i64
+    let metadata_drift=0i64;let usage_event_drift=0i64;let fold_drift=0i64;let composite=0i64;let db_proven=0i64;let wrapped=0i64
+    let historical_bound=0i64;let expected_messages=0i64;let expected_titles=0i64
+    let message_drift=0i64;let usage_drift=0i64;let lineage_drift=0i64;let unverified=0i64;let proven=0i64
+    while next(legacy)? {
+        let old_id=Sqlite.read_int(legacy.raw,0)
+        let host=text(legacy,1)?;let agent=text(legacy,2)?;let source=text(legacy,3)?
+        let lookup=if historical{text(legacy,11)?}else{source.clone()}
+        if lookup.is_empty() {unkeyed+=1;continue}
+        if Sqlite.reset(candidate.raw)!=0 || Sqlite.clear(candidate.raw)!=0 {fail .Read}
+        bind(candidate,1,host)?;bind(candidate,2,agent)?;bind(candidate,3,lookup)?
+        if historical {num(candidate,4,old_id)?;bind(candidate,5,source)?;bind(candidate,6,text(legacy,4)?)?}
+        if !next(candidate)? {missing+=1;continue}
+        matched+=1
+        if historical{historical_bound+=1}
+        let new_id=Sqlite.read_int(candidate.raw,0)
+        let duplicate:Option<bool>=try seen.get(new_id)
+        if historical&&duplicate.is_some(){fail .Shape}
+        seen.insert(new_id,true)
+        let old_title=text(legacy,7)?;let new_title=text(candidate,4)?
+        let correct_title=if historical{(sess.redaction.scrub(policy,old_title) catch {_=>fail .Shape}).text.clone()}else{old_title.clone()}
+        if old_title!=new_title&&correct_title==new_title{expected_titles+=1}
+        if correct_title!=new_title || text(legacy,8)?!=text(candidate,5)? ||
+           Sqlite.read_int(legacy.raw,9)!=Sqlite.read_int(candidate.raw,6) || Sqlite.read_int(legacy.raw,10)!=Sqlite.read_int(candidate.raw,7) {metadata_drift+=1}
+        if new_id!=old_id {renumbered+=1}
+        if historical {
+            let (same,redacted)=compare_historical_messages(old_msg,new_msg,old_id,new_id,policy)?
+            expected_messages+=redacted
+            if !same{message_drift+=1}
+        } else if !compare_groups(old_msg,old_id,new_msg,new_id,3,false)? {message_drift+=1}
+        if !compare_groups(old_usage,old_id,new_usage,new_id,9,true)? {usage_drift+=1}
+        if !compare_groups(old_ledger,old_id,new_ledger,new_id,11,false)? {usage_event_drift+=1}
+        if !compare_groups(previous_cost,old_id,native_cost,new_id,15,false)? {cost_provenance_drift+=1}
+        if text(legacy,5)?!=text(candidate,2)? || text(legacy,6)?!=text(candidate,3)? ||
+           !compare_groups(old_links,old_id,new_links,new_id,2,false)? {lineage_drift+=1}
+        let native_fp=text(candidate,1)?
+        rebind(native_set,new_id)?
+        native_files.clear()
+        let native_file_count=0i64
+        let db_count=0i64
+        let verified_db=0i64
+        while next(native_set)? {
+            let rel=text(native_set,0)?;let sha=text(native_set,1)?;let b3=text(native_set,2)?
+            let key=migration_archive_key(host,rel)
+            let archive:Option<str>=try valid_proof.get(key)
+            if text(native_set,3)?=="file" {
+                native_file_count+=1
+                native_files.insert(rel,"$sha:$b3")
+            } else {
+                db_count+=1
+                if archive==.Some("$sha:$b3") {verified_db+=1}
+            }
+        }
+        if db_count>0 && db_count==verified_db {db_proven+=1}
+        rebind(digests,old_id)?
+        let receipt_count=0i64;let verified=0i64;let consumed=0i64
+        let fold=std.hash.Blake3.new()
+        fold.update(b"sess-source-digests-v1\0")
+        while next(digests)? {
+            receipt_count+=1
+            let rel=text(digests,1)?;let sha=text(digests,2)?
+            fold.update(std.bytes.of_str(rel).view_of());fold.update([0u8])
+            fold.update(std.bytes.of_str(sha).view_of());fold.update([0u8])
+            let key=migration_archive_key(text(digests,0)?,rel)
+            let stored:Option<str>=try valid_proof.get(key)
+            if stored is .Some(item) {
+                let pair=std.text.split_once(item,":") ?? {fail .Shape}
+                if pair.before==sha && text(digests,0)?==host {
+                    verified+=1
+                    let claimed:Option<str>=try native_files.get(rel)
+                    if claimed==.Some(item) || (native_file_count==0 && db_count==0 && native_fp.ends_with(":${pair.after}")) {consumed+=1}
+                }
+            }
+        }
+        proven+=verified
+        let old_fp=text(legacy,4)?
+        let folded=std.enc.hex_32(fold.finish())
+        // Stock applies a redaction-version hash to the entire source stamp before
+        // persistence. Its detached receipt table is the authority when that
+        // wrapped digest is all we have. Exposed (older) folds must still agree.
+        let known_wrapper=lower_digest(old_fp)
+        let valid_fold=known_wrapper||old_fp.ends_with("|sha256:$folded")
+        if known_wrapper {wrapped+=1}
+        if receipt_count>0 && !valid_fold {fold_drift+=1}
+        let exact_set=(native_file_count==receipt_count || (native_file_count==0&&receipt_count==1)) && db_count==0
+        if native_fp.is_empty() || receipt_count==0 || !valid_fold || !exact_set || verified!=receipt_count || consumed!=receipt_count {unverified+=1}
+        else if receipt_count>1 {composite+=1}
+    }
+    let additional=if new_n>seen.len().to_i64() {new_n-seen.len().to_i64()} else {0}
+    MigrationReport{schema:"sess.migration-dry-run.v1",ready:old_n>0&&(historical||ambiguous==0)&&missing==0&&additional==0&&unkeyed==0&&message_drift==0&&usage_drift==0&&usage_event_drift==0&&lineage_drift==0&&metadata_drift==0&&legacy_metadata==0&&rich_rows==0&&cost_provenance_drift==0&&message_model_rows==0&&unverified==0,
+      old_conversations:old_n,new_conversations:new_n,matched,missing,additional,unkeyed,ambiguous,renumbered,message_drift,usage_drift,lineage_drift,conversation_metadata_drift:metadata_drift,unverified_source:unverified,legacy_only_metadata:legacy_metadata,old_raw_digests:digest_count,source_digests_verified:proven,composite_sources_verified:composite,database_receipts_verified:db_proven,usage_event_drift,legacy_receipt_fold_drift:fold_drift,legacy_wrapped_fingerprints:wrapped,historical_bound_rows:historical_bound,expected_redacted_messages:expected_messages,expected_redacted_titles:expected_titles,legacy_estimated_cost_rows:estimate_rows,legacy_rich_usage_rows:rich_rows,legacy_message_model_rows:message_model_rows,usage_cost_provenance_drift:cost_provenance_drift}
+}

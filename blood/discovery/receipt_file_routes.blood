@@ -1,0 +1,92 @@
+namespace sess.discovery
+
+pub struct ReceiptFileRoutes {priv routes:Vec<Layout>,pub roots_sha256:str}
+pub fn receipt_file_routes(root:std.os.DirFd,host:str)->ReceiptFileRoutes
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let raw=read_source(root,".sess-meta/roots.json",1048576u64)?
+    let text=raw.to_str() catch {_=>fail .Invalid}
+    let meta=std.json.decode<LegacyRoots>(text) catch {_=>fail .Invalid}
+    if meta.schema!="sess-roots.v1"||meta.host!=host||meta.extra_roots.len()>128{fail .Invalid}
+    let routes=Vec.new<Layout>()
+    for e in layouts() {
+        routes.push(Layout{provider:e.provider.clone(),root:"home/${e.root}",rule:e.rule.clone(),depth:e.depth})
+    }
+    let ids=Map.new<str,bool>()
+    for r in meta.extra_roots {
+        if !segment(r.id)||r.id.len()>128||r.id.starts_with(".")||r.view_rel!="ext/${r.id}"{fail .Invalid}
+        let duplicate:Option<bool>=try ids.get(r.id)
+        if duplicate.is_some(){fail .Invalid}
+        ids.insert(r.id.clone(),true)
+        let k=extra_rule(r.agent) ?? {fail .Invalid}
+        let depth=if k=="s2"||k=="hermes"||k=="opencode"{0u64}else{8u64}
+        routes.push(Layout{provider:r.agent.clone(),root:r.view_rel.clone(),rule:k,depth})
+    }
+    ReceiptFileRoutes{routes:move routes,roots_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))}
+}
+fn accepted_receipt(l:Layout,path:str)->bool {
+    if !path.starts_with("${l.root}/"){return false}
+    let leaf_path=path[l.root.len()+1..path.len()].clone()
+    let parts=leaf_path.split("/")
+    if parts.len()<1u64 || parts.len()>l.depth+1u64{return false}
+    let sub=""
+    for i in 0u64..parts.len()-1u64 {
+        let name=parts[i]
+        if !segment(name)||!descend(l.rule,sub,name){return false}
+        sub=if sub.is_empty(){name.clone()}else{"$sub/$name"}
+    }
+    let leaf=parts[parts.len()-1u64]
+    segment(leaf)&&kind(l.rule,sub,leaf)==.Some("file")
+}
+pub fn classify_receipt_file(registry:ReceiptFileRoutes,path:str)->Option<str> {
+    let found:Option<str>=.None
+    for layout in registry.routes {
+        if accepted_receipt(layout,path){
+            if found.is_some(){return .None}
+            found=.Some(layout.provider.clone())
+        }
+    }
+    if found.is_some(){return found}
+    // This mirrors archive_inventory's dynamic high-level tree; file bytes
+    // still go through the anchored nofollow reader and exact receipt proof.
+    let fields=path.split("/")
+    if fields.len()==5u64 && fields[0]=="home" && segment(fields[1]) &&
+        (fields[1]==".t3"||fields[1].starts_with(".shuv2code")) {
+        let l=Layout{provider:"s2code",root:"home/${fields[1]}/userdata/transcripts",rule:"s2",depth:0}
+        if accepted_receipt(l,path){return .Some("s2code")}
+    }
+    .None
+}
+
+// Historical claims may name companions or database files, not just
+// independently ingestible files. Still confine the key to declared roots.
+pub fn declared_archive_locator(registry:ReceiptFileRoutes,path:str)->bool {
+    if path.len()>2048u64{return false}
+    let parts=path.split("/")
+    if parts.len()<2u64 || parts.len()>32u64{return false}
+    for part in parts {if !segment(part){return false}}
+    if parts[0]=="home"{return true}
+    if parts[0]!="ext"||parts.len()<3u64{return false}
+    let root="ext/${parts[1]}"
+    for route in registry.routes{if route.root==root{return true}}
+    false
+}
+
+/// An existing receipt cursor's idle poll is not a fresh inventory audit.
+/// Validate the declared root and each top-level nofollow view without
+/// traversing unrelated descendants. This is also the explicit independent
+/// file replay view, which still requires anchored exact source proof.
+pub fn checked_receipt_file_routes(root:std.os.DirFd,host:str)->ReceiptFileRoutes needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let declared=receipt_file_routes(root,host)?
+    let home=root.borrow_dir().open_dir_at_nofollow("home") catch {_=>fail .Io}
+    std.os.DirFd.close_quiet(move home)
+    for route in declared.routes {
+        if !route.root.starts_with("ext/"){continue}
+        let q=optional_dirs(root.borrow_dir(),route.root.split("/"),0)?
+        let .Some(dir)=move q else {fail .Io}
+        std.os.DirFd.close_quiet(move dir)
+    }
+    move declared
+}
+pub fn validate_idle_receipt_roots(root:std.os.DirFd,host:str)->() needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let _=checked_receipt_file_routes(root,host)?
+}

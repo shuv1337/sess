@@ -1,0 +1,267 @@
+namespace sess.provider_db;
+
+pub struct ProviderRecord {
+    pub conversation:sess.model.Conversation, pub metadata:sess.connectors.SourceMetadata, pub plain_merge_safe:bool=false,
+}
+fn u(st:Stmt,i:i32)->u64 needs {ProviderSqlite} {
+    let n=ProviderSqlite.number(st.raw,i)
+    if n<=0i64 {0} else {n.to_u64()}
+}
+fn dt(st:Stmt,i:i32)->Option<f64> needs {ProviderSqlite} {
+    let n=ProviderSqlite.real(st.raw,i)
+    if n.is_finite() && n>0.0f64 {.Some(n)} else {.None}
+}
+fn plus(a:u64,b:u64)->u64 {std.u64.saturating_add(a,b)}
+fn minus(a:u64,b:u64)->u64 {if b>a {0} else {a-b}}
+fn total4(a:u64,b:u64,c:u64,d:u64)->u64 {plus(plus(a,b),plus(c,d))}
+fn count_at(n:std.json.DocNode,key:str)->u64 {
+    if n.get(key) is .Some(s) {s.as_u64()??0} else {0}
+}
+fn read_num(n:std.json.DocNode,a:str,b:str)->u64 {
+    let n0=count_at(n,a)
+    if n0==0 {count_at(n,b)} else {n0}
+}
+fn model_name(n:std.json.DocNode)->Option<str> {
+    let raw=meta(n,"modelID")
+    if raw!="" {return keep(raw)}
+    let plain=meta(n,"model")
+    if plain!="" {return keep(plain)}
+    if n.get("model") is .Some(m) {return keep(meta(m,"modelID"))}
+    .None
+}
+fn provider_name(n:std.json.DocNode)->Option<str> {
+    let raw=meta(n,"providerID")
+    if raw!="" {return keep(raw)}
+    if n.get("model") is .Some(m) {return keep(meta(m,"providerID"))}
+    .None
+}
+fn oc_event(id:str,t:i64,n:std.json.DocNode)->Option<sess.connectors.UsageEvent> {
+    let tokens:Option<std.json.DocNode>=if n.get("tokens") is .Some(v) {.Some(v)} else {n.get("usage")}
+    let .Some(v)=tokens else {return .None}
+    let input=read_num(v,"input","input_tokens")
+    let reasoning=read_num(v,"reasoning","reasoning_tokens")
+    let output=plus(read_num(v,"output","output_tokens"),reasoning)
+    let cache_read=if v.get("cache") is .Some(c) {count_at(c,"read")} else {count_at(v,"cacheRead")}
+    let cache_write=if v.get("cache") is .Some(c) {count_at(c,"write")} else {count_at(v,"cacheWrite")}
+    let reported=read_num(v,"total","total_tokens")
+    let sum=if reported!=0 {reported} else {total4(input,output,cache_read,cache_write)}
+    let cost:Option<f64>=if n.get("cost") is .Some(raw) {
+        if raw.as_f64() is .Some(x) && x.is_finite() && x>=0.0f64 {.Some(x)} else {.None}
+    } else {.None}
+    if sum==0 && reasoning==0 && cost is .None {return .None}
+    .Some(sess.connectors.UsageEvent{id:id.clone(),timestamp:t,provider:provider_name(n),model:model_name(n),
+      semantics:"opencode-message",input,output,cache_read,cache_write,reasoning,total:sum,
+      reported_total:if reported==0 {.None}else{.Some(reported)},cost_usd:cost.clone(),estimated_usd:cost.clone(),
+      cost_kind:if cost==.Some(0.0f64){"source_reported_zero"}else if cost.is_some(){"source_estimated"}else{"unknown"},
+      cost_source:if cost.is_some(){.Some("opencode.message.cost")}else{.None},
+      api_calls:.Some(1),attempts:.Some(1),variant:keep(meta(n,"variant")),task:keep(meta(n,"agent"))})
+}
+fn oc_usage(d:Db,id:str,mut out:Vec<sess.connectors.UsageEvent>,mut seen:Map<str,bool>,v2:bool)
+    needs {ProviderSqlite} fails {SourceDbError} {
+    let st=prep(d,if v2 {
+        "SELECT id,type,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id"
+    }else{
+        "SELECT id,'',time_created,data FROM message WHERE session_id=? ORDER BY time_created,id"
+    })?
+    defer finish(move st)
+    bind(st,id)?
+    while row(st)? {
+        let key=text(st,0)?
+        let known=try {seen.get(key)?} catch {_=>false}
+        if known {continue}
+        let encoded=std.bytes.of_str(text(st,3)?)
+        let doc=try {std.json.Doc.parse_bytes_with(encoded.view_of(),std.json.ParseOptions{max_depth:48})?} catch {_=>fail SourceDbError.Content}
+        let n=doc.root()
+        let role=if v2 {text(st,1)?} else {meta(n,"role")}
+        if role!="assistant" {continue}
+        if oc_event("opencode:${id}:${key}",ProviderSqlite.number(st.raw,2),n) is .Some(e) {
+            if out.len()>=200000 {fail .Limit}
+            seen.insert(key.clone(),true)
+            out.push(move e)
+        }
+    }
+}
+fn opencode_details(d:Db,id:str,mut details:sess.connectors.SourceMetadata)
+    needs {ProviderSqlite} fails {SourceDbError} {
+    let seen=Map.new<str,bool>()
+    if table(d,"session_message")? {oc_usage(d,id,mut details.usage,mut seen,true)?}
+    if table(d,"message")? {oc_usage(d,id,mut details.usage,mut seen,false)?}
+    let name=if table(d,"session")? {"session"} else {"session_v2"}
+    let names=columns(d,name)?
+    let st=prep(d,"SELECT ${sql_col(names,"parent_id")},${sql_col(names,"fork_session_id")},${sql_col(names,"tokens_input")},${sql_col(names,"tokens_output")},${sql_col(names,"tokens_cache_read")},${sql_col(names,"tokens_cache_write")},${sql_col(names,"tokens_reasoning")},${sql_col(names,"cost")},${sql_col(names,"model")},time_updated FROM ${name} WHERE id=?")?
+    defer finish(move st)
+    bind(st,id)?
+    if !row(st)? {fail .Sql}
+    let parent=text(st,0)?
+    let fork=text(st,1)?
+    details.parent_source_id=if parent!="" {keep(parent)} else {keep(fork)}
+    let i=u(st,2);let o=u(st,3);let r=u(st,4);let w=u(st,5);let z=u(st,6)
+    let spend=dt(st,7)
+    let pi:u64=0;let po:u64=0;let pr:u64=0;let pw:u64=0;let pz:u64=0;let cost:f64=0.0
+    for e in details.usage {
+        pi=plus(pi,e.input);po=plus(po,e.output);pr=plus(pr,e.cache_read);pw=plus(pw,e.cache_write);pz=plus(pz,e.reasoning)
+        cost+=(e.cost_usd??0.0f64)
+    }
+    let remaining=total4(minus(i,pi),minus(plus(o,z),po),minus(r,pr),minus(w,pw))
+    let bill:Option<f64>=if spend is .Some(x) && x>cost {.Some(x-cost)}else{.None}
+    if remaining!=0 || bill is .Some {
+        details.usage.push(sess.connectors.UsageEvent{id:"session-remainder:${id}",timestamp:ProviderSqlite.number(st.raw,9),provider:.None,
+          model:keep(text(st,8)?),semantics:"opencode-session-remainder",input:minus(i,pi),output:minus(plus(o,z),po),cache_read:minus(r,pr),
+          cache_write:minus(w,pw),reasoning:minus(z,pz),total:remaining,reported_total:.None,cost_usd:bill.clone(),estimated_usd:bill.clone(),
+          cost_kind:if bill.is_some(){"source_estimated"}else{"unknown"},
+          cost_source:if bill.is_some(){.Some("opencode.session.cost")}else{.None}})
+    }
+}
+fn declared_cost(st:Stmt,col:i32,status:str,actual:bool)->Option<f64> needs {ProviderSqlite} {
+    let positive=dt(st,col)
+    if positive.is_some() {return positive}
+    let explicit=if actual {status=="actual" || status=="reported_actual"}
+      else {status=="estimated" || status=="source_estimated" || status=="source_reported_zero" || status=="included"}
+    if explicit && ProviderSqlite.value_type(st.raw,col)!=5 && ProviderSqlite.real(st.raw,col)==0.0f64 {.Some(0.0f64)}else{.None}
+}
+fn cost_status(status:str,actual:Option<f64>,estimate:Option<f64>)->str {
+    if status!="" {return status.clone()}
+    if actual.is_some() {"reported_actual"} else if estimate.is_some() {"source_estimated"} else {"unknown"}
+}
+fn hermes_detail_rows(d:Db,id:str,time:i64,mut out:Vec<sess.connectors.UsageEvent>) needs {ProviderSqlite} fails {SourceDbError} {
+    if !table(d,"session_model_usage")? {return}
+    let names=columns(d,"session_model_usage")?
+    let st=prep(d,"SELECT ${sql_col(names,"model")},${sql_col(names,"billing_provider")},${sql_col(names,"input_tokens")},${sql_col(names,"output_tokens")},${sql_col(names,"cache_read_tokens")},${sql_col(names,"cache_write_tokens")},${sql_col(names,"reasoning_tokens")},${sql_col(names,"actual_cost_usd")},${sql_col(names,"estimated_cost_usd")},${sql_col(names,"cost_status")},${sql_col(names,"cost_source")},${sql_col(names,"request_attempts")} FROM session_model_usage WHERE session_id=? ORDER BY 1,2")?
+    defer finish(move st)
+    bind(st,id)?
+    while row(st)? {
+        if out.len()>=200000 {fail .Limit}
+        let model=text(st,0)?
+        let carrier=text(st,1)?
+        let input=u(st,2);let output=u(st,3);let cache_read=u(st,4);let cache_write=u(st,5);let reasoning=u(st,6)
+        let status=text(st,9)?
+        let actual=declared_cost(st,7,status,true)
+        let estimated=declared_cost(st,8,status,false)
+        let t=total4(input,output,cache_read,cache_write)
+        if t>0 || actual.is_some() || estimated.is_some() {
+            out.push(sess.connectors.UsageEvent{id:"hermes-model:${id}:${out.len()}",timestamp:time,provider:keep(carrier),model:keep(model),
+              semantics:"hermes-session-model-aggregate",input,output,cache_read,cache_write,reasoning,total:t,reported_total:.None,cost_usd:actual.clone(),estimated_usd:estimated.clone(),
+              cost_kind:cost_status(status,actual,estimated),cost_source:keep(text(st,10)?),
+              attempts:if ProviderSqlite.value_type(st.raw,11)==5 {.None}else{.Some(u(st,11))}})
+        }
+    }
+}
+fn hermes_details(d:Db,id:str,time:i64,mut details:sess.connectors.SourceMetadata) needs {ProviderSqlite} fails {SourceDbError} {
+    let names=columns(d,"sessions")?
+    let s=prep(d,"SELECT ${sql_col(names,"parent_session_id")},${sql_col(names,"model")},${sql_col(names,"billing_provider")},${sql_col(names,"input_tokens")},${sql_col(names,"output_tokens")},${sql_col(names,"cache_read_tokens")},${sql_col(names,"cache_write_tokens")},${sql_col(names,"reasoning_tokens")},${sql_col(names,"actual_cost_usd")},${sql_col(names,"estimated_cost_usd")},${sql_col(names,"cost_status")},${sql_col(names,"cost_source")},${sql_col(names,"billing_base_url")},${sql_col(names,"billing_mode")} FROM sessions WHERE id=?")?
+    defer finish(move s)
+    bind(s,id)?
+    if !row(s)? {fail .Sql}
+    details.parent_source_id=keep(text(s,0)?)
+    hermes_detail_rows(d,id,time,mut details.usage)?
+    if details.usage.len()>0 {return}
+    let i=u(s,3);let o=u(s,4);let r=u(s,5);let w=u(s,6);let e=u(s,7);let total=total4(i,o,r,w)
+    let status=text(s,10)?
+    let actual=declared_cost(s,8,status,true)
+    let estimated=declared_cost(s,9,status,false)
+    if total>0 || actual.is_some() || estimated.is_some() {
+        details.usage.push(sess.connectors.UsageEvent{id:"hermes-session:${id}",timestamp:time,provider:keep(text(s,2)?),model:keep(text(s,1)?),
+          semantics:"hermes-session-aggregate",input:i,output:o,cache_read:r,cache_write:w,reasoning:e,total,reported_total:.None,cost_usd:actual.clone(),estimated_usd:estimated.clone(),cost_kind:cost_status(status,actual,estimated),
+          cost_source:keep(text(s,11)?),billing_base_url:keep(text(s,12)?),billing_mode:keep(text(s,13)?)})
+    }
+}
+fn antigravity_details(d:Db,id:str,mut details:sess.connectors.SourceMetadata) needs {ProviderSqlite} fails {SourceDbError} {
+    let names=columns(d,"conversation_summaries")?
+    if has(names,"parent_conversation_id") {
+        let s=prep(d,"SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id=?")?
+        defer finish(move s)
+        bind(s,id)?
+        if row(s)? {
+            let p=text(s,0)?
+            if p!=id {details.parent_source_id=keep(p)}
+        }
+    }
+    if details.parent_source_id is .None && table(d,"conversation_parents")? {
+        let s=prep(d,"SELECT parent_id FROM conversation_parents WHERE conversation_id=? ORDER BY parent_id LIMIT 1")?
+        defer finish(move s)
+        bind(s,id)?
+        if row(s)? {
+            let p=text(s,0)?
+            if p!=id {details.parent_source_id=keep(p)}
+        }
+    }
+}
+fn hash_piece(mut h:std.hash.Blake3,value:str) {
+    let v=std.bytes.of_str(value)
+    let n=std.bytes.Bytes.with_capacity(8)
+    n.push_u64_le(v.len())
+    h.update(n.view_of())
+    h.update(v.view_of())
+}
+fn stamp(c:sess.model.Conversation,m:sess.connectors.SourceMetadata)->str {
+    let h=std.hash.Blake3.new()
+    hash_piece(mut h,"provider-snapshot-v3")
+    hash_piece(mut h,c.source_id)
+    hash_piece(mut h,c.cwd??"")
+    hash_piece(mut h,c.title??"")
+    hash_piece(mut h,m.parent_source_id??"")
+    hash_piece(mut h,m.logical_source_id??"")
+    hash_piece(mut h,"${c.started_at}:${c.ended_at}")
+    for row in c.messages {
+        hash_piece(mut h,row.role);hash_piece(mut h,"${row.timestamp}");hash_piece(mut h,row.content)
+    }
+    for e in m.usage {
+        hash_piece(mut h,e.id);hash_piece(mut h,e.provider??"");hash_piece(mut h,e.model??"");hash_piece(mut h,e.semantics);hash_piece(mut h,e.cost_kind);hash_piece(mut h,e.cost_source??"");hash_piece(mut h,e.billing_base_url??"");hash_piece(mut h,e.billing_mode??"");hash_piece(mut h,e.variant??"");hash_piece(mut h,e.task??"")
+        hash_piece(mut h,"${e.timestamp}:${e.input}:${e.output}:${e.cache_read}:${e.cache_write}:${e.reasoning}:${e.total}:${e.reported_total??0}:${e.cost_usd??0.0f64}:${e.estimated_usd??0.0f64}:${e.attempts??0u64}")
+    }
+    "provider-snapshot-v3:${c.agent}:${std.enc.hex_32(h.finish())}"
+}
+
+/// Include usage and lineage at the immutable source boundary. Antigravity
+/// planner usage is acquired separately by inspect_source over the explicit
+/// per-conversation JSONL, not synthesized from the summary SQLite database.
+pub fn read_snapshot_details(provider:str,path:str,limit:u64)->Vec<ProviderRecord>
+    needs {ProviderSqlite,std.sys.Fs} fails {SourceDbError} {
+    if limit==0 || limit>10000 {fail .Limit}
+    if provider!="opencode" && provider!="hermes" && provider!="antigravity" {fail .Provider}
+    let d=open(path)?
+    defer close(move d)
+    snapshot_details(d,provider,path,limit)?
+}
+
+fn snapshot_details(d:Db,provider:str,path:str,limit:u64)->Vec<ProviderRecord>
+    needs {ProviderSqlite} fails {SourceDbError} {
+    let conversations=if provider=="opencode" {opencode(d,path,limit)?}
+     else if provider=="hermes" {hermes(d,path,limit)?} else {antigravity(d,path,limit)?}
+    let out=Vec.new<ProviderRecord>()
+    let usage_total:u64=0
+    for row in move conversations {
+        let meta=sess.connectors.SourceMetadata{fingerprint:"",parent_source_id:.None,logical_source_id:.None,links:[],usage:[]}
+        if provider=="opencode" {opencode_details(d,row.source_id,mut meta)?}
+        else if provider=="hermes" {hermes_details(d,row.source_id,row.ended_at,mut meta)?}
+        else {antigravity_details(d,row.source_id,mut meta)?}
+        meta.logical_source_id=if meta.parent_source_id is .Some(p) {.Some(p.clone())} else {.Some(row.source_id.clone())}
+        if meta.usage.len()>200000-usage_total {fail .Limit}
+        usage_total+=meta.usage.len()
+        meta.fingerprint=stamp(row,meta)
+        let safe=provider=="opencode" && meta.usage.len()==0 && plain_opencode_messages(d,row.source_id)?
+        out.push(ProviderRecord{conversation:move row,metadata:move meta,plain_merge_safe:safe})
+    }
+    out
+}
+
+// Only rows whose stock model-aware content identity is fully represented
+// by native role, text and timestamp are eligible for cross-store union.
+fn plain_opencode_messages(d:Db,id:str)->bool needs {ProviderSqlite} fails {SourceDbError} {
+    for name in ["message","session_message"] {
+        if !table(d,name)? {continue}
+        let st=prep(d,"SELECT time_created,data FROM $name WHERE session_id=?")?
+        defer finish(move st)
+        bind(st,id)?
+        while row(st)? {
+            if ProviderSqlite.number(st.raw,0)<=0 {return false}
+            let b=std.bytes.of_str(text(st,1)?)
+            let doc=std.json.Doc.parse_bytes_with(b.view_of(),std.json.ParseOptions{max_depth:48}) catch {_=>fail .Content}
+            let n=doc.root()
+            if n.get("model").is_some() || n.get("modelID").is_some() || n.get("providerID").is_some() ||
+               n.get("tokens").is_some() || n.get("usage").is_some() || n.get("cost").is_some() ||
+               n.get("error").is_some() {return false}
+        }
+    }
+    true
+}

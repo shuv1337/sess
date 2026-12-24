@@ -1,0 +1,126 @@
+namespace sess.recall
+
+priv fn route(ep:str,slot:u64,host:str,project:Option<str>,p:u64,verify:bool)->RecallRoute {
+    RecallRoute{endpoint:ep.clone(),slot,host:host.clone(),project:project.clone(),priority:p,verify}
+}
+priv fn stock(endpoint:str,q:SearchRequest,bad:str)->Reply {
+    let side=if endpoint=="b"{"b"}else{"a"}
+    let total:u64=if side=="a" {21}else{1}
+    let actual=if bad=="scope"{"/another/project"}else{"/fixture"}
+    let w=std.json.Writer.new()
+    w.begin_object();w.field_str("corpus","central");w.field_str("query",q.query);w.field_u64("totalHits",total)
+    w.field_u64("queryTimeMs",1);w.field_bool("truncated",false);w.key("results");w.begin_array()
+    for i in q.offset..std.num.min(q.offset+q.limit,total){
+        let id=if bad=="duplicate"&&i==20{1u64}else{i+1u64}
+        w.begin_object();w.field_str("conversationId","central:$id");w.field_str("host",side)
+        w.field_str("agent","codex");w.field_str("workspace",actual);w.field_i64("startedAt",if side=="a"{11}else{10})
+        w.field_f32("score",if side=="a"{2.125f32}else{900.25f32});w.field_str("snippet","scoped invented content")
+        w.key("providerLinks");w.begin_array();w.end_array();w.end_object()
+    }
+    w.end_array();w.end_object()
+    Reply{code:0u8,body:w.finish()}
+}
+priv layer EndpointFixture(bad:str):FixedRecallEndpoint {
+    fn confirm(_:str)->bool{true}
+    fn exchange(endpoint:str,wire:str,_:u64)->Option<Reply> {
+        if endpoint=="a-backup"||bad=="loss"&&endpoint=="b"{return .None}
+        let decoded:Option<Request>=try decode_rpc(std.bytes.of_str(wire).view_of(),0)
+        let req=decoded ?? {return .None}
+        match req{
+            .Search(q)=>.Some(stock(endpoint,q,bad)),
+            .View(q)=>{
+                let host=if endpoint=="b"{"b"}else{"a"}
+                .Some(Reply{code:0u8,body:"{\"corpus\":\"central\",\"conversationId\":\"central:${q.id}\",\"host\":\"$host\",\"agent\":\"codex\",\"workspace\":\"/fixture\",\"messages\":[]}"})
+            },
+            .Verify(_)=>.Some(Reply{code:1u8,body:"{\"schema\":\"sess-verify.v1\",\"corpus\":\"central\",\"verified\":false,\"reason\":\"digest_or_file_missing\"}"}),
+        }
+    }
+}
+priv fn request(offset:u64,limit:u64)->SearchRequest {
+    SearchRequest{query:"fixture",host:.None,agent:.None,project_path:.Some("/fixture"),
+        since:std.i64.MIN,until:std.i64.MAX,limit,offset,hybrid:false,no_group:false}
+}
+test "one fixed central endpoint preserves exact stock payload and original ID" {
+    provide {std.sys.Clock.Fixed,EndpointFixture("")} {
+        let plan=validate_routes([route("a",1,"a",.None,0,true)])?
+        let q=request(1,2)
+        let upstream=stock("a",q,"")
+        let reply=route_remote(plan,.Search(q.clone()),10000)
+        assert reply.code==0u8&&reply.body==upstream.body
+        let view=route_remote(plan,.View(ViewRequest{corpus:.Central,id:2,project_path:.Some("/fixture"),offset:0,limit:10,max_chars:100}),10000)
+        assert view.code==0u8&&view.body.contains("\"conversationId\":\"central:2\"")
+        let missing=route_remote(plan,.Verify(sess.archive.VerifyInput{host:"a",logical_path:"home/fixture.jsonl",
+            sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),10000)
+        assert missing.code==1u8&&missing.body.contains("digest_or_file_missing")
+    }
+}
+test "federated deterministic pagination and mirror dedup preserve colliding IDs and route views" {
+    provide {std.sys.Clock.Fixed,EndpointFixture("")} {
+        let plan=validate_routes([route("a-backup",1,"a",.None,8,true),route("b",2,"b",.None,0,false),
+            route("a",1,"a",.None,0,true)])?
+        assert plan.routes.len()==2&&plan.routes[0].endpoint=="a"
+        let first=route_remote(plan,.Search(request(0,2)),10000)
+        assert first.code==0u8&&first.body.contains("\"totalHits\":22")
+        let d=output_doc(first)?
+        let rows=d.root().get("results") ?? {assert false;return}
+        assert remote_id(rows.at(0) ?? {assert false;return})?==1025u64
+        assert remote_id(rows.at(1) ?? {assert false;return})?==1026u64
+        let after=route_remote(plan,.Search(request(21,2)),10000)
+        assert after.code==0u8&&after.body.contains("central:21505")
+        let exhausted=route_remote(plan,.Search(request(100,2)),10000)
+        assert exhausted.code==0u8&&exhausted.body.contains("\"results\":[]")
+        let detail=route_remote(plan,.View(ViewRequest{corpus:.Central,id:1026,project_path:.Some("/fixture"),offset:0,
+            limit:10,max_chars:100}),10000)
+        assert detail.code==0u8&&detail.body.contains("\"host\":\"b\"")&&detail.body.contains("central:1026")
+    }
+}
+test "federated route denies mixed scope, missing shard, duplicate cursor page, and malformed registry" {
+    provide {std.sys.Clock.Fixed} {
+        let a=route("a",1,"a",.None,0,false)
+        let b=route("b",2,"b",.None,0,false)
+        let plan=validate_routes([a.clone(),b.clone()])?
+        for reason in ["scope","loss","duplicate"]{
+            provide {EndpointFixture(reason.clone())} {
+                let res=route_remote(plan,.Search(request(0,2)),10000)
+                assert res.code==1u8&&!res.body.contains("invented content")
+            }
+        }
+        assert (try validate_routes([a.clone(),route("c",1,"b",.None,0,false)])) is .Err(.Invalid)
+        assert (try validate_routes([a.clone(),route("c",2,"a",.None,1,false)])) is .Err(.Invalid)
+        assert (try validate_routes([route("a",1,"a",.Some("/fixture"),0,true)])) is .Err(.Invalid)
+        let exactly=validate_routes([a,route("a-proj",3,"a",.Some("/fixture"),0,false),b])?
+        let allowed=eligible(exactly,.Some("a"),.Some("/fixture"))
+        assert allowed.len()==1&&allowed[0].slot==3u64
+        let fleet=eligible(exactly,.None,.None)
+        assert fleet.len()==2&&fleet[0].slot==1u64
+    }
+}
+
+priv layer RevokingFixture(id:u64):FixedRecallEndpoint {
+    fn confirm(endpoint:str)->bool {
+        let revoked=std.hot.box_take<bool>(id)
+        defer std.hot.box_put<bool>(id,revoked)
+        !(revoked&&endpoint=="a")
+    }
+    fn exchange(endpoint:str,wire:str,_:u64)->Option<Reply>{
+        if endpoint=="b"{
+            let _=std.hot.box_take<bool>(id)
+            std.hot.box_put<bool>(id,true)
+        }
+        let decoded:Option<Request>=try decode_rpc(std.bytes.of_str(wire).view_of(),0)
+        let request=decoded ?? {return .None}
+        let .Search(req)=request else{return .None}
+        .Some(stock(endpoint,req,""))
+    }
+}
+test "revoke of already read shard during a later child cancels complete response" {
+    provide {std.sys.Clock.Fixed} {
+        let s=std.hot.box_new(false)
+        defer std.hot.box_drop<bool>(s)
+        let plan=validate_routes([route("a",1,"a",.None,0,false),route("b",2,"b",.None,0,false)])?
+        provide {RevokingFixture(s)} {
+            let result=route_remote(plan,.Search(request(0,2)),10000)
+            assert result.code==1u8&&!result.body.contains("invented content")
+        }
+    }
+}

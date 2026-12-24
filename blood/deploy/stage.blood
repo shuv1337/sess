@@ -1,0 +1,183 @@
+namespace sess.deploy
+
+shareable extern service StageFiles {
+    fn link_at(src:i32,@ptr old:[u8],dst:i32,@ptr new:[u8],flags:u32)->i32 fails {std.os.Errno} = "linkat";
+    fn unlink_at(dir:i32,@ptr leaf:[u8],flags:u32)->i32 fails {std.os.Errno} = "unlinkat";
+}
+fn raw(fd:std.os.Fd)->i32{fd.borrow().raw_fd()}
+fn leaf(x:str)->bool {token(x,false)&&x.len()<=128&&!x.contains("/")&&!x.starts_with(".") }
+fn cstr(s:str)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for x in std.bytes.of_str(s).view_of(){out.push(x)}
+    out.push(0u8)
+    move out
+}
+fn fsync(fd:std.os.Fd)->() needs {std.os.Libc} fails {DeployError} {
+    let ok:Option<i32>=try std.os.Libc.fsync(raw(fd))
+    if ok!=.Some(0i32){fail .Unavailable}
+}
+fn put(root:std.os.Fd,name:str,body:[u8])->()
+    needs {StageFiles,std.os.Libc,std.sys.Random} fails {DeployError} {
+    if !leaf(name)||!sess.archive_receive.private_directory(root)||body.len==0||body.len>DOC_CAP{fail .Invalid}
+    let generated:Option<std.Uuid>=try std.Uuid.v4()
+    let suffix=(generated ?? {fail .Unavailable}).text()
+    let temp=".sess-stage-$suffix"
+    let handle:Option<std.os.Fd>=try std.os.openat(root,temp,std.os.O_RDWR|std.os.O_CREAT|std.os.O_EXCL|
+        std.os.O_NONBLOCK|std.os.O_CLOEXEC|std.os.o_nofollow(),384u32)
+    let .Some(fd)=move handle else{fail .Conflict}
+    defer std.os.close_quiet(move fd)
+    defer {let _:Option<i32>=try StageFiles.unlink_at(raw(root),cstr(temp),0u32)}
+    let at:u64=0
+    while at<body.len {
+        let result:Option<u64>=try fd.pwrite(body[at..],at)
+        let sent=result ?? {fail .Unavailable}
+        if sent==0||sent>body.len-at{fail .Unavailable}
+        at+=sent
+    }
+    fsync(fd)?
+    let linked:Option<i32>=try StageFiles.link_at(raw(root),cstr(temp),raw(root),cstr(name),0u32)
+    if linked!=.Some(0i32){fail .Conflict}
+    let removed:Option<i32>=try StageFiles.unlink_at(raw(root),cstr(temp),0u32)
+    if removed!=.Some(0i32){fail .Unavailable}
+    fsync(root)?
+}
+fn doc(text:[u8])->std.json.Doc fails {DeployError} {
+    std.json.Doc.parse_bytes_with(text,std.json.ParseOptions{max_depth:14,surrogates:.Reject}) catch {_=>fail .Invalid}
+}
+fn unique(n:std.json.DocNode)->() fails {DeployError} {
+    if n.is_object(){
+        let found:Vec<str>=[]
+        let f=n.fields()
+        while f.next(n) is .Some(i){
+            let key=i.key_str()
+            if found.contains(key){fail .Invalid}
+            found.push(key.clone())
+            unique(i.value)?
+        }
+    }else if n.is_array(){
+        for i in 0u64..n.len(){unique(n.at(i) ?? {fail .Invalid})?}
+    }
+}
+fn strkey(n:std.json.DocNode,k:str)->str fails {DeployError} {
+    let child=n.get(k) ?? {fail .Invalid}
+    let s=child.as_str() ?? {fail .Invalid}
+    s.clone()
+}
+fn hash(b:[u8])->str {std.enc.hex_32(std.crypto.sha256(b))}
+pub fn parse_plan(data:[u8])->Plan fails {DeployError} {
+    if data.len>DOC_CAP||data.len==0{fail .Invalid}
+    let d=doc(data)?
+    unique(d.root())?
+    let possible:Option<Plan>=try std.json.decode_bytes<Plan>(data)
+    let p=possible ?? {fail .Invalid}
+    validate(p)?
+    move p
+}
+fn binary_header(root:std.os.Fd,b:Binary,arch:str)->() needs {std.os.Libc} fails {DeployError} {
+    let okay:Option<std.os.Fd>=try std.os.openat(root,b.name,std.os.O_RDONLY|std.os.O_CLOEXEC|
+        std.os.O_NONBLOCK|std.os.o_nofollow(),0u32)
+    let .Some(fd)=move okay else{fail .Unavailable}
+    defer std.os.close_quiet(move fd)
+    let prior:Option<std.sys.CStat>=try fd.fstat()
+    let st=prior ?? {fail .Unavailable}
+    let mode=std.sys.stat_mode(st)
+    if mode&61440u16!=32768u16||(mode&73u16)==0u16||std.sys.stat_size(st)!=b.bytes.to_i64(){fail .Invalid}
+    let h:[u8;20]=[0u8;20]
+    let got:Option<u64>=try fd.read(mut h)
+    if got!=.Some(20u64){fail .Unavailable}
+    if arch=="Darwin-arm64"{
+        if std.bytes.cmp(h[..8],b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01")!=.Equal{fail .Invalid}
+    }else{
+        if std.bytes.cmp(h[..6],b"\x7fELF\x02\x01")!=.Equal||h[19]!=0u8{fail .Invalid}
+        let machine=if arch=="Linux-aarch64"{183u8}else{62u8}
+        if h[18]!=machine{fail .Invalid}
+    }
+}
+fn releases(root:std.os.Fd,p:Plan)->(Vec<Binary>,str) needs {std.os.Libc} fails {DeployError} {
+    let a:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,"native-candidate.json",RELEASE_CAP)
+    let data=a ?? {fail .Unavailable}
+    let d=doc(data.view_of())?
+    let n=d.root()
+    unique(n)?
+    if strkey(n,"schema")?!="sess.native-reproducible-candidate.v1"||strkey(n,"commit")?!=p.commit{fail .Invalid}
+    let host=n.get("host") ?? {fail .Invalid}
+    if strkey(host,"platform")?!=p.platform{fail .Invalid}
+    let objects=n.get("binaries") ?? {fail .Invalid}
+    let entries:[str;4]=["sess.cli.main","sess.archive_cli.main","sess.remote_cli.main","sess.snapshot_publish.main"]
+    let out:Vec<Binary>=[]
+    for i in 0u64..MINIMUM.len {
+        let name=MINIMUM[i]
+        let item=objects.get(name) ?? {fail .Invalid}
+        if strkey(item,"file")?!=name||strkey(item,"entry")?!=entries[i]{fail .Invalid}
+        let digest=strkey(item,"sha256")?
+        let bytes=(item.get("bytes") ?? {fail .Invalid}).as_u64() ?? {fail .Invalid}
+        if bytes<20||bytes>67108864||!sess.archive.valid_digest(digest){fail .Invalid}
+        let b=Binary{name:name.clone(),sha256:digest.clone(),bytes}
+        binary_header(root,b,p.platform)?
+        let actual:Option<str>=try sess.archive.digest_at(root,name,67108864)
+        if actual!=.Some(digest){fail .Conflict}
+        out.push(move b)
+    }
+    (move out,hash(data.view_of()))
+}
+fn prepare(root:std.os.Fd,p:Plan,plan_hash:str)->(Receipt,Vec<TextFile>) needs {std.os.Libc} fails {DeployError} {
+    let (bins,release_hash)=releases(root,p)?
+    let docs=render(p)?
+    let inventory:Vec<Binary>=[]
+    for f in docs {inventory.push(Binary{name:f.name.clone(),sha256:hash(std.bytes.of_str(f.text).view_of()),bytes:f.text.len()})}
+    let steps:Vec<str>=["native_candidate_binaries_hash_and_arch_verified","generated_commands_pin_immutable_release",
+       "requires_operator_activation","ssh_restricted_keys_not_installed","nas_not_contacted","fixture_only_no_production_readiness"]
+    if p.profile=="stage"{
+        steps[5]="linux_live_guard_and_service_validation_required"
+    }
+    let result=Receipt{schema:"sess.deployment-stage.v1",deployment:p.deployment.clone(),profile:p.profile.clone(),
+        platform:p.platform.clone(),commit:p.commit.clone(),install_root:p.install_root.clone(),release_prefix:prefix(p),plan_sha256:plan_hash.clone(),
+        release_sha256:move release_hash,binaries:move bins,files:move inventory,checks:move steps}
+    (move result,move docs)
+}
+pub fn stage(release:std.os.Fd,out:std.os.Fd,plan_bytes:[u8])->Receipt
+    needs {std.os.Libc,std.sys.Random,StageFiles} fails {DeployError} {
+    if !sess.archive_receive.private_directory(release)||!sess.archive_receive.private_directory(out){fail .Invalid}
+    let a:Option<std.sys.CStat>=try release.fstat()
+    let b:Option<std.sys.CStat>=try out.fstat()
+    let one=a ?? {fail .Unavailable}
+    let two=b ?? {fail .Unavailable}
+    if std.sys.stat_dev(one)==std.sys.stat_dev(two)&&std.sys.stat_ino(one)==std.sys.stat_ino(two){fail .Invalid}
+    let p=parse_plan(plan_bytes)?
+    let (receipt,docs)=prepare(release,p,hash(plan_bytes))?
+    // O_EXCL/no-clobber leaves an incomplete directory unready on errors.
+    // The manifest is the last fsynced output. No installation occurs.
+    put(out,"plan.json",plan_bytes)?
+    for f in docs {put(out,f.name,std.bytes.of_str(f.text).view_of())?}
+    let json=std.json.encode(receipt)
+    put(out,"stage-receipt.json",std.bytes.of_str(json).view_of())?
+    move receipt
+}
+pub fn readiness(release:std.os.Fd,staged:std.os.Fd)->Receipt needs {std.os.Libc} fails {DeployError} {
+    if !sess.archive_receive.private_directory(release)||!sess.archive_receive.private_directory(staged){fail .Invalid}
+    let input:Option<std.bytes.Bytes>=try sess.archive.read_private_at(staged,"plan.json",DOC_CAP)
+    let plan=input ?? {fail .Unavailable}
+    let checked=parse_plan(plan.view_of())?
+    let (result,docs)=prepare(release,checked,hash(plan.view_of()))?
+    for f in docs{
+        let out:Option<std.bytes.Bytes>=try sess.archive.read_private_at(staged,f.name,DOC_CAP)
+        let ready=out ?? {fail .Unavailable}
+        if std.bytes.cmp(ready.view_of(),std.bytes.of_str(f.text).view_of())!=.Equal{fail .Conflict}
+    }
+    let w:Option<std.bytes.Bytes>=try sess.archive.read_private_at(staged,"stage-receipt.json",DOC_CAP)
+    let prior=w ?? {fail .Unavailable}
+    if std.bytes.cmp(prior.view_of(),std.bytes.of_str(std.json.encode(result)).view_of())!=.Equal{fail .Conflict}
+    move result
+}
+@derive(std.Json)
+pub struct Rollback {pub schema:str,pub from_release:str,pub to_release:str,pub deploy:bool,
+    pub steps:Vec<str>,pub untouched:Vec<str>}
+pub fn rollback(from:Receipt,to:Receipt)->Rollback fails {DeployError} {
+    if from.schema!="sess.deployment-stage.v1"||to.schema!=from.schema||from.deployment!=to.deployment||
+       from.platform!=to.platform||from.profile!=to.profile||from.install_root!=to.install_root||from.commit==to.commit||from.release_prefix==to.release_prefix{fail .Invalid}
+    Rollback{schema:"sess.deployment-rollback-plan.v1",from_release:from.release_prefix.clone(),to_release:to.release_prefix.clone(),
+        deploy:false,steps:["operator_pause_candidate_timers_and_restrict_receiver_key","recheck_previous_release_hashes_and_platform",
+            "restore_only_the_previous_staged_units_and_forced_command_routes","reload_user_units_and_validate_old_readiness",
+            "operator_resume_only_previously_enabled_routes"],
+        untouched:["raw_archive","index_database","ledger","receipts","snapshot_contents","keys","service_state"]}
+}

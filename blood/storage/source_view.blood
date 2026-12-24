@@ -1,0 +1,19 @@
+namespace sess.storage
+
+/// Resolve an exact stored source within an explicitly selected host, without
+/// opening or extracting a file. Aliases are conservative for archived Codex.
+pub fn view_source_id(db:Db,host:str,source:str,workspace:Option<str>)->Option<i64>
+    needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(host) || source.is_empty() || source.len()>4096 {fail .Shape}
+    let alias=if source.ends_with(".jsonl.zst") {source[..source.len()-4u64].clone()}
+      else if source.ends_with(".jsonl") {"$source.zst"} else {source.clone()}
+    let s=prepare(db,"SELECT id FROM conversations WHERE host=?1 AND (path=?2 OR (agent='codex' AND path=?3)) AND ${workspace_sql("workspace","?4",false)} ORDER BY CASE WHEN path=?2 THEN 0 ELSE 1 END,id LIMIT 2")?
+    defer finalize(move s)
+    bind(s,1,host)?;bind(s,2,source)?;bind(s,3,alias)?;bind_opt(s,4,workspace)?
+    let status=Sqlite.step(s.raw)
+    if status==101 {return .None}
+    if status!=100 {fail .Read}
+    let id=Sqlite.read_int(s.raw,0)
+    if Sqlite.step(s.raw)!=101 {fail .Shape}
+    .Some(id)
+}

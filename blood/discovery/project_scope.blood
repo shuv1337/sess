@@ -1,0 +1,202 @@
+namespace sess.discovery
+
+// Process CWD and realpath are observation-only; never run git/jj or parse hooks.
+pub extern service ProjectPaths {
+    fn cwd(@ptr mut b:[u8],n:u64)->u64 = "getcwd";
+    fn canonical(@ptr path:[u8],@ptr mut b:[u8])->u64 = "realpath";
+    fn readlink(@ptr path:[u8],@ptr mut b:[u8],n:u64)->i64 = "readlink";
+}
+
+pub struct ProjectScope {pub primary:str,pub roots:Vec<str>}
+fn zero_path(p:str)->Vec<u8> {
+    let a=Vec.new<u8>()
+    for b in std.bytes.of_str(p).view_of(){a.push(b)}
+    a.push(0u8)
+    a
+}
+fn native_path(p:[u8])->Option<str> {
+    let n=0u64
+    while n<p.len && p[n]!=0u8 {n+=1}
+    if n==p.len{return .None}
+    let bytes=Vec.new<u8>()
+    for v in p[0..n]{bytes.push(v)}
+    let decoded:Option<str>=try std.bytes.to_str(bytes)
+    decoded
+}
+pub fn actual_cwd()->Option<str> needs {ProjectPaths} {
+    let b:[u8;4096]=[0u8;4096]
+    if ProjectPaths.cwd(mut b,4096u64)==0u64{return .None}
+    native_path(b)
+}
+fn normalize_project_path(p:str)->Option<str> {
+    if !p.starts_with("/") || p.len()>4095 || p.contains("\0") {return .None}
+    let stack=Vec.new<str>()
+    for piece in p.split("/") {
+        if piece==".."{
+            if stack.len()==0 {return .None}
+            let _=stack.pop() ?? {return .None}
+        } else if !piece.is_empty() && piece!="." {stack.push(piece.clone())}
+    }
+    let out=""
+    for piece in stack {out="${out}/$piece"}
+    if out.is_empty(){.Some("/")}else{.Some(out)}
+}
+fn physical(p:str)->Option<str> needs {ProjectPaths} {
+    let b:[u8;4096]=[0u8;4096]
+    let a=zero_path(p)
+    if ProjectPaths.canonical(a,mut b)==0u64{return .None}
+    native_path(b)
+}
+fn parent_dir(p:str)->Option<str> {
+    let cut=0u64
+    let i=0u64
+    for b in std.bytes.of_str(p).view_of(){if b==47u8{cut=i};i+=1}
+    if cut==0u64 {.None}else{.Some(p[0..cut].clone())}
+}
+fn last_part(p:str)->str {
+    let cut=0u64
+    let i=0u64
+    for b in std.bytes.of_str(p).view_of(){if b==47u8{cut=i+1u64};i+=1}
+    p[cut..p.len()].clone()
+}
+fn rel_from(base:str,value:str)->Option<str> {
+    if value.is_empty(){return .None}
+    normalize_project_path(if value.starts_with("/") {value.clone()}else{"$base/$value"})
+}
+fn project_stat(p:str)->Option<std.sys.Stat> needs {std.sys.Fs} {try std.sys.Fs.stat(p)}
+fn project_dir(p:str)->bool needs {std.sys.Fs} {
+    let .Some(s)=project_stat(p) else {return false}
+    s.kind==.Dir
+}
+fn pointer(p:str)->Option<str> needs {std.sys.Fs} {
+    let data:Option<std.bytes.Bytes>=try std.sys.Fs.read_regular_bounded_nofollow(p,4096u64)
+    let .Some(buffer)=move data else {return .None}
+    let bytes=Vec.new<u8>()
+    for v in buffer.view_of(){bytes.push(v)}
+    let s:Option<str>=try std.bytes.to_str(bytes)
+    let .Some(value)=s else {return .None}
+    let clean=value.trim()
+    if clean.is_empty() || clean.contains("\n") || clean.contains("\r"){.None}else{.Some(clean.clone())}
+}
+fn git_dir(root:str)->Option<str> needs {std.sys.Fs} {
+    let path="$root/.git"
+    if project_dir(path){return .Some(path)}
+    let .Some(value)=pointer(path) else{return .None}
+    if !value.starts_with("gitdir:"){return .None}
+    rel_from(root,value[7..value.len()].trim())
+}
+fn common_dir(git:str)->Option<str> needs {std.sys.Fs,ProjectPaths} {
+    let fallback=parent_dir(git)
+    let inferred=if fallback.is_some() && last_part(fallback ?? {"/"})=="worktrees"{
+        parent_dir(fallback ?? {"/"}) ?? {git.clone()}
+    }else{git.clone()}
+    let p=if pointer("$git/commondir") is .Some(val) {
+        rel_from(git,val) ?? {return .None}
+    }else{inferred}
+    physical(p)
+}
+fn add_root(mut roots:Vec<str>,raw:str)->() needs {std.sys.Fs,ProjectPaths} {
+    if roots.len()>255 || !project_dir(raw) {return}
+    let canon=physical(raw) ?? {return}
+    if canon=="/" {return}
+    let seen=false
+    for r in roots {if r==raw{seen=true}}
+    if !seen {roots.push(raw.clone())}
+    let seen_canon=false
+    for r in roots {if r==canon{seen_canon=true}}
+    if !seen_canon {roots.push(canon)}
+}
+pub fn project_scope(start:str)->Option<ProjectScope> needs {std.sys.Fs,ProjectPaths} {
+    let root=normalize_project_path(start) ?? {return .None}
+    while root!="/" && project_stat("$root/.git").is_none() && !project_dir("$root/.jj") {
+        root=parent_dir(root) ?? {return .None}
+    }
+    if root=="/"{return .None}
+    let roots=Vec.new<str>()
+    add_root(mut roots,root)
+    if git_dir(root) is .Some(git) {
+        if common_dir(git) is .Some(common) {
+            // A worktree entry must point back into the same Git common dir.
+            if last_part(common)==".git" {
+                if parent_dir(common) is .Some(main) {
+                    if git_dir(main) is .Some(main_git) {
+                        if (physical(main_git) ?? {""})==common{add_root(mut roots,main)}
+                    }
+                }
+            }
+            let all:Option<Vec<std.sys.DirEntry>>=try std.sys.Fs.list("$common/worktrees")
+            if move all is .Some(entries) {
+                if entries.len()<=128u64{
+                    for entry in entries{
+                        if entry.kind!=.Dir{continue}
+                        let administrative="$common/worktrees/${entry.name}"
+                        let .Some(back)=pointer("$administrative/gitdir") else{continue}
+                        let declared=rel_from(administrative,back) ?? {continue}
+                        if last_part(declared)!=".git" {continue}
+                        let .Some(work)=parent_dir(declared) else{continue}
+                        let .Some(work_git)=git_dir(work) else{continue}
+                        if (physical(work_git) ?? {""})==(physical(administrative) ?? {"!"}) {
+                            add_root(mut roots,work)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pointer("$root/.jj/repo") is .Some(raw) {
+        let repo=rel_from(root,raw) ?? {""}
+        let .Some(jj)=parent_dir(repo) else{return .Some(ProjectScope{primary:root,roots:move roots})}
+        if last_part(repo)=="repo" && last_part(jj)==".jj" && project_dir(repo){
+            if parent_dir(jj) is .Some(main) {add_root(mut roots,main)}
+        }
+    }
+    if roots.len()==0{.None}else{.Some(ProjectScope{primary:root,roots:move roots})}
+}
+
+pub fn current_project(force_global:bool)->Option<ProjectScope> needs {std.sys.Fs,ProjectPaths} {
+    if force_global{return .None}
+    let cwd=actual_cwd() ?? {return .None}
+    project_scope(cwd)
+}
+fn normalized_workspace(p:str)->Option<str> needs {std.sys.Fs,ProjectPaths} {
+    for c in p.split("/") {if c==".."{return .None}}
+    let normalized=normalize_project_path(p) ?? {return .None}
+    let head=normalized.clone()
+    let remainder=""
+    // Stock resolves the existing prefix, not just complete on-disk paths.
+    for _ in 0u64..64u64 {
+        if physical(head) is .Some(existing) {
+            if existing=="/" && remainder.starts_with("/"){return .Some(remainder)}
+            return .Some("$existing$remainder")
+        }
+        let missing=try {let _=std.sys.Fs.stat(head)?;false} catch {
+            std.sys.IoError{kind:.NotFound,..}=>true,
+            _=>false,
+        }
+        if !missing{return .None}
+        let byte:[u8;1]=[0u8]
+        if ProjectPaths.readlink(zero_path(head),mut byte,1u64)>=0i64{return .None}
+        remainder="/${last_part(head)}$remainder"
+        head=parent_dir(head) ?? {"/"}
+    }
+    .None
+}
+// Authorized exact indexed workspace values; not a pattern or a transport
+// identity. Call only for current project roots and a bounded local DB scan.
+pub fn project_workspace_set(scope:ProjectScope,values:[str],canonical:bool)->str needs {std.sys.Fs,ProjectPaths} {
+    let allowed=Vec.new<str>()
+    for value in values {
+        if value.is_empty(){continue}
+        // Stock search/stats index literal workspace fields; usage canonicalizes
+        // filesystem aliases. Neither mode is authorization for remote access.
+        let observed:Option<str>=if canonical{normalized_workspace(value)}else{.Some(value.clone())}
+        if observed is .Some(path){
+            let inside=false
+            for root in scope.roots{
+                if path==root || path.starts_with("$root/"){inside=true}
+            }
+            if inside{allowed.push(value.clone())}
+        }
+    }
+    "__sess_project_scope__${std.json.encode(allowed)}"
+}

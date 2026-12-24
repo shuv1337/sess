@@ -1,0 +1,8 @@
+Package {
+ name:"sess.recall_route_cli"
+ caps:[.Clock,.Fs,.Process,.Random,.Stdio,.Env]
+ deps:[Dep{name:"sess.recall",caps:[.Clock],allow_ffi:true},Dep{name:"sess.archive",allow_ffi:true},
+       Dep{name:"sess.archive_receive",caps:[.Clock,.Fs,.Process,.Random],allow_ffi:true}]
+ ffi:.Some{value:Ffi{symbols:["read","poll"]}}
+ entry:"sess.recall_route_cli.main"
+}

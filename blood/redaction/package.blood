@@ -1,0 +1,9 @@
+Package {
+    name: "sess.redaction"
+    caps: []
+    ffi: .Some {value:Ffi {
+        symbols:["pcre2_compile_8","pcre2_code_free_8","pcre2_match_data_create_from_pattern_8","pcre2_match_data_free_8","pcre2_match_context_create_8","pcre2_match_context_free_8","pcre2_set_match_limit_8","pcre2_set_depth_limit_8","pcre2_set_heap_limit_8","pcre2_match_8","pcre2_get_ovector_pointer_8","memcpy"],
+        macos:Link {libs:["pcre2-8"]},
+        linux:Link {libs:["pcre2-8"]},
+    }}
+}

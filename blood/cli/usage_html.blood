@@ -1,0 +1,54 @@
+namespace sess.cli
+
+fn html_text(x:str)->str {
+    let b=std.bytes.Bytes.new()
+    for at in 0..x.len() {
+        let c=x.byte(at)
+        match c {38u8=>b.push_str("&amp;"),60u8=>b.push_str("&lt;"),62u8=>b.push_str("&gt;"),
+            34u8=>b.push_str("&quot;"),39u8=>b.push_str("&#39;"),_=>b.push_byte(c)}
+    }
+    b.into_str_lossy()
+}
+fn html_table(mut out:std.bytes.Bytes,title:str,rows:[sess.storage.ReportRow])->() {
+    out.push_str("<section><h2>$title</h2><table><thead><tr><th>Group</th><th>Events</th><th>Tokens</th><th>Cache read</th><th>Actual cost (USD µ)</th><th>Source estimated (USD µ)</th></tr></thead><tbody>")
+    for r in rows {
+        let k=html_text(r.key)
+        let cost=if r.actual_reported_usd_micros is .Some(v) {"$v"}else{"Unknown"}
+        let estimate=if r.source_estimated_usd_micros is .Some(v) {"$v"}else{"Unknown"}
+        out.push_str("<tr><th>$k</th><td>${r.events}</td><td>${r.total}</td><td>${r.cache_read}</td><td>$cost</td><td>$estimate</td></tr>")
+    }
+    out.push_str("</tbody></table></section>")
+}
+fn usage_html(path:str,report:sess.storage.UsageReport)->() needs {std.os.Libc,std.sys.Fs,std.sys.Stdio} fails {CliError} {
+    if !safe_piece(path) || !path.ends_with(".html") {fail .Args}
+    let target=std.text.rsplit_once(path,"/") ?? {fail .Args}
+    if target.after.is_empty()||target.after.len()>128 || target.after.starts_with(".") {fail .Args}
+    for x in std.bytes.of_str(target.after).view_of() {
+        if !((x>=48u8&&x<=57u8)||(x>=65u8&&x<=90u8)||(x>=97u8&&x<=122u8)||x==45u8||x==95u8||x==46u8){fail .Args}
+    }
+    let b=std.bytes.Bytes.new()
+    b.push_str("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><meta http-equiv=Content-Security-Policy content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>Sess native usage</title><style>body{font:15px system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem;background:#15191e;color:#ecedf0}section{margin:1.8rem 0;overflow:auto}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #353c45}thead{color:#9fe4dc}p{color:#aeb4bf}</style><h1>Sess native usage</h1>")
+    let note=html_text(report.grain_coverage)
+    b.push_str("<p>$note</p>")
+    html_table(mut b,"Totals",report.totals)
+    html_table(mut b,"By host",report.by_host)
+    html_table(mut b,"By harness",report.by_harness)
+    html_table(mut b,"By provider",report.by_provider)
+    html_table(mut b,"By model",report.by_model)
+    html_table(mut b,"By event semantics",report.by_usage_grain)
+    html_table(mut b,"By cost provenance",report.by_cost_status)
+    html_table(mut b,"By model variant",report.by_model_variant)
+    html_table(mut b,"By task",report.by_task)
+    html_table(mut b,"By billing mode",report.by_billing_mode)
+    html_table(mut b,"UTC timeline",report.trend)
+    html_table(mut b,"Top uncached input",report.cache_offenders)
+    if b.len()>16777216u64 {fail .Output}
+    let dir=sess.discovery.open_root(target.before) catch {_=>fail .Output}
+    defer std.os.DirFd.close_quiet(move dir)
+    let f=dir.borrow_dir().open_at_bytes(std.bytes.of_str(target.after).view_of(),std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow(),384u32) catch {_=>fail .Output}
+    defer std.os.close_quiet(move f)
+    errdefer {let _:Option<()>=try dir.borrow_dir().unlink_at(target.after,0i32)}
+    std.sys.Fs.write_all(f,b.view_of()) catch {_=>fail .Output}
+    std.sys.Fs.sync(f,.Stable) catch {_=>fail .Output}
+    out("{\"wrote_html\":true}")?
+}

@@ -1,0 +1,1 @@
+Package {name:"sess.minilm_cli",caps:[.Fs,.Env,.Stdio],deps:[Dep{name:"sess.minilm",caps:[.Fs],allow_ffi:true}],ffi:.Some{value:Ffi{symbols:[]}}}

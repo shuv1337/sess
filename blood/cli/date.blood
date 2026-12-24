@@ -1,0 +1,44 @@
+namespace sess.cli
+
+fn date_equal(a:std.time.Date,b:std.time.Date)->bool {
+    a.year==b.year && a.month==b.month && a.day==b.day
+}
+fn local_midnight(date:std.time.Date)->i64 needs {std.sys.Clock} fails {CliError} {
+    let day=std.time.days_from_civil(date)
+    if day< -106748 || day>106748 {fail .Args}
+    let midnight=day*86400000000000i64
+    let best:Option<i64>=.None
+    for phase in [-129600000000000i64,0i64,129600000000000i64] {
+        let sample=std.time.Timestamp{ns:midnight+phase}
+        let offset=std.sys.Clock.zone_offset(sample) catch {_=>fail .Args}
+        if offset< -86400i64 || offset>86400i64 {fail .Args}
+        let candidate=std.time.Timestamp{ns:midnight-offset*1000000000i64}
+        let here=std.time.local(candidate) catch {_=>fail .Args}
+        if date_equal(here.date,date) && here.time.hour==0u8 && here.time.minute==0u8 && here.time.second==0u8 {
+            if best.is_none() || candidate.ns<(best??std.i64.MAX) {best=.Some(candidate.ns)}
+        }
+    }
+    (best ?? {fail .Args})/1000000i64
+}
+fn date_arg(raw:str,upper:bool)->i64 needs {std.sys.Clock} fails {CliError} {
+    if raw.is_empty() || raw.len()>80 {fail .Args}
+    let now=std.sys.Clock.wall()
+    let fixed:Option<std.time.Date>=if raw=="today" {
+        let here=std.time.local(now) catch {_=>fail .Args}
+        .Some(here.date)
+    } else {try std.time.parse_date(raw)}
+    if fixed is .Some(day) {
+        if upper {
+            let next=std.time.add_days_checked(day,1i64) ?? {fail .Args}
+            return local_midnight(next)?-1i64
+        }
+        return local_midnight(day)?
+    }
+    if raw.ends_with("d") {
+        let count=std.num.parse_i64(raw[..raw.len()-1u64]) ?? {fail .Args}
+        if count<0 || count>106748 {fail .Args}
+        return (now.ns/1000000i64)-count*86400000i64
+    }
+    let t=std.time.parse_rfc3339(raw) catch {_=>fail .Args}
+    t.ns/1000000i64
+}

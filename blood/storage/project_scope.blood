@@ -1,0 +1,23 @@
+namespace sess.storage
+//
+// Optional workspace accepts a literal exact/subtree filter; only the native
+// current-project resolver can issue the internal scope marker. SQL code passes
+// fixed field and parameter names and never interpolates workspace values.
+fn workspace_sql(col:str,p:str,exact:bool)->str {
+    let direct=if exact{"$col=$p"}else{"($col=$p OR substr($col,1,length($p)+1)=$p||'/')"}
+    "(CASE WHEN $p IS NULL THEN 1 WHEN substr($p,1,22)='__sess_project_scope__' THEN (coalesce($col,'')='' OR $col IN(SELECT value FROM json_each(substr($p,23)))) ELSE $direct END)"
+}
+pub fn project_workspace_values(db:Db)->Vec<str> needs {Sqlite} fails {DbError} {
+    let rows=Vec.new<str>()
+    let st=prepare(db,"SELECT DISTINCT workspace FROM conversations WHERE workspace IS NOT NULL AND workspace<>'' ORDER BY workspace LIMIT 8193")?
+    defer finalize(move st)
+    let bytes=0u64
+    while next(st)? {
+        let value=text(st,0)?
+        bytes+=value.len()
+        // Don't silently widen scope or bind a truncated JSON set.
+        if rows.len()>=8192u64 || bytes>150000u64{fail .Query}
+        rows.push(value)
+    }
+    move rows
+}

@@ -1,0 +1,1 @@
+Workspace { members: ["model",  "storage", "tantivy_cli", "connectors", "discovery", "minilm", "minilm_cli", "provider_db", "redaction", "archive", "archive_receive", "archive_cli", "archive_fixture", "recall", "recall_cli", "remote_cli", "recall_route_cli", "recall_stock_fixture", "snapshot_publish", "ui", "deploy", "cli"], toolchain: "0.0.19" }

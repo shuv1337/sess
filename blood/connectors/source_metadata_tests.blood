@@ -1,0 +1,37 @@
+namespace sess.connectors;
+
+test "native source metadata preserves strongest Claude observation, provider and stable fingerprint" {
+    let b=std.bytes.of_str("{\"type\":\"assistant\",\"sessionId\":\"test-claude\",\"timestamp\":\"2026-01-01T00:00:00.010Z\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"synthetic-m\",\"provider\":\"anthropic\",\"usage\":{\"input_tokens\":5,\"output_tokens\":4,\"cache_read_input_tokens\":8}}}\n{\"type\":\"assistant\",\"sessionId\":\"test-claude\",\"timestamp\":1767225600400,\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"synthetic-m\",\"provider\":\"anthropic\",\"usage\":{\"input_tokens\":7,\"output_tokens\":5,\"cache_read_input_tokens\":8,\"cache_creation_input_tokens\":2,\"reasoning_tokens\":3}}}")
+    let f=inspect_source("claude-code",b.view_of())?
+    let g=inspect_source("claude_code",b.view_of())?
+    assert f.fingerprint==g.fingerprint && f.logical_source_id==.Some("test-claude")
+    assert f.usage.len()==1 && f.usage[0].id=="m" && f.usage[0].total==22
+    assert f.usage[0].provider==.Some("anthropic") && f.usage[0].reasoning==3
+    assert f.usage[0].timestamp==1767225600400i64
+}
+
+test "native Codex usage dedup separates cached input and retains subagent lineage" {
+    let b=std.bytes.of_str("{\"type\":\"session_meta\",\"payload\":{\"id\":\"current\",\"session_id\":\"logical\",\"model_provider\":\"openai\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"parent\",\"agent_role\":\"worker\"}}}}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"synthetic-agent\"}}\n{\"type\":\"event_msg\",\"timestamp\":1,\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":13,\"cached_input_tokens\":8,\"output_tokens\":3,\"total_tokens\":16},\"total_token_usage\":{\"input_tokens\":13,\"cached_input_tokens\":8,\"output_tokens\":3,\"total_tokens\":16}}}}\n{\"type\":\"event_msg\",\"timestamp\":2,\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":13,\"cached_input_tokens\":8,\"output_tokens\":3,\"total_tokens\":16},\"total_token_usage\":{\"input_tokens\":13,\"cached_input_tokens\":8,\"output_tokens\":3,\"total_tokens\":16}}}}")
+    let f=inspect_source("codex",b.view_of())?
+    assert f.parent_source_id==.Some("parent") && f.logical_source_id==.Some("logical")
+    assert f.usage.len()==1 && f.usage[0].input==5 && f.usage[0].cache_read==8
+    assert f.usage[0].total==16 && f.usage[0].model==.Some("synthetic-agent")
+}
+
+test "native Pi cursor totals are additive, Google cached input separated, and cost preserved" {
+    let b=std.bytes.of_str("{\"type\":\"session\",\"id\":\"pi-1\",\"provider\":\"cursor\"}\n{\"type\":\"message\",\"id\":\"a\",\"timestamp\":4,\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":4,\"output\":3,\"cacheRead\":2,\"cacheWrite\":1,\"totalTokens\":100000,\"cost\":{\"total\":0.25}}}}\n{\"type\":\"message\",\"id\":\"b\",\"timestamp\":5,\"message\":{\"role\":\"assistant\",\"provider\":\"google\",\"usage\":{\"input\":8,\"output\":3,\"cacheRead\":7}}}")
+    let f=inspect_source("pi-agent",b.view_of())?
+    assert f.usage.len()==2 && f.usage[0].total==10 && f.usage[0].reported_total==.Some(100000u64)
+    assert f.usage[0].cost_usd==.Some(0.25f64) && f.usage[1].input==1 && f.usage[1].total==11
+}
+
+test "native S2 snapshot keeps child lineage and links; Antigravity usage-only retains richer repeated planner step" {
+    let f=inspect_source("s2code",S2_2)?
+    assert f.logical_source_id==.Some("019a0000-0000-7000-8000-000000000001")
+    assert f.parent_source_id==f.logical_source_id && f.usage.len()==0
+    let link=inspect_source("s2code",S2_1)?
+    assert link.links.len()>0
+    let planner=std.bytes.of_str("{BROKEN}\n{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"fake\",\"input_tokens\":2}\n{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"model\":\"fake\",\"input_tokens\":9,\"cache_read_tokens\":3}")
+    let g=inspect_source("antigravity",planner.view_of())?
+    assert g.usage.len()==1 && g.usage[0].total==12
+}

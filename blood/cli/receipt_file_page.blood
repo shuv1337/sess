@@ -1,0 +1,88 @@
+namespace sess.cli
+
+// Explicit frozen bootstrap. Every skipped/archive-only/compound input is a
+// refusal, not progress. The receipt log is caller-supplied and hash-bound
+// once; appending or replacing it is not "resume" in this mode.
+fn frozen_file_receipt_page(db:sess.storage.Db,h:Home,path:str,extra:str,page:u64)
+    ->() needs {std.os.Libc,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,sess.redaction.Pcre} fails {CliError} {
+    if !h.archive||page==0u64||page>256u64{fail .Args}
+    let root=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+    defer std.os.DirFd.close_quiet(move root)
+    let root_info=root.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Input}
+    let routes=sess.discovery.receipt_file_routes(root,h.host) catch {_=>fail .Input}
+    let log=load(path,67108864u64)?
+    let bytes=log.view_of()
+    if bytes.len==0u64||bytes[bytes.len-1u64]!=10u8{fail .Input}
+    let extras=if extra.is_empty(){""}else{
+        let rules=load(extra,65536u64)?
+        rules.to_str() catch {_=>fail .Input}
+    }
+    let safety=hash(std.bytes.of_str(extras).view_of())
+    let plan=receipt_sha(bytes)
+    let pins:Vec<str>=[h.path.clone(),path.clone(),"${std.sys.stat_dev(root_info)}","${std.sys.stat_ino(root_info)}",
+        routes.roots_sha256.clone(),plan.clone(),sess.connectors.PARSER_REVISION,sess.redaction.VERSION,safety.clone()]
+    let key=std.json.encode(pins)
+    let binding=receipt_sha(std.bytes.of_str(key).view_of())
+    let current=sess.storage.receipt_cursor(db,h.host) catch {_=>fail .Storage}
+    let pinned=sess.storage.file_plan_binding(db,h.host) catch {_=>fail .Storage}
+    let pos=0u64
+    let seq=0i64
+    if current is .Some(cursor) {
+        if pinned!=.Some(binding.clone())||cursor.log_path!=path||cursor.offset<0||
+            cursor.offset.to_u64()>bytes.len||cursor.last_seq<=0{fail .Input}
+        pos=cursor.offset.to_u64()
+        seq=cursor.last_seq
+        if receipt_sha(bytes[..pos])!=cursor.prefix_digest{fail .Input}
+    }else if pinned.is_some(){fail .Input}
+    if pos==bytes.len {
+        let sealed=sess.storage.frozen_file_plan_complete(db,h.host) catch {_=>fail .Storage}
+        if sealed!=.Some(true){fail .Storage}
+        out("{\"mode\":\"frozen-independent-file-plan.v1\",\"indexed\":0,\"start_offset\":$pos,\"end_offset\":$pos,\"sequence\":$seq,\"plan_complete\":true}")?
+        return
+    }
+    let red=sess.redaction.make_with_extra(extras) catch {_=>fail .Input}
+    defer sess.redaction.close(move red)
+    let records=Vec.new<sess.storage.TicketedReceiptInput>()
+    let next=pos
+    let total:u64=0
+    let view=sess.discovery.exact_name_view()
+    for i in pos..bytes.len {
+        if i-next>65536u64{fail .Input}
+        if bytes[i]!=10u8{continue}
+        if i==next{fail .Input}
+        let body=std.bytes.Bytes.new()
+        body.push_bytes(bytes[next..i])
+        let text=body.to_str() catch {_=>fail .Input}
+        let claim=std.json.decode<NativeReceipt>(text) catch {_=>fail .Input}
+        let index=claim.seq ?? {fail .Input}
+        if claim.schema!="sess-receipt.v1"||claim.host!=h.host||!logical_path(claim.logical_path)||
+            !receipt_hash(claim.sha256)||claim.size_bytes==0u64||claim.size_bytes>67108864u64||
+            seq==std.i64.MAX||index!=seq+1i64 {fail .Input}
+        // Reserve before reading bytes; a page can end on its byte budget too.
+        if claim.size_bytes>67108864u64-total{break}
+        let provider=sess.discovery.classify_receipt_file(routes,claim.logical_path) ?? {fail .Input}
+        let raw=sess.discovery.read_source_exact_view(root,claim.logical_path,claim.size_bytes,mut view) catch {_=>fail .Input}
+        if raw.len()!=claim.size_bytes||receipt_sha(raw.view_of())!=claim.sha256{fail .Input}
+        let parsed=sess.connectors.parse_checked(provider,claim.logical_path,raw.view_of()) catch {_=>fail .Input}
+        let .Some(conv)=move parsed else {fail .Input}
+        let meta=sess.connectors.inspect_source(provider,raw.view_of()) catch {_=>fail .Input}
+        let b3=hash(raw.view_of())
+        let fingerprint="home-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$safety:$b3"
+        let evidence=sess.storage.MigrationFileReceipt{logical_path:claim.logical_path.clone(),sha256:claim.sha256.clone(),blake3:b3,kind:"file"}
+        let row=prepared_input(move conv,fingerprint,meta,red)?
+        records.push(sess.storage.TicketedReceiptInput{input:move row,evidence:[move evidence]})
+        seq=index;next=i+1u64;total+=raw.len()
+        if records.len()>=page{break}
+    }
+    if records.len()==0u64{fail .Input}
+    let check=sess.discovery.receipt_file_routes(root,h.host) catch {_=>fail .Input}
+    if check.roots_sha256!=routes.roots_sha256{fail .Input}
+    sess.discovery.validate_exact_name_view(root,view) catch {_=>fail .Input}
+    sess.discovery.validate_held_root(root,h.path) catch {_=>fail .Input}
+    let checkpoint=sess.storage.ReceiptCheckpoint{log_path:path.clone(),offset:next.to_i64(),
+        prefix_digest:receipt_sha(bytes[..next]),last_seq:seq}
+    let accepted=sess.storage.commit_file_page(db,h.host,current,checkpoint,records,!extra.is_empty(),binding,next==bytes.len) catch {_=>fail .Storage}
+    let done=if next==bytes.len{"true"}else{"false"}
+    let count=records.len()
+    out("{\"mode\":\"frozen-independent-file-plan.v1\",\"plan_sha256\":\"$plan\",\"indexed\":$accepted,\"receipts\":$count,\"start_offset\":$pos,\"end_offset\":$next,\"sequence\":$seq,\"plan_complete\":$done}")?
+}

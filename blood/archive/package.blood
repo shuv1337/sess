@@ -1,0 +1,6 @@
+Package {
+    name:"sess.archive"
+    caps:[]
+    test_caps:[.Fs]
+    ffi:.Some{value:Ffi{symbols:[]}}
+}

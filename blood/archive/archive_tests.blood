@@ -1,0 +1,57 @@
+namespace sess.archive
+
+priv layer LabArchive:ArchiveGuard {
+    fn admit(_:std.os.Fd)->bool {true}
+}
+priv layer DeniedArchive:ArchiveGuard {
+    fn admit(_:std.os.Fd)->bool {false}
+}
+
+test "archive already-open root and content digest enforce exact live/version claim and reject ancestor symlink" {
+    provide {std.sys.SystemFs,std.os.Libc} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-native-archive")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root=t.path()
+        std.sys.Fs.make_dir_all(t.join("raw/one/home")?)?
+        std.sys.Fs.make_dir_all(t.join("raw/one/versions/recovered-A/home")?)?
+        std.sys.write_text(t.join("raw/one/home/file.jsonl")?,"different")?
+        std.sys.write_text(t.join("raw/one/versions/recovered-A/home/file.jsonl")?,"fixture")?
+        let outside=t.join("disjoint")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(t.join("disjoint/canary")?,"fixture")?
+        let digest=std.enc.hex_32(std.crypto.sha256(b"fixture"))
+        let fd=std.os.open(root,std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move fd)
+        let lookup=VerifyInput{host:"one",logical_path:"home/file.jsonl",sha256:digest.clone()}
+        let rows=[
+            ArchiveClaim{host:"one",logical_path:"home/file.jsonl",physical_rel:"home/file.jsonl",class:.Live,
+                sha256:digest.clone(),first_verified_at:.None},
+            ArchiveClaim{host:"one",logical_path:"home/file.jsonl",physical_rel:"versions/recovered-A/home/file.jsonl",class:.Version,
+                sha256:digest.clone(),first_verified_at:.Some("2026-12-22T00:00:00.000Z")},
+            ArchiveClaim{host:"one",logical_path:"home/file.jsonl",physical_rel:"versions/../../disjoint/canary",class:.Version,
+                sha256:digest.clone(),first_verified_at:.None},
+        ]
+        let result=provide {LabArchive} {verify_archive(fd,lookup,rows,true,1024)}
+        assert result.verified && result.location==.Some(.Version) && result.indexed_digest_match
+        assert result.first_verified_at==.Some("2026-12-22T00:00:00.000Z")
+        let deny=provide {DeniedArchive} {verify_archive(fd,lookup,rows,true,1024)}
+        assert !deny.verified && !deny.indexed_digest_match && deny.reason==.Some("nas_guard_failed")
+        let turn=provide {LabArchive} {verify_archive(fd,lookup,rows,false,2)}
+        assert !turn.verified && turn.reason==.Some("digest_or_file_missing")
+        std.sys.Fs.symlink(outside,t.join("raw/one/home/escape")?)?
+        let forged=VerifyInput{host:"one",logical_path:"home/escape/canary",sha256:digest.clone()}
+        let link=[ArchiveClaim{host:"one",logical_path:"home/escape/canary",physical_rel:"home/escape/canary",
+            class:.Live,sha256:digest.clone(),first_verified_at:.None}]
+        let rejected=provide {LabArchive} {verify_archive(fd,forged,link,false,1024)}
+        assert !rejected.verified
+    }
+}
+
+test "archive shared exact grammar excludes parent paths, malformed external IDs, and lookalike hosts" {
+    assert valid_host("nas-node_1")
+    assert !valid_host("Nas") && !valid_host("one.two") && !valid_host("-one")
+    assert valid_rel("home/.hidden/session") && valid_rel("ext/key_1/leaf")
+    for bad in ["home","home//x","home/../x","ext/x:bad/xx","ext/x","home/a\\x","/home/a"] {
+        assert !valid_rel(bad)
+    }
+}

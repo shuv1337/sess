@@ -1,0 +1,62 @@
+namespace sess.archive_receive
+
+@derive(std.Json)
+pub struct LegacyReceipt {
+    pub schema:str,pub host:str,pub logical_path:str,pub physical_rel:str,pub storage_class:str,
+    pub size_bytes:u64,pub sha256:str,pub received_at:i64,pub source:str,
+}
+fn append_compat_receipt(state:std.os.Fd,r:LegacyReceipt)->() needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    if r.schema!="sess-receipt.v1"||!sess.archive.valid_host(r.host)||!sess.archive.valid_rel(r.logical_path)||
+        r.physical_rel!=r.logical_path||!sess.archive.valid_digest(r.sha256)||r.received_at<0||
+        (r.storage_class!="raw_live"&&r.storage_class!="sqlite_replica"){fail .Invalid}
+    let directory=open_dir(state,"receipts")?
+    defer std.os.close_quiet(move directory)
+    let fd=open_regular(directory,"${r.host}.jsonl",std.os.O_RDWR|std.os.O_CREAT)?
+    defer std.os.close_quiet(move fd)
+    let snapshot:Option<std.sys.CStat>=try fd.fstat()
+    let meta=snapshot ?? {fail .Read}
+    if (std.sys.stat_mode(meta)&511u16)!=384u16{fail .Refused}
+    let size=std.sys.stat_size(meta)
+    if size<0i64||size>67108864i64{fail .Read}
+    let ledger=std.bytes.Bytes.with_capacity(size.to_u64())
+    let chunk:[u8;8192]=[0u8;8192]
+    while ledger.len()<size.to_u64() {
+        let got:Option<u64>=try fd.read(mut chunk)
+        let n=got ?? {fail .Read}
+        if n==0||n>size.to_u64()-ledger.len(){fail .Conflict}
+        ledger.push_bytes(chunk[..n])
+    }
+    let last_complete:u64=0
+    let pos:u64=0
+    let latest:Option<str>=.None
+    for b in ledger.view_of() {
+        pos+=1
+        if b!=10u8{continue}
+        if pos-last_complete>65536u64{fail .Read}
+        if pos-last_complete>1u64{
+            let decoded:Option<LegacyReceipt>=try std.json.decode_bytes<LegacyReceipt>(ledger.view_of()[last_complete..pos-1])
+            let row=decoded ?? {fail .Read}
+            if row.schema!="sess-receipt.v1"||row.host!=r.host{fail .Read}
+            if row.physical_rel==r.physical_rel&&row.storage_class==r.storage_class {latest=.Some(row.sha256.clone())}
+        }
+        last_complete=pos
+    }
+    if last_complete!=size.to_u64(){
+        // Repair only a torn terminal append, never any complete record.
+        let truncated:Option<i32>=try PosixArchive.truncate(raw(fd),last_complete.to_i64())
+        if truncated!=.Some(0i32){fail .Write}
+        sync(fd)?
+    }
+    if latest==.Some(r.sha256.clone()){return}
+    let json=std.json.encode(r)
+    let wire=std.bytes.of_str("$json\n")
+    let offset:u64=0
+    while offset<wire.len(){
+        let sent:Option<u64>=try fd.pwrite(wire.view_of()[offset..],last_complete+offset)
+        let n=sent ?? {fail .Write}
+        if n==0||n>wire.len()-offset{fail .Write}
+        offset+=n
+    }
+    sync(fd)?
+    sync(directory)?
+}

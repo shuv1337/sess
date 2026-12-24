@@ -1,0 +1,153 @@
+namespace sess.storage
+
+pub struct ReportFilter {
+    pub hosts:Vec<str>,pub agents:Vec<str>,pub providers:Vec<str>,pub models:Vec<str>,pub variants:Vec<str>,pub tasks:Vec<str>,
+    pub workspace:Option<str>,pub since:i64,pub until:i64,pub bucket:str,pub top:i64,
+}
+@derive(std.Json)
+pub struct ReportRow {
+    pub key:str,pub events:i64,pub conversations:i64,pub logical_sessions:i64,
+    pub input:i64,pub output:i64,pub cache_read:i64,pub cache_write:i64,pub reasoning:i64,pub total:i64,
+    pub cost_events:i64,pub actual_reported_usd_micros:Option<i64>,pub undated_events:i64,
+    pub estimate_events:i64,pub source_estimated_usd_micros:Option<i64>,
+    pub api_calls:Option<i64>,pub request_attempts:Option<i64>,
+}
+@derive(std.Json)
+pub struct UsageReport {
+    pub schema:str,pub bucket:str,pub grain_coverage:str,pub totals:Vec<ReportRow>,
+    pub by_host:Vec<ReportRow>,pub by_harness:Vec<ReportRow>,pub by_provider:Vec<ReportRow>,
+    pub by_model:Vec<ReportRow>,pub by_usage_grain:Vec<ReportRow>,pub trend:Vec<ReportRow>,
+    pub by_cost_status:Vec<ReportRow>,pub by_model_variant:Vec<ReportRow>,pub by_task:Vec<ReportRow>,pub by_billing_mode:Vec<ReportRow>,
+    pub cache_offenders:Vec<ReportRow>,
+}
+const USAGE_SOURCE:str=" FROM usage_events u JOIN conversations c ON c.id=u.conversation LEFT JOIN source_lineage l ON l.conversation=c.id__FACTS__ WHERE (json_array_length(?1)=0 OR c.host IN (SELECT value FROM json_each(?1))) AND (json_array_length(?2)=0 OR c.agent IN (SELECT value FROM json_each(?2))) AND (json_array_length(?3)=0 OR coalesce(u.provider,'') IN (SELECT value FROM json_each(?3))) AND (json_array_length(?4)=0 OR coalesce(u.model,'') IN (SELECT value FROM json_each(?4))) AND __WORKSPACE__ AND u.at_ms BETWEEN ?6 AND ?7__EXTRAS__"
+const COUNTERS:str="count(*),count(DISTINCT c.id),count(DISTINCT json_array(c.host,c.agent,coalesce(l.logical,c.source))),coalesce(sum(u.input_tokens),0),coalesce(sum(u.output_tokens),0),coalesce(sum(u.cache_read),0),coalesce(sum(u.cache_write),0),coalesce(sum(u.reasoning),0),coalesce(sum(u.total),0),coalesce(sum(u.at_ms<=0),0)"
+fn filters(s:Stmt,f:ReportFilter,has:bool) needs {Sqlite} fails {DbError} {
+    bind(s,1,std.json.encode(f.hosts))?;bind(s,2,std.json.encode(f.agents))?
+    bind(s,3,std.json.encode(f.providers))?;bind(s,4,std.json.encode(f.models))?
+    bind_opt(s,5,f.workspace)?;num(s,6,f.since)?;num(s,7,f.until)?
+    if has {bind(s,8,std.json.encode(f.variants))?;bind(s,9,std.json.encode(f.tasks))?}
+}
+fn aggregate(db:Db,f:ReportFilter,key:str,kind:u64)->Vec<ReportRow> needs {Sqlite} fails {DbError} {
+    let suffix=match kind {
+        0u64=>"",
+        1u64=>" GROUP BY 1 ORDER BY sum(u.total) DESC,1 LIMIT 4097",
+        2u64=>" AND u.at_ms>0 GROUP BY 1 ORDER BY 1 LIMIT 4097",
+        _=>if table_known(db,"usage_facts")? {" GROUP BY 1 ORDER BY sum(u.input_tokens) DESC,1 LIMIT ?10"}else{" GROUP BY 1 ORDER BY sum(u.input_tokens) DESC,1 LIMIT ?8"},
+    }
+    // SQL interpolations originate from fixed code choices only, never
+    // option values; user selections go down JSON-in-array bound parameters.
+    let factual=table_known(db,"usage_facts")?
+    let join=if factual {" LEFT JOIN usage_facts fact ON fact.conversation=u.conversation AND fact.event=u.event"}else{""}
+    let extras=if factual {
+        " AND (json_array_length(?8)=0 OR fact.variant IN (SELECT value FROM json_each(?8))) AND (json_array_length(?9)=0 OR fact.task IN (SELECT value FROM json_each(?9)))"
+    } else if f.variants.len()>0 || f.tasks.len()>0 {" AND 0"}else{""}
+    let source=USAGE_SOURCE.replace("__FACTS__",join).replace("__EXTRAS__",extras).replace("__WORKSPACE__",workspace_sql("c.workspace","?5",true))
+    let x=if factual {
+        "count(CASE WHEN fact.cost_currency='USD' THEN fact.actual_usd END),CAST(round(sum(CASE WHEN fact.cost_currency='USD' THEN fact.actual_usd END)*1000000) AS INTEGER),count(CASE WHEN fact.cost_currency='USD' THEN fact.estimated_usd END),CAST(round(sum(CASE WHEN fact.cost_currency='USD' THEN fact.estimated_usd END)*1000000) AS INTEGER),sum(fact.api_calls),sum(fact.attempts)"
+    }else {"0,NULL,0,NULL,NULL,NULL"}
+    let st=prepare(db,"SELECT $key,$COUNTERS,$x$source$suffix")?
+    defer finalize(move st)
+    filters(st,f,factual)?
+    if kind==3u64 {num(st,if factual {10i32}else{8i32},f.top)?}
+    let out=Vec.new<ReportRow>()
+    loop {
+        let rc=Sqlite.step(st.raw)
+        if rc==101 {break}
+        if rc!=100 || out.len()>=4096 {fail .Read}
+        let costs=Sqlite.read_int(st.raw,11)
+        let est=Sqlite.read_int(st.raw,13)
+        let cost:Option<i64>=if costs==0 {.None} else {.Some(Sqlite.read_int(st.raw,12))}
+        out.push(ReportRow{key:text(st,0)?,events:Sqlite.read_int(st.raw,1),conversations:Sqlite.read_int(st.raw,2),
+            logical_sessions:Sqlite.read_int(st.raw,3),input:Sqlite.read_int(st.raw,4),output:Sqlite.read_int(st.raw,5),
+            cache_read:Sqlite.read_int(st.raw,6),cache_write:Sqlite.read_int(st.raw,7),reasoning:Sqlite.read_int(st.raw,8),
+            total:Sqlite.read_int(st.raw,9),cost_events:costs,actual_reported_usd_micros:cost,undated_events:Sqlite.read_int(st.raw,10),
+            estimate_events:est,source_estimated_usd_micros:if est==0 {.None}else{.Some(Sqlite.read_int(st.raw,14))},
+            api_calls:if Sqlite.col_type(st.raw,15)==5 {.None}else{.Some(Sqlite.read_int(st.raw,15))},
+            request_attempts:if Sqlite.col_type(st.raw,16)==5 {.None}else{.Some(Sqlite.read_int(st.raw,16))}})
+    }
+    out
+}
+pub fn usage_report(db:Db,f:ReportFilter)->UsageReport needs {Sqlite} fails {DbError} {
+    if f.since>f.until||f.top<1||f.top>1000||f.hosts.len()>128||f.agents.len()>128||f.providers.len()>128||f.models.len()>128||f.variants.len()>128||f.tasks.len()>128 {fail .Shape}
+    for h in f.hosts {if !sess.model.valid_host(h) {fail .Shape}}
+    for a in f.agents {if !sess.model.known_agent(a) {fail .Shape}}
+    let chosen=if f.bucket=="auto" {
+        if f.since>=0 && f.until<5000000000000i64 && f.until-f.since<=2678400000i64 {"day"}else{"month"}
+    }else {f.bucket.clone()}
+    let date=match chosen {
+        "day"=>"strftime('%Y-%m-%d',u.at_ms/1000,'unixepoch')",
+        "week"=>"strftime('%Y-%m-%d',u.at_ms/1000,'unixepoch','-6 days','weekday 1')",
+        "month"=>"strftime('%Y-%m-01',u.at_ms/1000,'unixepoch')",
+        _=>fail .Shape,
+    }
+    exec(db,"BEGIN")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let facts=table_known(db,"usage_facts")?
+    let cost_key=if facts {"coalesce(fact.cost_status,'unknown')"}else{"'unknown'"}
+    let variant_key=if facts {"coalesce(fact.variant,'__unknown__')"}else{"'__unknown__'"}
+    let task_key=if facts {"coalesce(fact.task,'__unknown__')"}else{"'__unknown__'"}
+    let billing_key=if facts {"coalesce(fact.billing_mode,'__unknown__')"}else{"'__unknown__'"}
+    let report=UsageReport{schema:"sess.native-usage-report.v1",bucket:chosen,grain_coverage:"provider-authored events only; billed/estimated/unknown kept separate; no invented organic status or list prices",
+        totals:aggregate(db,f,"'all'",0u64)?,by_host:aggregate(db,f,"c.host",1u64)?,
+        by_harness:aggregate(db,f,"c.agent",1u64)?,by_provider:aggregate(db,f,"coalesce(u.provider,'__unknown__')",1u64)?,
+        by_model:aggregate(db,f,"coalesce(u.model,'__unknown__')",1u64)?,by_usage_grain:aggregate(db,f,"u.grain",1u64)?,
+        by_cost_status:aggregate(db,f,cost_key,1u64)?,by_model_variant:aggregate(db,f,variant_key,1u64)?,by_task:aggregate(db,f,task_key,1u64)?,by_billing_mode:aggregate(db,f,billing_key,1u64)?,
+        trend:aggregate(db,f,date,2u64)?,cache_offenders:aggregate(db,f,"json_array(c.agent,coalesce(u.provider,'__unknown__'),coalesce(u.model,'__unknown__'))",3u64)?}
+    exec(db,"COMMIT")?
+    report
+}
+
+@derive(std.Json)
+pub struct NativeEvent {
+    pub host:str,pub agent:str,pub conversation:i64,pub event_id:str,pub at_ms:i64,pub provider:Option<str>,pub model:Option<str>,
+    pub semantics:str,pub input:i64,pub output:i64,pub cache_read:i64,pub cache_write:i64,pub reasoning:i64,pub total:i64,
+    pub reported_total:Option<i64>,pub api_calls:Option<i64>,pub request_attempts:Option<i64>,
+    pub actual_usd:Option<f64>,pub source_estimated_usd:Option<f64>,pub cost_status:Option<str>,pub cost_source:Option<str>,
+    pub currency:Option<str>,pub billing_base_url:Option<str>,pub billing_mode:Option<str>,pub variant:Option<str>,pub task:Option<str>,
+    pub interval_start:Option<i64>,pub interval_end:Option<i64>,
+}
+fn maybe_text(s:Stmt,k:i32)->Option<str> needs {Sqlite} fails {DbError} {
+    if Sqlite.col_type(s.raw,k)==5 {.None}else{.Some(text(s,k)?)}
+}
+fn maybe_int(s:Stmt,k:i32)->Option<i64> needs {Sqlite} {
+    if Sqlite.col_type(s.raw,k)==5 {.None}else{.Some(Sqlite.read_int(s.raw,k))}
+}
+fn maybe_real(s:Stmt,k:i32)->Option<f64> needs {Sqlite} fails {DbError} {
+    if Sqlite.col_type(s.raw,k)==5 {return .None}
+    let n=Sqlite.read_money(s.raw,k)
+    if !n.is_finite() {fail .Read}
+    .Some(n)
+}
+pub fn usage_events_page(db:Db,f:ReportFilter,offset:i64,limit:i64)->Vec<NativeEvent> needs {Sqlite} fails {DbError} {
+    if offset<0 || offset>1000000 || limit<1 || limit>1000 || f.since>f.until || f.hosts.len()>128 || f.agents.len()>128 ||
+       f.providers.len()>128 || f.models.len()>128 || f.variants.len()>128 || f.tasks.len()>128 {fail .Shape}
+    for h in f.hosts {if !sess.model.valid_host(h){fail .Shape}}
+    for a in f.agents {if !sess.model.known_agent(a){fail .Shape}}
+    let has=table_known(db,"usage_facts")?
+    let join=if has {" LEFT JOIN usage_facts fact ON fact.conversation=u.conversation AND fact.event=u.event"}else{""}
+    let guard=if has {" AND (json_array_length(?8)=0 OR fact.variant IN (SELECT value FROM json_each(?8))) AND (json_array_length(?9)=0 OR fact.task IN (SELECT value FROM json_each(?9)))"}
+        else if f.variants.len()>0 || f.tasks.len()>0 {" AND 0"} else{""}
+    let base=USAGE_SOURCE.replace("__FACTS__",join).replace("__EXTRAS__",guard).replace("__WORKSPACE__",workspace_sql("c.workspace","?5",true))
+    let extra=if has {"fact.api_calls,fact.attempts,fact.actual_usd,fact.estimated_usd,fact.cost_status,fact.cost_source,fact.cost_currency,fact.billing_base_url,fact.billing_mode,fact.variant,fact.task,fact.interval_start,fact.interval_end"}
+      else {"NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"}
+    let end=if has {" ORDER BY u.at_ms,c.id,u.event LIMIT ?10 OFFSET ?11"}else{" ORDER BY u.at_ms,c.id,u.event LIMIT ?8 OFFSET ?9"}
+    let st=prepare(db,"SELECT c.host,c.agent,c.id,u.event,u.at_ms,u.provider,u.model,u.grain,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.reasoning,u.total,u.reported_total,$extra$base$end")?
+    defer finalize(move st)
+    filters(st,f,has)?
+    num(st,if has {10i32}else{8i32},limit)?;num(st,if has {11i32}else{9i32},offset)?
+    let out=Vec.new<NativeEvent>()
+    loop {
+        let rc=Sqlite.step(st.raw)
+        if rc==101 {break}
+        if rc!=100 {fail .Read}
+        out.push(NativeEvent{host:text(st,0)?,agent:text(st,1)?,conversation:Sqlite.read_int(st.raw,2),event_id:text(st,3)?,
+            at_ms:Sqlite.read_int(st.raw,4),provider:maybe_text(st,5)?,model:maybe_text(st,6)?,semantics:text(st,7)?,
+            input:Sqlite.read_int(st.raw,8),output:Sqlite.read_int(st.raw,9),cache_read:Sqlite.read_int(st.raw,10),cache_write:Sqlite.read_int(st.raw,11),
+            reasoning:Sqlite.read_int(st.raw,12),total:Sqlite.read_int(st.raw,13),reported_total:maybe_int(st,14),
+            api_calls:maybe_int(st,15),request_attempts:maybe_int(st,16),actual_usd:maybe_real(st,17)?,source_estimated_usd:maybe_real(st,18)?,
+            cost_status:maybe_text(st,19)?,cost_source:maybe_text(st,20)?,currency:maybe_text(st,21)?,billing_base_url:maybe_text(st,22)?,
+            billing_mode:maybe_text(st,23)?,variant:maybe_text(st,24)?,task:maybe_text(st,25)?,interval_start:maybe_int(st,26),interval_end:maybe_int(st,27)})
+    }
+    out
+}

@@ -1,0 +1,29 @@
+namespace sess.archive_fixture
+
+/// Entry only for the explicit local smoke build below; production's main
+/// never selects this, and it only drives Homebrew fixture binaries.
+pub fn main()->u8 {
+    provide {std.sys.SystemProcess,std.sys.SystemEnv} {
+        let args=std.os.args()
+        if args.len()<4 {return 2u8}
+        let mode=args[0]
+        let stage=args[1]
+        if !stage.starts_with("/tmp/")&&!stage.starts_with("/var/folders/"){return 2u8}
+        let found:Option<str>=try sess.archive_receive.stock_local_original(args[2..])
+        let original=found ?? {return 126u8}
+        if mode=="rsync" {
+            let argv:Option<Vec<str>>=try sess.archive_receive.stock_rsync_args(original)
+            let actual=argv ?? {return 126u8}
+            let outcome:Option<()>=try sess.archive_receive.run_stock_protocol("/opt/homebrew/bin/rsync",actual,stage,15000000000u64)
+            if outcome.is_some(){0u8}else{1u8}
+        }else if mode=="sqlite" {
+            let typed:Option<sess.archive.TransferIntent>=try sess.archive_receive.stock_sqlite_args(original)
+            let .Some(.Sqlite{flags,origin,path:_})=typed else{return 126u8}
+            let argv:Vec<str>=["--replica"]
+            for f in flags {argv.push(f.clone())}
+            argv.push(origin.clone());argv.push("replica.db")
+            let outcome:Option<()>=try sess.archive_receive.run_stock_protocol("/opt/homebrew/bin/sqlite3_rsync",argv,stage,15000000000u64)
+            if outcome.is_some(){0u8}else{1u8}
+        } else {2u8}
+    }
+}

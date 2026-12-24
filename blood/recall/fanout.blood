@@ -1,0 +1,301 @@
+namespace sess.recall
+
+const SHARD_SLOTS:u64=1024
+const MAX_ROUTES:u64=16
+const MAX_SHARD_HITS:u64=1000
+const PAGE:u64=20
+const MAX_MERGE_BYTES:u64=16777216
+@derive(std.Json)
+pub struct RecallRoute {
+    pub endpoint:str,pub slot:u64,pub host:str,pub project:Option<str>,pub priority:u64,pub verify:bool,
+}
+pub struct RecallPlan {priv routes:Vec<RecallRoute>}
+pub service FixedRecallEndpoint {
+    fn exchange(endpoint:str,wire:str,deadline_ns:u64)->Option<Reply>;
+    fn confirm(endpoint:str)->bool;
+}
+fn same_binding(a:RecallRoute,b:RecallRoute)->bool {
+    a.slot==b.slot&&a.host==b.host&&a.project==b.project&&a.verify==b.verify
+}
+pub fn validate_routes(input:[RecallRoute])->RecallPlan fails {RecallError} {
+    if input.len==0||input.len>MAX_ROUTES{fail .Invalid}
+    let seen:Vec<RecallRoute>=[]
+    let routes:Vec<RecallRoute>=[]
+    for route in input {
+        if route.slot==0||route.slot>=SHARD_SLOTS||!sess.model.valid_host(route.endpoint)||
+            !sess.model.valid_host(route.host)||route.priority>1000 {fail .Invalid}
+        if route.project is .Some(p){if !valid_snapshot_scope(p)||route.verify{fail .Invalid}}
+        for item in seen {
+            if route.endpoint==item.endpoint|| (route.slot==item.slot&&!same_binding(route,item)){fail .Invalid}
+            // Only one persistent corpus slot may own a scope. Copies in
+            // slot replicas are interchangeable only when the owner pins them.
+            if route.host==item.host&&route.project==item.project&&route.slot!=item.slot{fail .Invalid}
+        }
+        seen.push(route.clone())
+        let replaced=for i in 0u64..routes.len() {
+            if routes[i].slot==route.slot {
+                if route.priority==routes[i].priority{fail .Invalid}
+                if route.priority<routes[i].priority{routes[i]=route.clone()}
+                break true
+            }
+        }else{false}
+        if !replaced{routes.push(route.clone())}
+    }
+    routes.sort_by_key(|r|r.slot)
+    RecallPlan{routes:move routes}
+}
+fn allowed_project(bound:Option<str>,requested:Option<str>)->bool {bound.is_none()||bound==requested}
+fn eligible(plan:RecallPlan,host:Option<str>,project:Option<str>)->Vec<RecallRoute> {
+    let routes:Vec<RecallRoute>=[]
+    for r in plan.routes {
+        if host.is_some()&&host!=.Some(r.host.clone()){continue}
+        if !allowed_project(r.project,project){continue}
+        // An exact project grant shadows host-wide for the same host. The
+        // same documents may be present in both, and granting less is safer.
+        if project.is_some()&&r.project.is_none() {
+            let exact=for p in plan.routes {if p.host==r.host&&p.project==project{break true}}else{false}
+            if exact{continue}
+        }
+        routes.push(r.clone())
+    }
+    move routes
+}
+fn rpc_writer(op:str)->std.json.Writer {
+    let w=std.json.Writer.new()
+    w.begin_object();w.field_str("schema","sess-recall-rpc.v1");w.field_str("op",op);w.key("request");w.begin_object()
+    move w
+}
+fn finish_rpc(move w:std.json.Writer)->str {
+    w.end_object();w.end_object()
+    w.finish()
+}
+fn emit_scope(mut w:std.json.Writer,project:Option<str>)->() {
+    if project is .Some(p){w.field_str("scope","project");w.field_str("projectPath",p)}
+    else{w.field_str("scope","all")}
+}
+fn send_bound_date(mut w:std.json.Writer,key:str,ms:i64)->() fails {RecallError} {
+    // Query parser already bounded explicit dates; omit unbounded sentinels.
+    if (key=="since"&&ms==std.i64.MIN)||(key=="until"&&ms==std.i64.MAX){return}
+    if ms<std.i64.MIN/1000000i64||ms>std.i64.MAX/1000000i64{fail .Invalid}
+    let d=std.time.Timestamp{ns:ms*1000000i64}
+    let date=std.time.format_civil(std.time.utc(d),"%Y-%m-%dT%H:%M:%S")
+    let n=if ms%1000i64<0i64 {ms%1000i64+1000i64}else{ms%1000i64}
+    let z=if n<10i64{"00"}else if n<100i64{"0"}else{""}
+    w.field_str(key,"$date.$z${n}Z")
+}
+fn search_wire(q:SearchRequest,host:str,offset:u64,limit:u64)->str fails {RecallError} {
+    let w=rpc_writer("search")
+    w.field_str("query",q.query);w.field_str("host",host);w.field("agent",q.agent)
+    emit_scope(mut w,q.project_path)
+    send_bound_date(mut w,"since",q.since)?;send_bound_date(mut w,"until",q.until)?
+    w.field_u64("offset",offset);w.field_u64("limit",limit)
+    w.field_str("mode",if q.hybrid{"hybrid"}else{"lexical"});w.field_bool("noGroup",q.no_group)
+    finish_rpc(move w)
+}
+fn view_wire(q:ViewRequest,id:u64)->str {
+    let w=rpc_writer("view")
+    w.field_str("corpus","central");w.field_str("conversationId","central:$id")
+    emit_scope(mut w,q.project_path)
+    w.field_u64("offset",q.offset);w.field_u64("limit",q.limit);w.field_u64("maxChars",q.max_chars)
+    finish_rpc(move w)
+}
+fn verify_wire(q:sess.archive.VerifyInput)->str {
+    let w=rpc_writer("verify")
+    w.field_str("host",q.host);w.field_str("logicalPath",q.logical_path);w.field_str("sha256",q.sha256)
+    finish_rpc(move w)
+}
+fn upstream(r:RecallRoute,wire:str,deadline:u64,negative:bool)->Reply
+    needs {FixedRecallEndpoint,std.sys.Clock} fails {RecallError} {
+    if std.sys.Clock.now()>=deadline||wire.len()>4096||!FixedRecallEndpoint.confirm(r.endpoint){fail .Unavailable}
+    let reply=FixedRecallEndpoint.exchange(r.endpoint,wire,deadline) ?? {fail .Unavailable}
+    if std.sys.Clock.now()>=deadline||reply.body.len()>MAX_OUTPUT||reply.body.is_empty()||!FixedRecallEndpoint.confirm(r.endpoint){fail .Unavailable}
+    if reply.code!=0u8&&!(negative&&reply.code==1u8){fail .Unavailable}
+    move reply
+}
+fn output_doc(reply:Reply)->std.json.Doc fails {RecallError} {
+    std.json.Doc.parse_with(reply.body,std.json.ParseOptions{max_depth:12,surrogates:.Reject}) catch {_=>fail .Unavailable}
+}
+fn nondup(n:std.json.DocNode)->() fails {RecallError} {
+    if n.is_object(){
+        let seen:Vec<str>=[]
+        let i=n.fields()
+        while i.next(n) is .Some(f){
+            let k=f.key_str()
+            if seen.contains(k){fail .Unavailable}
+            seen.push(k.clone())
+            nondup(f.value)?
+        }
+    }else if n.is_array(){
+        for i in 0u64..n.len(){nondup(n.at(i) ?? {fail .Unavailable})?}
+    }
+}
+fn remote_id(h:std.json.DocNode)->u64 fails {RecallError} {
+    let text=string(h,"conversationId")?
+    if !text.starts_with("central:"){fail .Unavailable}
+    let n=uint_string(text[8..])?
+    if n==0{fail .Unavailable}
+    n
+}
+fn row_scope(h:std.json.DocNode,host:str,project:Option<str>)->() fails {RecallError} {
+    if string(h,"host")?!=host{fail .Unavailable}
+    if project.is_some()&&text(h,"workspace")?!=project{fail .Unavailable}
+    let agent=string(h,"agent")?
+    if !sess.model.known_agent(agent){fail .Unavailable}
+}
+fn packed(slot:u64,id:u64)->u64 fails {RecallError} {
+    if slot==0||slot>=SHARD_SLOTS||id==0||id>976562499999998u64{fail .Oversized}
+    id*SHARD_SLOTS+slot
+}
+fn rewrite(n:std.json.DocNode,id:u64)->str fails {RecallError} {
+    let w=std.json.Writer.new()
+    w.begin_object()
+    let f=n.fields()
+    while f.next(n) is .Some(e) {
+        let key=e.key_str()
+        if key=="conversationId" {w.field_str(key,"central:$id")}
+        else if key=="s2code"&&e.value.is_object() {
+            // Nested server-local identifiers are not globally resolvable.
+            // Privacy-sensitive optional grouping metadata remains omitted
+            // on federated results (single central mode preserves it).
+            continue
+        }else{
+            let serialized:Option<str>=try std.bytes.to_str(e.value.raw_bytes())
+            let raw=serialized ?? {fail .Unavailable}
+            let written:Option<()>=try w.field_raw(key,raw)
+            if written.is_none(){fail .Unavailable}
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+struct RankedHit {slot:u64,id:u64,rank:u64,time:i64,row:str}
+fn compare_hits(a:RankedHit,b:RankedHit)->std.Ordering {
+    let ka=(a.rank,-a.time,a.slot,a.id)
+    let kb=(b.rank,-b.time,b.slot,b.id)
+    if ka<kb{.Less}else if ka>kb{.Greater}else{.Equal}
+}
+fn guarded_hits(reply:Reply,r:RecallRoute,q:SearchRequest,limit:u64)->std.json.Doc fails {RecallError} {
+    let d=output_doc(reply)?
+    let n=d.root()
+    nondup(n)?
+    if string(n,"corpus")?!="central"||(n.get("truncated") ?? {fail .Unavailable}).as_bool()!=.Some(false){fail .Unavailable}
+    let listed=n.get("results") ?? {fail .Unavailable}
+    let total=n.get("totalHits") ?? {fail .Unavailable}
+    if total.as_u64().is_none()||!listed.is_array()||listed.len()>limit{fail .Unavailable}
+    for i in 0u64..listed.len(){
+        let h=listed.at(i) ?? {fail .Unavailable}
+        row_scope(h,r.host,q.project_path)?
+        let _=remote_id(h)?
+    }
+    move d
+}
+fn collect_shard(mut merged:Vec<RankedHit>,mut total_bytes:u64,r:RecallRoute,q:SearchRequest,deadline:u64)
+    ->() needs {FixedRecallEndpoint,std.sys.Clock} fails {RecallError} {
+    let witnessed:Option<u64>=.None
+    let seen:Vec<u64>=[]
+    let at:u64=0
+    loop {
+        let rep=upstream(r,search_wire(q,r.host,at,PAGE)?,deadline,false)?
+        let d=guarded_hits(rep,r,q,PAGE)?
+        let n=d.root()
+        let total=number(n,"totalHits",0,MAX_SHARD_HITS,MAX_SHARD_HITS+1)?
+        if total>MAX_SHARD_HITS||at>total||witnessed.is_some()&&witnessed!=.Some(total){fail .Unavailable}
+        witnessed=.Some(total)
+        let rows=n.get("results") ?? {fail .Unavailable}
+        let expected=std.num.min(total-at,PAGE)
+        if rows.len()!=expected{fail .Unavailable}
+        for i in 0u64..rows.len(){
+            let one=rows.at(i) ?? {fail .Unavailable}
+            let id=remote_id(one)?
+            if seen.contains(id){fail .Unavailable}
+            seen.push(id)
+            let stamp=if one.get("startedAt") is .Some(t){t.as_i64() ?? {0i64}}else{0i64}
+            let time=if stamp==std.i64.MIN{0i64}else{stamp}
+            let rendered=rewrite(one,packed(r.slot,id)?)?
+            total_bytes+=rendered.len()+128u64
+            if total_bytes>MAX_MERGE_BYTES{fail .Oversized}
+            merged.push(RankedHit{slot:r.slot,id,rank:at+i,time,row:move rendered})
+        }
+        at+=expected
+        if at==total{break}
+    }
+}
+fn search_fanout(plan:RecallPlan,q:SearchRequest,deadline:u64)->Reply
+    needs {FixedRecallEndpoint,std.sys.Clock} fails {RecallError} {
+    let choices=eligible(plan,q.host,q.project_path)
+    if choices.len()==0{fail .NotFound}
+    // Single central installations keep exact stock IDs, score, order and
+    // typed extra fields. A sharded registry ALWAYS uses routable packed IDs,
+    // even if the current query happens to select just one shard.
+    if plan.routes.len()==1 {
+        let r=choices[0]
+        let rep=upstream(r,search_wire(q,r.host,q.offset,q.limit)?,deadline,false)?
+        let _=guarded_hits(rep,r,q,q.limit)?
+        if !FixedRecallEndpoint.confirm(r.endpoint)||std.sys.Clock.now()>=deadline{fail .Unavailable}
+        return move rep
+    }
+    let start=std.sys.Clock.now()
+    let merged:Vec<RankedHit>=[]
+    let total_bytes:u64=0
+    for r in choices {collect_shard(mut merged,mut total_bytes,r,q,deadline)?}
+    merged.sort_by(compare_hits)
+    let w=std.json.Writer.new()
+    w.begin_object();w.field_str("corpus","central")
+    // The input may contain sensitive text. Do not reflect it from a router
+    // that has no publication redactor capability.
+    w.field_str("query","");w.field_u64("totalHits",merged.len())
+    w.field_u64("queryTimeMs",(std.sys.Clock.now()-start)/1000000u64);w.field_bool("truncated",false)
+    w.key("results");w.begin_array()
+    for i in q.offset..std.num.min(q.offset+q.limit,merged.len()){
+        let done:Option<()>=try w.raw(merged[i].row)
+        if done.is_none(){fail .Unavailable}
+    }
+    w.end_array();w.end_object()
+    for r in choices{if !FixedRecallEndpoint.confirm(r.endpoint){fail .Unavailable}}
+    if std.sys.Clock.now()>=deadline{fail .Unavailable}
+    counted(move w)
+}
+fn view_route(plan:RecallPlan,q:ViewRequest,deadline:u64)->Reply
+    needs {FixedRecallEndpoint,std.sys.Clock} fails {RecallError} {
+    if q.corpus!=.Central||q.id<=0{fail .Unsupported}
+    let id=q.id.to_u64()
+    let target=if plan.routes.len()==1{plan.routes[0].slot}else{id%SHARD_SLOTS}
+    let shard=for r in plan.routes {if r.slot==target{break r.clone()}}else{fail .NotFound}
+    if !allowed_project(shard.project,q.project_path){fail .NotFound}
+    let original=if plan.routes.len()==1{id}else{id/SHARD_SLOTS}
+    if original==0{fail .NotFound}
+    let reply=upstream(shard,view_wire(q,original),deadline,false)?
+    let d=output_doc(reply)?
+    let n=d.root()
+    nondup(n)?
+    if string(n,"corpus")?!="central"||remote_id(n)?!=original{fail .Unavailable}
+    row_scope(n,shard.host,q.project_path)?
+    if !FixedRecallEndpoint.confirm(shard.endpoint)||std.sys.Clock.now()>=deadline{fail .Unavailable}
+    if plan.routes.len()==1{return move reply}
+    Reply{code:0u8,body:rewrite(n,id)?}
+}
+fn verify_route(plan:RecallPlan,q:sess.archive.VerifyInput,deadline:u64)->Reply
+    needs {FixedRecallEndpoint,std.sys.Clock} fails {RecallError} {
+    let shard=for r in plan.routes{if r.host==q.host&&r.verify&&r.project.is_none(){break r.clone()}}else{fail .NotFound}
+    let reply=upstream(shard,verify_wire(q),deadline,true)?
+    let d=output_doc(reply)?
+    let n=d.root()
+    nondup(n)?
+    if string(n,"schema")?!="sess-verify.v1"||string(n,"corpus")?!="central"||
+       (n.get("verified") ?? {fail .Unavailable}).as_bool()!=.Some(reply.code==0u8){fail .Unavailable}
+    if !FixedRecallEndpoint.confirm(shard.endpoint)||std.sys.Clock.now()>=deadline{fail .Unavailable}
+    move reply
+}
+pub fn route_remote(plan:RecallPlan,request:Request,budget_ns:u64)->Reply needs {FixedRecallEndpoint,std.sys.Clock} {
+    if budget_ns==0||budget_ns>10000000000u64{return failed(.Invalid)}
+    let deadline=std.sys.Clock.now()+budget_ns
+    let routed=match request {
+        .Search(q)=>{
+            if q.limit==0||q.limit>20||q.offset>1000||q.query.len()>1024||q.query.trim().is_empty(){return failed(.Invalid)}
+            try search_fanout(plan,q,deadline)
+        },
+        .View(q)=>try view_route(plan,q,deadline),
+        .Verify(q)=>try verify_route(plan,q,deadline),
+    }
+    match routed {.Ok(reply)=>move reply,.Err(e)=>failed(e)}
+}

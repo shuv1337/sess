@@ -1,0 +1,77 @@
+namespace sess.recall
+
+priv struct RemoteFixtureState {
+    pub bytes:std.bytes.Bytes,pub sha:str,pub wrong:bool,pub revoked:bool,pub checks:u64
+}
+priv layer TestSnapshot(id:u64):SnapshotAuthority {
+    fn grant()->Option<SnapshotGrant>{
+        let f=std.hot.box_take<RemoteFixtureState>(id)
+        defer std.hot.box_put<RemoteFixtureState>(id,move f)
+        .Some(SnapshotGrant {revision:"synthetic",expected_sha256:if f.wrong {
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            }else{f.sha.clone()},host:"allowed",project_path:.Some("/synthetic/project"),
+            redaction_policy:sess.redaction.VERSION,completed:true,expires_ms:8000})
+    }
+    fn detached_bytes(revision:str)->Option<std.bytes.Bytes>{
+        let f=std.hot.box_take<RemoteFixtureState>(id)
+        defer std.hot.box_put<RemoteFixtureState>(id,move f)
+        if revision!="synthetic"{return .None}
+        let copy=std.bytes.Bytes.new()
+        copy.push_bytes(f.bytes.view_of())
+        .Some(move copy)
+    }
+    fn still_authorized(revision:str,digest:str)->bool{
+        let f=std.hot.box_take<RemoteFixtureState>(id)
+        defer std.hot.box_put<RemoteFixtureState>(id,move f)
+        f.checks+=1
+        revision=="synthetic"&&digest==f.sha&&(!f.revoked||f.checks<2)
+    }
+}
+priv fn starter(db:sess.storage.Db,host:str,id:str)->i64 needs {sess.storage.Sqlite} fails {sess.storage.DbError} {
+    let c=sess.model.Conversation{id:id.clone(),source_id:id.clone(),source_path:"/synthetic/fixture",agent:"codex",
+        project:.None,cwd:.Some("/synthetic/project"),title:.Some("API_KEY=only-synthetic-title"),
+        started_at:1i64,ended_at:2i64,messages:[
+        sess.model.Message{id:"m",role:"user",content:"sk-fixturetoken012345678901234567890 text about llama",timestamp:2i64}]}
+    sess.storage.upsert(db,host,"fixture",c)?.id
+}
+test "remote detached RPC checks digest, matching project and host, scrubs before clipping, and discards a revoked result" {
+    provide {std.sys.SystemFs,std.sys.Clock.Fixed,sess.storage.Sqlite,sess.storage.SnapshotSqlite,sess.redaction.Pcre} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-remote-fixture")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("fixture.db")?
+        let db=sess.storage.db_open(path)?
+        let written=try {
+            let allowed=starter(db,"allowed","a")?
+            let other=starter(db,"other","b")?
+            (allowed,other)
+        } catch {_=> (0i64,0i64)}
+        sess.storage.db_close(move db)
+        let (allowed,other)=written
+        assert allowed>0i64 && other>allowed
+        let raw=std.sys.Fs.read_regular_bounded(path,67108864)?
+        let digest=std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+        let body=std.bytes.of_str("{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"view\",\"request\":{\"corpus\":\"central\",\"conversationId\":\"central:$allowed\",\"projectPath\":\"/synthetic/project\",\"maxChars\":3}}")
+        let mismatch=std.bytes.of_str("{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"view\",\"request\":{\"corpus\":\"central\",\"conversationId\":\"central:$other\",\"projectPath\":\"/synthetic/project\"}}")
+        for mode in 0u64..3u64 {
+            let copy=std.bytes.Bytes.new()
+            copy.push_bytes(raw.view_of())
+            let own=std.hot.box_new(RemoteFixtureState{bytes:move copy,sha:digest.clone(),wrong:mode==1,revoked:mode==2,checks:0})
+            defer std.hot.box_drop<RemoteFixtureState>(own)
+            provide {TestSnapshot(own)} {
+                let result=serve_detached_rpc(body.view_of(),0i64)
+                if mode==0 {
+                    assert result.code==0u8
+                    assert result.body.contains("***") && !result.body.contains("sk-") && !result.body.contains("only-synthetic-title")
+                    assert serve_detached_rpc(mismatch.view_of(),0i64).code==1u8
+                    let wide=b"{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"llama\",\"scope\":\"all\"}}"
+                    assert serve_detached_rpc(wide,0i64).code==1u8
+                    let specific=b"{\"schema\":\"sess-recall-rpc.v1\",\"op\":\"search\",\"request\":{\"query\":\"llama\",\"projectPath\":\"/synthetic/project\"}}"
+                    let found=serve_detached_rpc(specific,0i64)
+                    assert found.code==0u8 && found.body.contains("\"totalHits\":1") && !found.body.contains("fixturetoken")
+                } else {
+                    assert result.code==1u8 && !result.body.contains("synthetic-title")
+                }
+            }
+        }
+    }
+}

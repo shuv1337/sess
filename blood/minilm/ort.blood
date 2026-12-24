@@ -1,0 +1,376 @@
+namespace sess.minilm
+
+// Native C APIs only. No generated C bridge, language subprocess, network
+// downloader, or inferred vtable layout. The SDK's official offsetof probe
+// records this ABI in the test entry's document.
+pub extern service Ort {
+    fn dlopen(@ptr path:[u8],flags:i32)->u64="dlopen";
+    fn dlsym(h:u64,@ptr name:[u8])->u64="dlsym";
+    fn dlclose(h:u64)->i32="dlclose";
+    fn map(addr:u64,length:u64,prot:i32,flags:i32,fd:i32,off:i64)->u64="mmap";
+    fn unmap(addr:u64,length:u64)->i32="munmap";
+    fn outbytes(@ptr mut to:[u8],src:u64,n:u64)->u64="memcpy";
+    fn allocate(count:u64,bytes:u64)->u64="calloc";
+    fn free(p:u64)="free";
+    fn out64(@ptr mut to:[u64],src:u64,n:u64)->u64="memcpy";
+    fn in64(dst:u64,@ptr src:[u64],n:u64)->u64="memcpy";
+    fn raw_copy(dst:u64,@ptr src:[u8],n:u64)->u64="memcpy";
+    fn floats(@ptr mut dst:[u32],src:u64,n:u64)->u64="memcpy";
+    fn compare(src:u64,@ptr expected:[u8],n:u64)->i32="memcmp";
+    fn prep(cif:u64,abi:u32,nargs:u32,result:u64,types:u64)->i32="ffi_prep_cif";
+    fn call(cif:u64,f:u64,return_storage:u64,@ptr arguments:[u64])="ffi_call";
+}
+pub const RUNTIME_SHA256:str="530cdb5a0de774677d369a83ec8912b0242e9769acd12d34b61412ee6ae368ae";
+pub const FFI_SHA256:str="b307a19867089b54dc8e06cb7bc60210d7979c33526144f98ed33db9d955acd2";
+pub const LINUX_RUNTIME_SHA256:str="a5faaf78a37590d3fe640f887620e74f6022d34550172b91ad2131bf0ad77d64";
+pub const LINUX_FFI_SHA256:str="922024ec5a23f7de1095b1cff2f6cbfb377b5d58cd51fd0ec2e8fe35427653e2";
+const LINUX_LIBCRYPTO_SHA256:str="95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab";
+const LINUX_LIBCRYPTO:str="/usr/lib/x86_64-linux-gnu/libcrypto.so.3";
+pub const ARM_RUNTIME_SHA256:str="f8407a59e7e4c4dddf3b6e01198a24444aa66ac4ad93b4b4284b6e98d1f938b1";
+pub const ARM_FFI_SHA256:str="f0527ef7efeaf85fc2f5855d68fddb63bf7b3b90f1228c6b49fb6020b0dca490";
+const ARM_LIBCRYPTO_SHA256:str="5626fa63f2ab0d5452dbe2e65636e9e80b61917c2cef667af556c10961c8445e";
+const ARM_LIBCRYPTO:str="/usr/lib/aarch64-linux-gnu/libcrypto.so.3";
+const ARM_ARCH_FFI:str="/usr/lib/libffi.so.8.5.3";
+const ARM_ARCH_FFI_SHA256:str="2964c9c910ecca7087090b00ebb28f8888242759ed3c5b369b0425164fc9d135";
+const ARM_ARCH_LIBCRYPTO:str="/usr/lib/libcrypto.so.3";
+const ARM_ARCH_LIBCRYPTO_SHA256:str="d938fe3dd0c7096a7c85a69438934abe34fdc5b066f2e34c988acbd717af574c";
+const MODEL_SIZE:u64=90387630;
+@derive(Copy)
+struct ABI {platform_abi:u32,linux_sha_size_t:bool,t_ptr:u64,t_u64:u64,t_u32:u64,t_int:u64,t_void:u64}
+@derive(Copy)
+struct Arg {value:u64,kind:u32}
+pub linear struct Engine {priv lib:u64,priv ffi:u64,priv abi:ABI,priv api:u64,priv env:u64,priv session:u64}
+fn ptr(x:u64)->Arg {Arg{value:x,kind:0u32}}
+fn size(x:u64)->Arg {Arg{value:x,kind:1u32}}
+fn u32v(x:u64)->Arg {Arg{value:x,kind:2u32}}
+fn iv(x:u64)->Arg {Arg{value:x,kind:3u32}}
+fn get(p:u64)->u64 needs {Ort} {
+    let out:[u64;1]=[0]
+    let _=Ort.out64(mut out,p,8u64)
+    out[0]
+}
+fn scratch(n:u64)->u64 needs {Ort} fails {ModelError} {
+    let p=Ort.allocate(n,8u64)
+    if p==0 {fail .Inference}
+    p
+}
+fn put(p:u64,ds:[u64])->() needs {Ort} {let _=Ort.in64(p,ds,ds.len*8u64)}
+fn cstr(s:str)->std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str(s);b.push_byte(0u8)
+    b
+}
+fn pstr(s:str)->u64 needs {Ort} fails {ModelError} {
+    let b=cstr(s)
+    let p=scratch((b.len()+7u64)/8u64)?
+    let _=Ort.raw_copy(p,b.view_of(),b.len())
+    p
+}
+fn invoke(a:ABI,f:u64,r_type:u64,args:[Arg])->u64 needs {Ort} fails {ModelError} {
+    if f==0 || args.len>12 {fail .Inference}
+    // Independent SDK probes: Darwin ARM64 cif=40, Linux x86-64/ARM64 cif=32,
+    // both alignment 8. calloc's aligned 128 bytes exceeds both.'
+    let cif=scratch(16u64)?
+    defer Ort.free(cif)
+    let words=scratch(16u64)?
+    defer Ort.free(words)
+    let rtn=scratch(2u64)?
+    defer Ort.free(rtn)
+    let types=Vec.new<u64>();let addresses=Vec.new<u64>()
+    for i in 0..args.len {
+        let one=(words+8u64*i)
+        put(one,[args[i].value])
+        addresses.push(one)
+        types.push(match args[i].kind {0u32=>a.t_ptr,1u32=>a.t_u64,2u32=>a.t_u32,_=>a.t_int})
+    }
+    let keep_types=scratch(16u64)?
+    defer Ort.free(keep_types)
+    put(keep_types,types)
+    if Ort.prep(cif,a.platform_abi,args.len.to_u32(),r_type,keep_types)!=0 {fail .Inference}
+    Ort.call(cif,f,rtn,addresses)
+    get(rtn)
+}
+fn raw(a:ABI,api:u64,index:u64,args:[Arg])->u64 needs {Ort} fails {ModelError} {
+    invoke(a,get(api+index*8u64),a.t_ptr,args)?
+}
+fn clean(a:ABI,api:u64,index:u64,p:u64)->() needs {Ort} {
+    if p!=0 {let _:Option<u64>=try invoke(a,get(api+index*8u64),a.t_void,[ptr(p)])}
+}
+fn checked(a:ABI,api:u64,i:u64,args:[Arg])->() needs {Ort} fails {ModelError} {
+    let status=raw(a,api,i,args)?
+    if status!=0 {clean(a,api,93u64,status);fail .Inference}
+}
+fn pin(bytes:[u8],expected:str)->bool {
+    let h=std.crypto.Sha256.new()
+    h.update(bytes)
+    std.enc.hex_32(h.finish())==expected
+}
+fn asset(path:str,expected:str,n:u64)->std.bytes.Bytes needs {std.sys.Fs} fails {ModelError} {
+    if !path.starts_with("/") || path.len()>4096 {fail .Model}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,n) catch {_=>fail .Model}
+    if !pin(raw.view_of(),expected) {fail .Model}
+    raw
+}
+fn symbol(h:u64,name:str)->u64 needs {Ort} fails {ModelError} {
+    let s=cstr(name)
+    let p=Ort.dlsym(h,s.view_of())
+    if p==0 {fail .Model}
+    p
+}
+fn open_pinned(path:str,hash:str,n:u64)->u64 needs {Ort,std.sys.Fs,std.os.Libc} fails {ModelError} {
+    if !std.os.linux(){let _=asset(path,hash,n)?}
+    // Caller provides an exact canonical path, never a general library name.
+    // Linux reads and compares the exact descriptor in an operator-trusted directory.
+    let canonical=std.sys.Fs.resolve(path) catch {_=>fail .Model}
+    if canonical!=path {fail .Model}
+    if std.os.linux(){
+        let fd=read_fd(path)?
+        defer std.os.close_quiet(move fd)
+        let before=fd.fstat() catch {_=>fail .Model}
+        let detected:Option<str>=try fd_bytes_hash(fd,before,n)
+        if detected!=.Some(hash.clone()){fail .Model}
+        // These are fixed-distribution trust libraries (or an exact known
+        // operator-owned libffi copy); use the canonical DSO path so the
+        // ELF loader never aliases different library identities by FD name.
+        let name=cstr(path)
+        let opened=Ort.dlopen(name.view_of(),2i32)
+        if opened==0{fail .Model}
+        errdefer {let _=Ort.dlclose(opened)}
+        if !stable_stamp(before,fd.fstat() catch {_=>fail .Model}) {fail .Model}
+        let current=read_fd(path)?
+        defer std.os.close_quiet(move current)
+        let replacement=current.fstat() catch {_=>fail .Model}
+        if std.sys.stat_dev(before)!=std.sys.stat_dev(replacement)||std.sys.stat_ino(before)!=std.sys.stat_ino(replacement)||
+            !stable_stamp(before,replacement){fail .Model}
+        return opened
+    }
+    let s=cstr(path)
+    let h=Ort.dlopen(s.view_of(),6i32)
+    if h==0 {fail .Model}
+    h
+}
+pub fn vocab_file(path:str)->Tokenizer needs {std.sys.Fs} fails {ModelError} {
+    let raw=asset(path,VOCAB_SHA256,1048576u64)?
+    let text=raw.to_str() catch {_=>fail .Tokenizer}
+    parse_vocab(text)?
+}
+fn stable_stamp(a:std.sys.CStat,b:std.sys.CStat)->bool {
+    let am=std.sys.stat_mtime(a);let bm=std.sys.stat_mtime(b)
+    let ac=std.sys.stat_ctime(a);let bc=std.sys.stat_ctime(b)
+    std.sys.stat_size(a)==std.sys.stat_size(b) && am.sec==bm.sec && am.nsec==bm.nsec && ac.sec==bc.sec && ac.nsec==bc.nsec
+}
+fn fd_bytes_hash(fd:std.os.Fd,before:std.sys.CStat,cap:u64)->str
+    needs {std.os.Libc} fails {ModelError} {
+    let size=std.sys.stat_size(before)
+    if (std.sys.stat_mode(before)&61440u16)!=32768u16||size<=0i64||size.to_u64()>cap{fail .Model}
+    let chunk:[u8;16384]=[0u8;16384]
+    let digest=std.crypto.Sha256.new()
+    defer digest.wipe()
+    let read:u64=0
+    loop {
+        let got:Option<u64>=try fd.read(mut chunk)
+        let count=got ?? {fail .Model}
+        if count==0{break}
+        if count>size.to_u64()-read{fail .Model}
+        digest.update(chunk[..count]);read+=count
+    }
+    if read!=size.to_u64()||!stable_stamp(before,fd.fstat() catch {_=>fail .Model}){fail .Model}
+    std.enc.hex_32(digest.finish())
+}
+fn mapped_pin(a:ABI,hash:u64,p:u64,n:u64,digest:str)->bool needs {Ort} fails {ModelError} {
+    if n>100000000u64 {fail .Model}
+    let output=scratch(4u64)?
+    defer Ort.free(output)
+    let length=if a.linux_sha_size_t{size(n)}else{u32v(n)}
+    if invoke(a,hash,a.t_ptr,[ptr(p),length,ptr(output)])?!=output {fail .Model}
+    let bytes:[u8;32]=[0u8;32]
+    let _=Ort.outbytes(mut bytes,output,32u64)
+    std.enc.hex_32(bytes)==digest
+}
+fn hash_fd(a:ABI,hash:u64,file:std.os.Fd,old:std.sys.CStat,n:u64,expected:str)
+    ->() needs {Ort,std.os.Libc} fails {ModelError} {
+    if (std.sys.stat_mode(old)&61440u16)!=32768u16 || std.sys.stat_size(old)!=n.to_i64() {fail .Model}
+    let m=Ort.map(0,n,1i32,2i32,file.borrow().raw_fd(),0i64)
+    if m==0 || m==std.u64.MAX {fail .Model}
+    defer {let _=Ort.unmap(m,n)}
+    if !mapped_pin(a,hash,m,n,expected)? {fail .Model}
+    let fresh=file.fstat() catch {_=>fail .Model}
+    if !stable_stamp(old,fresh) {fail .Model}
+}
+fn read_fd(path:str)->std.os.Fd needs {std.sys.Fs,std.os.Libc} fails {ModelError} {
+    let canonical=std.sys.Fs.resolve(path) catch {_=>fail .Model}
+    if !path.starts_with("/") || canonical!=path || path.len()>4096 {fail .Model}
+    std.os.open(path,std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_NONBLOCK,0u32) catch {_=>fail .Model}
+}
+pub fn open_engine(model_path:str,runtime_path:str,ffi_path:str)->Engine needs {Ort,std.sys.Fs,std.os.Libc} fails {ModelError} {
+    let darwin=std.os.target()==.MacOs&&std.os.host_arch_raw()==.Some(.Aarch64)
+    let x64=std.os.linux()&&std.os.host_arch_raw()==.Some(.X86_64)
+    let arm=std.os.linux()&&std.os.host_arch_raw()==.Some(.Aarch64)
+    let linux=x64||arm
+    // Arch Linux ARM uses a separate, exact audited ABI/library closure.
+    // An operator cannot choose arbitrary libraries or relax a fingerprint.
+    let arm_arch=arm&&ffi_path==ARM_ARCH_FFI
+    if !darwin&&!linux{fail .Model}
+    let ffi=open_pinned(ffi_path,if arm_arch{ARM_ARCH_FFI_SHA256}else if arm{ARM_FFI_SHA256}else if x64{LINUX_FFI_SHA256}else{FFI_SHA256},1000000u64)?
+    errdefer {let _=Ort.dlclose(ffi)}
+    let a=ABI{platform_abi:if x64{2u32}else{1u32},linux_sha_size_t:linux,t_ptr:symbol(ffi,"ffi_type_pointer")?,t_u64:symbol(ffi,"ffi_type_uint64")?,
+              t_u32:symbol(ffi,"ffi_type_uint32")?,t_int:symbol(ffi,"ffi_type_sint32")?,t_void:symbol(ffi,"ffi_type_void")?}
+    let trusted=if arm_arch{open_pinned(ARM_ARCH_LIBCRYPTO,ARM_ARCH_LIBCRYPTO_SHA256,7000000u64)?}
+        else if arm{open_pinned(ARM_LIBCRYPTO,ARM_LIBCRYPTO_SHA256,7000000u64)?}
+        else if x64{open_pinned(LINUX_LIBCRYPTO,LINUX_LIBCRYPTO_SHA256,7000000u64)?}
+        else{Ort.dlopen(cstr("/usr/lib/libSystem.B.dylib").view_of(),6i32)}
+    if trusted==0 {fail .Model}
+    defer {let _=Ort.dlclose(trusted)}
+    let sha=symbol(trusted,if linux{"SHA256"}else{"CC_SHA256"})?
+    let library=read_fd(runtime_path)?
+    defer std.os.close_quiet(move library)
+    let library_stat=library.fstat() catch {_=>fail .Model}
+    hash_fd(a,sha,library,library_stat,if arm{13648152u64}else if x64{16559416u64}else{25477864u64},
+        if arm{ARM_RUNTIME_SHA256}else if x64{LINUX_RUNTIME_SHA256}else{RUNTIME_SHA256})?
+    let runtime=cstr(if linux{"/proc/self/fd/${library.borrow().raw_fd()}"}else{runtime_path.clone()})
+    let lib=Ort.dlopen(runtime.view_of(),if linux{2i32}else{6i32})
+    if lib==0 {fail .Model}
+    errdefer {let _=Ort.dlclose(lib)}
+    let mapped_library=library.fstat() catch {_=>fail .Model}
+    if !stable_stamp(library_stat,mapped_library) {fail .Model}
+    let base=invoke(a,symbol(lib,"OrtGetApiBase")?,a.t_ptr,[])?
+    if base==0 {fail .Model}
+    let version=invoke(a,get(base+8u64),a.t_ptr,[])?
+    if version==0 || Ort.compare(version,b"1.20.1\0",7u64)!=0 {fail .Model}
+    let api=invoke(a,get(base),a.t_ptr,[u32v(20u64)])?
+    if api==0 {fail .Model}
+    let model=read_fd(model_path)?
+    defer std.os.close_quiet(move model)
+    let old=model.fstat() catch {_=>fail .Model}
+    hash_fd(a,sha,model,old,MODEL_SIZE,MODEL_SHA256)?
+    let verified=model.fstat() catch {_=>fail .Model}
+    if !stable_stamp(old,verified) {fail .Model}
+    // Reuse the same pinned FD for ONNX's file-session loader. The pinned
+    // model stores every tensor internally and has no external-data paths.
+    // An already-open descriptor is authority; never reopen the supplied path.
+    let model_fd=model.borrow().raw_fd()
+    let retained=pstr(if linux{"/proc/self/fd/$model_fd"}else{"/dev/fd/$model_fd"})?
+    defer Ort.free(retained)
+    let name=pstr("sess-minilm")?
+    defer Ort.free(name)
+    let slot=scratch(2u64)?
+    defer Ort.free(slot)
+    checked(a,api,3u64,[iv(3u64),ptr(name),ptr(slot)])?
+    let env=get(slot)
+    if env==0 {fail .Inference}
+    errdefer clean(a,api,92u64,env)
+    put(slot,[0u64])
+    checked(a,api,10u64,[ptr(slot)])?
+    let opts=get(slot)
+    if opts==0 {fail .Inference}
+    defer clean(a,api,100u64,opts)
+    checked(a,api,23u64,[ptr(opts),iv(99u64)])?
+    checked(a,api,24u64,[ptr(opts),iv(2u64)])?
+    checked(a,api,19u64,[ptr(opts)])?
+    checked(a,api,17u64,[ptr(opts)])?
+    put(slot,[0u64])
+    checked(a,api,7u64,[ptr(env),ptr(retained),ptr(opts),ptr(slot)])?
+    let session=get(slot)
+    if session==0 {fail .Inference}
+    errdefer clean(a,api,95u64,session)
+    let used=model.fstat() catch {_=>fail .Model}
+    if !stable_stamp(old,used) {fail .Model}
+    Engine{lib,ffi,abi:a,api,env,session}
+}
+pub fn close_engine(move e:Engine) needs {Ort} {
+    let Engine{lib,ffi,abi,api,env,session}=move e
+    clean(abi,api,95u64,session)
+    clean(abi,api,92u64,env)
+    let _=Ort.dlclose(ffi)
+    let _=Ort.dlclose(lib)
+}
+fn tensor(a:ABI,api:u64,memory:u64,backing:u64,shape:u64,n:u64,slot:u64)->u64 needs {Ort} fails {ModelError} {
+    put(slot,[0u64])
+    checked(a,api,49u64,[ptr(memory),ptr(backing),size(n*8u64),ptr(shape),size(2u64),iv(7u64),ptr(slot)])?
+    let v=get(slot)
+    if v==0 {fail .Inference}
+    v
+}
+fn inference(e:Engine,input:TensorInput)->Vec<f64> needs {Ort} fails {ModelError} {
+    let a=e.abi
+    let api=e.api
+    let n=input.input_ids.len()
+    if n<2 || n>MAX_TOKENS || input.attention_mask.len()!=n || input.token_type_ids.len()!=n {fail .Bounds}
+    let slot=scratch(4u64)?
+    defer Ort.free(slot)
+    checked(a,api,69u64,[iv(0u64),iv(0u64),ptr(slot)])?
+    let memory=get(slot)
+    if memory==0 {fail .Inference}
+    defer clean(a,api,94u64,memory)
+    let backing=scratch(n*3u64)?
+    defer Ort.free(backing)
+    let shape=scratch(2u64)?
+    defer Ort.free(shape)
+    put(shape,[1u64,n])
+    let x0=Vec.new<u64>();let x1=Vec.new<u64>();let x2=Vec.new<u64>()
+    for i in 0..n {
+        x0.push(input.input_ids[i].to_u64());x1.push(input.attention_mask[i].to_u64());x2.push(input.token_type_ids[i].to_u64())
+    }
+    put(backing,x0);put(backing+n*8u64,x1);put(backing+n*16u64,x2)
+    let input0=tensor(a,api,memory,backing,shape,n,slot)?
+    defer clean(a,api,96u64,input0)
+    let input1=tensor(a,api,memory,backing+n*8u64,shape,n,slot)?
+    defer clean(a,api,96u64,input1)
+    let input2=tensor(a,api,memory,backing+n*16u64,shape,n,slot)?
+    defer clean(a,api,96u64,input2)
+    let name0=pstr("input_ids")?
+    defer Ort.free(name0)
+    let name1=pstr("attention_mask")?
+    defer Ort.free(name1)
+    let name2=pstr("token_type_ids")?
+    defer Ort.free(name2)
+    let oname=pstr("last_hidden_state")?
+    defer Ort.free(oname)
+    let pointers=scratch(8u64)?
+    defer Ort.free(pointers)
+    put(pointers,[name0,name1,name2,input0,input1,input2,oname,0u64])
+    checked(a,api,9u64,[ptr(e.session),ptr(0),ptr(pointers),ptr(pointers+24u64),size(3u64),
+        ptr(pointers+48u64),size(1u64),ptr(pointers+56u64)])?
+    let output=get(pointers+56u64)
+    if output==0 {fail .Inference}
+    defer clean(a,api,96u64,output)
+    put(slot,[0u64])
+    checked(a,api,65u64,[ptr(output),ptr(slot)])?
+    let info=get(slot)
+    if info==0 {fail .Inference}
+    defer clean(a,api,99u64,info)
+    put(slot,[0u64])
+    checked(a,api,60u64,[ptr(info),ptr(slot)])?
+    if get(slot)!=1u64 {fail .Inference}
+    put(slot,[0u64])
+    checked(a,api,61u64,[ptr(info),ptr(slot)])?
+    if get(slot)!=3u64 {fail .Inference}
+    checked(a,api,62u64,[ptr(info),ptr(slot),size(3u64)])?
+    if get(slot)!=1u64 || get(slot+8u64)!=n || get(slot+16u64)!=384u64 {fail .Inference}
+    put(slot,[0u64])
+    checked(a,api,51u64,[ptr(output),ptr(slot)])?
+    let data=get(slot)
+    if data==0 {fail .Inference}
+    let sums:[f64;384]=[0.0f64;384]
+    let seen=0u64
+    for k in 0..n {
+        if input.attention_mask[k]!=1 {continue}
+        seen+=1
+        let row:[u32;384]=[0u32;384]
+        let _=Ort.floats(mut row,data+k*1536u64,1536u64)
+        for j in 0u64..384u64 {
+            let v=std.f32.from_bits(row[j]).to_f64()
+            if !v.is_finite() {fail .Inference}
+            sums[j]+=v
+        }
+    }
+    if seen==0 {fail .Inference}
+    let norm_sq=0.0f64
+    for j in 0u64..384u64 {sums[j]/=seen.to_f64();norm_sq+=sums[j]*sums[j]}
+    let norm=std.f64.sqrt(norm_sq)
+    if !norm.is_finite() || norm<=0.0f64 {fail .Inference}
+    let result=Vec.new<f64>()
+    for x in sums {result.push(x/norm)}
+    result
+}
+pub fn embed(e:Engine,t:Tokenizer,s:str)->Vec<f64> needs {Ort} fails {ModelError} {inference(e,encode(t,s))?}

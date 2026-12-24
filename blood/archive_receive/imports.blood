@@ -1,0 +1,291 @@
+namespace sess.archive_receive
+
+const IMPORT_MAX_FILES:u64=4096
+const MANIFEST_MAX:u64=4194304
+@derive(std.Json)
+pub struct ImportCollision {pub logical_path:str,pub live_sha256:str,pub recovered_sha256:str,pub physical_rel:str}
+@derive(std.Json)
+pub struct ImportSummary {
+    pub host:str,pub dry_run:bool,pub nas_guard_ok:bool,pub total:u64,pub would_import:u64,
+    pub imported:u64,pub already_present:u64,pub collisions:u64,pub skipped:u64,pub errors:u64,
+    pub collision_details:Vec<ImportCollision>,pub error_details:Vec<str>,
+}
+@derive(std.Json)
+pub struct RecoveryRow {
+    pub host:str,pub source:str,pub path:str,pub staged:str,pub size:u64,pub mtime:str,
+    pub sha256:str,pub was_indexed:Option<bool>=.None,pub recovered_at:Option<str>=.None,
+}
+pub struct ImportSpec {pub host:str,pub archive_root:str,pub ledger_path:str,pub source_root:str,pub dry_run:bool,pub at_ms:i64}
+pub struct ImportFile {pub source_rel:str,pub logical:str,pub sha256:str,pub size:u64,pub version:Option<str>}
+struct Placement {file:ImportFile,physical:str,versioned:bool,present:bool,live:Option<str>}
+@derive(std.Json)
+struct ViewRoots {schema:str,host:str,sender_home:Option<str>,extra_roots:Vec<ViewRoot>}
+@derive(std.Json)
+struct ViewRoot {id:str,agent:str,origin:Option<str>,sender_path:str,view_rel:str}
+
+fn abs_relative(parent:str,file:str)->str fails {PromotionError} {
+    if !parent.starts_with("/")||parent.ends_with("/")||!file.starts_with("$parent/"){fail .Invalid}
+    let p=file[parent.len()+1..].clone()
+    let pieces=p.split("/")
+    if pieces.len()>64 {fail .Invalid}
+    for q in pieces {let _=name(q)?}
+    move p
+}
+fn source_body(root:std.os.Fd,relative:str)->std.bytes.Bytes needs {std.os.Libc} fails {PromotionError} {
+    let p=relative.split("/")
+    if p.len()==0||p.len()>64{fail .Invalid}
+    if p.len()==1 {
+        let ready=fragment(root,p[0],MAX_BODY)?
+        return ready ?? {fail .Read}
+    }
+    let parent=walk_existing(root,p[..p.len()-1],0)?
+    defer std.os.close_quiet(move parent)
+    let ready=fragment(parent,p[p.len()-1],MAX_BODY)?
+    ready ?? {fail .Read}
+}
+fn recovery_version(value:str)->str fails {PromotionError} {
+    let pieces=value.split(":")
+    if pieces.len()!=2||pieces[0]!="borg"||pieces[1].is_empty()||pieces[1].len()>116{fail .Invalid}
+    let sanitized=std.bytes.Bytes.new()
+    for c in std.bytes.of_str(pieces[1]).view_of() {
+        let good=(c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||c==45u8||c==95u8||c==46u8
+        sanitized.push_bytes([if good{c}else{95u8}])
+    }
+    let id=sanitized.into_str_lossy()
+    if !sess.archive.valid_archive_id(id){fail .Invalid}
+    "recovered-$id"
+}
+fn row(data:str)->RecoveryRow fails {PromotionError} {
+    if data.len()>32768{fail .Invalid}
+    let w=std.bytes.of_str(data)
+    let scanned:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(w.view_of(),std.json.ParseOptions{max_depth:6,surrogates:.Reject})
+    let doc=scanned ?? {fail .Invalid}
+    let n=doc.root()
+    if !n.is_object()||n.len()<7||n.len()>9{fail .Invalid}
+    let names:Vec<str>=[]
+    let it=n.fields()
+    while it.next(n) is .Some(f) {
+        let key=f.key_str()
+        if names.contains(key){fail .Invalid}
+        if !(key=="host"||key=="source"||key=="path"||key=="staged"||key=="size"||key=="mtime"||
+            key=="sha256"||key=="was_indexed"||key=="recovered_at"){fail .Invalid}
+        names.push(key.clone())
+    }
+    let out:Option<RecoveryRow>=try std.json.decode_bytes<RecoveryRow>(w.view_of())
+    out ?? {fail .Invalid}
+}
+pub fn recovery_files(source:std.os.Fd,q:ImportSpec,home:str,manifest:str)->Vec<ImportFile>
+    needs {std.os.Libc} fails {PromotionError} {
+    if manifest.len()>MANIFEST_MAX||!sess.archive.valid_host(q.host){fail .Invalid}
+    let out:Vec<ImportFile>=[]
+    for line in manifest.split("\n") {
+        if line.trim().is_empty(){continue}
+        if out.len()>=IMPORT_MAX_FILES{fail .Invalid}
+        let r=row(line)?
+        if r.host!=q.host||!sess.archive.valid_digest(r.sha256)||r.size>MAX_BODY{fail .Invalid}
+        let rel=abs_relative(q.source_root,r.staged)?
+        let sender=abs_relative(home,r.path)?
+        let target="home/$sender"
+        if !sess.archive.valid_rel(target){fail .Invalid}
+        let expected=source_body(source,rel)?
+        if expected.len()!=r.size||std.enc.hex_32(std.crypto.sha256(expected.view_of()))!=r.sha256{fail .Conflict}
+        out.push(ImportFile{source_rel:rel.clone(),logical:move target,sha256:r.sha256.clone(),size:r.size,
+            version:.Some(recovery_version(r.source)?)})
+    }
+    move out
+}
+fn legacy_name(name:str)->bool {
+    let lower=std.bytes.Bytes.new()
+    for c in std.bytes.of_str(name).view_of(){lower.push_bytes([if c>=65u8&&c<=90u8{c+32u8}else{c}])}
+    let low=lower.into_str_lossy()
+    if low.starts_with(".")||!low.ends_with(".jsonl"){return false}
+    for p in ["telegram-","oauth","auth","id_rsa","id_ed25519"]{if low.starts_with(p){return false}}
+    for p in ["credential","secret","token","_key"]{if low.contains(p){return false}}
+    true
+}
+pub struct LegacyInput {pub prefix:str,pub agent:str,pub home:Option<str>}
+pub fn legacy_files(source:std.os.Fd,q:ImportSpec,input:LegacyInput)->(Vec<ImportFile>,u64)
+    needs {std.os.Libc,std.sys.Fs} fails {PromotionError} {
+    if !sess.archive.valid_rel("${input.prefix}/x")||input.agent=="hermes" {fail .Invalid}
+    let files:Option<Vec<std.sys.DirEntry>>=try std.sys.Fs.list(q.source_root)
+    let items=files ?? {fail .Read}
+    if items.len()>IMPORT_MAX_FILES{fail .Invalid}
+    let skipped:u64=0
+    let out:Vec<ImportFile>=[]
+    for entry in items {
+        if entry.kind!=.File||!legacy_name(entry.name){skipped+=1;continue}
+        let physical="${input.prefix}/${entry.name}"
+        if !sess.archive.valid_rel(physical){fail .Invalid}
+        let body=source_body(source,entry.name)?
+        out.push(ImportFile{source_rel:entry.name.clone(),logical:move physical,
+            sha256:std.enc.hex_32(std.crypto.sha256(body.view_of())),size:body.len(),version:.None})
+    }
+    (move out,skipped)
+}
+fn probe_rel(parent:std.os.Fd,parts:[str],at:u64)->Option<str> needs {std.os.Libc} fails {PromotionError} {
+    if at>=parts.len||at>67{fail .Invalid}
+    let _=name(parts[at])?
+    let read=try std.os.openat(parent,parts[at],std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32)
+    match move read {
+        .Err(e)=>{if e.code!=2i32{fail .Read};.None},
+        .Ok(fd)=>{
+            defer std.os.close_quiet(move fd)
+            if at+1==parts.len{
+                if filetype(fd)?!=REG{fail .Refused}
+                let hash=digest(parent,parts[at]) ?? {fail .Read}
+                .Some(hash.clone())
+            }else{
+                if filetype(fd)?!=DIR{fail .Refused}
+                probe_rel(fd,parts,at+1)?
+            }
+        },
+    }
+}
+fn planned_digest(root:std.os.Fd,h:str,physical:str,prior:[Placement]) -> Option<str>
+    needs {std.os.Libc} fails {PromotionError} {
+    for p in prior {if p.physical==physical{return .Some(p.file.sha256.clone())}}
+    let full="raw/$h/$physical"
+    probe_rel(root,full.split("/"),0)?
+}
+fn decide_plan(root:std.os.Fd,h:str,items:[ImportFile])->Vec<Placement>
+    needs {std.os.Libc} fails {PromotionError} {
+    let out:Vec<Placement>=[]
+    for x in items {
+        if !sess.archive.valid_rel(x.logical)||!sess.archive.valid_digest(x.sha256)||x.size>MAX_BODY{fail .Invalid}
+        let current=planned_digest(root,h,x.logical,out)?
+        let location=x.logical.clone()
+        let versioned=false
+        let present=current==.Some(x.sha256.clone())
+        if current.is_some()&&!present {
+            let v=x.version ?? {fail .Conflict}
+            if !v.starts_with("recovered-")||!sess.archive.valid_archive_id(v){fail .Invalid}
+            location="versions/$v/${x.logical}"
+            versioned=true
+            let older=planned_digest(root,h,location,out)?
+            present=older==.Some(x.sha256.clone())
+            if older.is_some()&&!present{fail .Conflict}
+        }
+        out.push(Placement{file:x.clone(),physical:move location,versioned,present,live:current})
+    }
+    move out
+}
+fn stock_root_id(prefix:str)->str {
+    let q=if prefix.starts_with("home/"){prefix[5..].clone()}else{prefix.clone()}
+    let b=std.bytes.Bytes.new()
+    for c in std.bytes.of_str(q).view_of(){
+        let good=(c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||c==45u8||c==95u8
+        b.push_bytes([if good{c}else{45u8}])
+    }
+    b.into_str_lossy()
+}
+fn legacy_root_data(host:std.os.Fd,q:ImportSpec,legacy:LegacyInput)->std.bytes.Bytes
+    needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    let meta=open_dir(host,".sess-meta")?
+    defer std.os.close_quiet(move meta)
+    let found=fragment(meta,"roots.json",65536)?
+    let prior=if found is .Some(bytes) {
+        let m:Option<ViewRoots>=try std.json.decode_bytes<ViewRoots>(bytes.view_of())
+        let manifest=m ?? {fail .Read}
+        if manifest.host!=q.host||manifest.schema!="sess-roots.v1"{fail .Refused}
+        move manifest
+    } else {ViewRoots{schema:"sess-roots.v1",host:q.host.clone(),sender_home:.None,extra_roots:[]}}
+    let sender=if legacy.home is .Some(home) {
+        if !legacy.prefix.starts_with("home/")||!home.starts_with("/")||home.ends_with("/"){fail .Invalid}
+        let relative=legacy.prefix[5..].clone()
+        "$home/$relative"
+    }else{q.source_root.clone()}
+    let extra:Vec<ViewRoot>=[]
+    let id=stock_root_id(legacy.prefix)
+    for r in prior.extra_roots {
+        if r.id!=id&&r.view_rel!=legacy.prefix {extra.push(r.clone())}
+    }
+    extra.push(ViewRoot{id:move id,agent:legacy.agent.clone(),origin:.Some("legacy_import"),sender_path:move sender,view_rel:legacy.prefix.clone()})
+    let home=if prior.sender_home.is_some(){prior.sender_home.clone()}else{legacy.home.clone()}
+    let result=std.bytes.Bytes.new()
+    result.push_bytes(std.bytes.of_str(std.json.encode(ViewRoots{schema:"sess-roots.v1",host:q.host.clone(),sender_home:home,extra_roots:move extra})).view_of())
+    move result
+}
+fn append_collision(mut out:ImportSummary,row:Placement)->() {
+    if out.collision_details.len()>=200{return}
+    let recent=row.live ?? {return}
+    out.collision_details.push(ImportCollision{logical_path:row.file.logical.clone(),live_sha256:recent.clone(),
+        recovered_sha256:row.file.sha256.clone(),physical_rel:row.physical.clone()})
+}
+pub fn apply_import(root:std.os.Fd,state:std.os.Fd,source:std.os.Fd,q:ImportSpec,items:[ImportFile],legacy:Option<LegacyInput>,skipped:u64)
+    ->ImportSummary needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,PosixArchive,sess.storage.Sqlite}
+    fails {PromotionError} {
+    if !sess.archive.valid_host(q.host)||q.at_ms<0||items.len>IMPORT_MAX_FILES{fail .Invalid}
+    checked(root)?
+    // Re-read every input under no-follow and authorize all decisions before
+    // any writes. Another read follows after acquiring the host lock.
+    for x in items {
+        let body=source_body(source,x.source_rel)?
+        if body.len()!=x.size||std.enc.hex_32(std.crypto.sha256(body.view_of()))!=x.sha256{fail .Conflict}
+    }
+    let preview=decide_plan(root,q.host,items)?
+    let out=ImportSummary{host:q.host.clone(),dry_run:q.dry_run,nas_guard_ok:true,total:items.len,
+        would_import:0,imported:0,already_present:0,collisions:0,skipped,errors:0,collision_details:[],error_details:[]}
+    if q.dry_run {
+        for entry in preview {
+            if entry.present {out.already_present+=1}
+            else if entry.versioned {out.collisions+=1;append_collision(mut out,entry)}
+            else {out.would_import+=1}
+        }
+        return move out
+    }
+    let held=lock_host(state,q.host)?
+    defer std.os.close_quiet(move held)
+    checked(root)?
+    let secured=decide_plan(root,q.host,items)?
+    let host=make_parent(root,["raw",q.host.clone()],0)?
+    defer std.os.close_quiet(move host)
+    if legacy is .Some(legacy_options) {
+        let spec=legacy_root_data(host,q,legacy_options)?
+        publish_roots_locked(root,state,q.host,spec.view_of())?
+    }
+    for step in secured {
+        checked(root)?
+        let bytes=source_body(source,step.file.source_rel)?
+        if bytes.len()!=step.file.size||std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=step.file.sha256{fail .Conflict}
+        let parts=step.physical.split("/")
+        let parent=make_parent(host,parts[..parts.len()-1],0)?
+        defer std.os.close_quiet(move parent)
+        // Atomic O_EXCL-style install or re-use identical bytes; never rename
+        // a recovered older payload over a live version.
+        write_new(parent,parts[parts.len()-1],bytes.view_of())?
+        let class=if step.versioned{"raw_versioned"}else{"raw_live"}
+        let published:Option<()>=try sess.storage.record_archive_transaction(q.ledger_path,
+            sess.storage.LedgerTransaction {host:q.host.clone(),logical:step.file.logical.clone(),at:q.at_ms,members:[
+            sess.storage.LedgerWrite {relative:step.physical.clone(),raw_class:class.clone(),
+                sha256:step.file.sha256.clone(),size:step.file.size.to_i64()}]})
+        if published.is_none(){fail .Write}
+        if !step.versioned {
+            append_compat_receipt(state,LegacyReceipt {schema:"sess-receipt.v1",host:q.host.clone(),
+                logical_path:step.file.logical.clone(),physical_rel:step.physical.clone(),storage_class:class,
+                size_bytes:step.file.size,sha256:step.file.sha256.clone(),received_at:q.at_ms,
+                source:if legacy.is_some(){"legacy_import"}else{"recovery"}})?
+            publish_view_locked(root,state,q.archive_root,q.host,step.file.logical)?
+        }
+        if step.present{out.already_present+=1}
+        else if step.versioned{out.collisions+=1;append_collision(mut out,step)}
+        else{out.imported+=1}
+    }
+    checked(root)?
+    move out
+}
+
+pub fn save_recovery_witness(root:std.os.Fd,state:std.os.Fd,manifest:str)->()
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,PosixArchive} fails {PromotionError} {
+    if manifest.len()>MANIFEST_MAX{fail .Invalid}
+    checked(root)?
+    let lock=lock_host(state,"recovery-manifest-witness")?
+    defer std.os.close_quiet(move lock)
+    let d=open_dir(state,"state")?
+    defer std.os.close_quiet(move d)
+    let b=std.bytes.of_str(manifest)
+    let hash=std.enc.hex_32(std.crypto.sha256(b.view_of()))
+    overwrite(d,"recovery.jsonl",b.view_of())?
+    let record=std.bytes.of_str("$hash  recovery.jsonl\n")
+    overwrite(d,"recovery.jsonl.sha256",record.view_of())?
+    checked(root)?
+}

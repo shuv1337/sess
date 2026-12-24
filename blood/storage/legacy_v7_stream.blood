@@ -1,0 +1,135 @@
+namespace sess.storage
+
+const LEGACY_ENVELOPE:str="CREATE TABLE legacy_v7_conversations(id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,host TEXT NOT NULL,agent TEXT NOT NULL,external_id TEXT,title TEXT,workspace TEXT,source_path TEXT NOT NULL,logical_source_key TEXT NOT NULL,started_at INTEGER,ended_at INTEGER,indexed_at INTEGER NOT NULL,source_mtime_max INTEGER NOT NULL,source_fingerprint TEXT NOT NULL,logical_session_id TEXT,parent_external_id TEXT,record_kind TEXT NOT NULL,is_synthetic INTEGER NOT NULL);
+CREATE TABLE legacy_v7_messages(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,conversation_id INTEGER NOT NULL,idx INTEGER NOT NULL,timestamp INTEGER,model TEXT,content_hash TEXT NOT NULL);
+CREATE TABLE legacy_v7_usage(id INTEGER PRIMARY KEY,conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,idx INTEGER NOT NULL,timestamp INTEGER,provider TEXT,model TEXT,source_event_id TEXT,api_calls INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,cache_read_tokens INTEGER NOT NULL,cache_write_tokens INTEGER NOT NULL,reasoning_tokens INTEGER NOT NULL,total_tokens INTEGER NOT NULL,actual_cost_usd REAL,estimated_cost_usd REAL,interval_start INTEGER,interval_end INTEGER,usage_grain TEXT NOT NULL,provider_family TEXT,provider_inference_source TEXT,provider_inference_confidence TEXT,model_family TEXT,model_variant TEXT,task TEXT,billing_base_url TEXT,billing_mode TEXT,request_attempts INTEGER NOT NULL,reported_total_tokens INTEGER,component_total_tokens INTEGER,token_semantics TEXT,cost_status TEXT,cost_source TEXT,cost_currency TEXT,pricing_version TEXT,UNIQUE(conversation_id,idx));
+CREATE TABLE legacy_v7_digests(conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,host TEXT NOT NULL,logical_path TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(conversation_id,logical_path));
+CREATE TABLE legacy_v7_links(conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,link_kind TEXT NOT NULL,agent TEXT NOT NULL,external_id TEXT NOT NULL,PRIMARY KEY(conversation_id,link_kind,agent,external_id));
+CREATE TABLE legacy_v7_scan(host TEXT NOT NULL,agent TEXT NOT NULL,parser_revision TEXT,redactor_fingerprint TEXT,root_fingerprint TEXT,last_scan_ts INTEGER,complete INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(host,agent));
+CREATE TABLE legacy_v7_cursors(host TEXT PRIMARY KEY,receipts_path TEXT NOT NULL,file_inode INTEGER,file_offset INTEGER NOT NULL,last_seq INTEGER,updated_at INTEGER NOT NULL);
+CREATE TABLE legacy_v7_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE legacy_v7_sequences(name TEXT PRIMARY KEY,seq INTEGER NOT NULL);"
+const CONVERSATION_FIELDS:str="id,host,agent,external_id,title,workspace,source_path,logical_source_key,started_at,ended_at,indexed_at,source_mtime_max,source_fingerprint,logical_session_id,parent_external_id,record_kind,is_synthetic"
+const USAGE_FIELDS:str="id,conversation_id,idx,timestamp,provider,model,source_event_id,api_calls,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,actual_cost_usd,estimated_cost_usd,interval_start,interval_end,usage_grain,provider_family,provider_inference_source,provider_inference_confidence,model_family,model_variant,task,billing_base_url,billing_mode,request_attempts,reported_total_tokens,component_total_tokens,token_semantics,cost_status,cost_source,cost_currency,pricing_version"
+@derive(std.Json)
+pub struct LegacyV7Import {
+    pub conversations:i64,pub messages:i64,pub usage:i64,pub attributed_messages:i64,
+    pub source_digests:i64,pub discarded_derived_embeddings:i64,pub unkeyed_conversations:i64,
+    pub ambiguous_conversations:i64,pub provenance_mode:str,
+}
+fn legacy_input(db:Db)->() needs {Sqlite} fails {DbError} {
+    if migration_scalar(db,"PRAGMA application_id")?!=0||migration_scalar(db,"PRAGMA user_version")?!=0||
+        migration_scalar(db,"SELECT CASE WHEN count(*)=7 AND count(DISTINCT version)=7 AND min(version)=1 AND max(version)=7 THEN 7 ELSE 0 END FROM schema_migrations")?!=7{fail .Version}
+    let accepted:Vec<str>=["conversations","messages","usage_events","conversation_source_digests",
+        "conversation_links","host_scan_state","receipt_cursors","meta","sqlite_sequence","schema_migrations","embeddings"]
+    let columns:[(str,u64);9]=[("conversations",17u64),("messages",8u64),("usage_events",35u64),
+        ("conversation_source_digests",4u64),("conversation_links",4u64),("host_scan_state",8u64),
+        ("receipt_cursors",6u64),("meta",2u64),("sqlite_sequence",2u64)]
+    for (table,count) in columns {
+        if stream_columns(db,table)?.len()!=count{fail .Version}
+    }
+    let tables=prepare(db,"SELECT name FROM sqlite_schema WHERE type='table'")?
+    defer finalize(move tables)
+    while next(tables)? {if !accepted.contains(text(tables,0)?){fail .Version}}
+}
+fn legacy_copy(source:Db,dest:Db,sql:str,target:str,fields:u64,sensitive:[i32],red:sess.redaction.Redactor,mut budget:CopyBudget)->()
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    let values=""
+    for i in 0u64..fields {
+        let delimiter=if i==0{""}else{","}
+        values="$values$delimiter?"
+    }
+    let rows=prepare(source,sql)?
+    defer finalize(move rows)
+    let put=prepare(dest,"INSERT INTO $target VALUES($values)")?
+    defer finalize(move put)
+    while next(rows)? {
+        budget.rows+=1u64
+        if budget.rows>10000000u64{fail .Shape}
+        for i in 0u64..fields {
+            let col=i.to_i32()
+            let parameter=col+1i32
+            match Sqlite.col_type(rows.raw,col) {
+                1=>num(put,parameter,Sqlite.read_int(rows.raw,col))?,
+                2=>{if Sqlite.bind_money(put.raw,parameter,Sqlite.read_money(rows.raw,col))!=0 {fail .Write}},
+                3=>{
+                    let value=text(rows,col)?
+                    budget.text_bytes+=value.len()
+                    if budget.text_bytes>17179869184u64{fail .Shape}
+                    let scrub=false
+                    for candidate in sensitive {if candidate==col{scrub=true}}
+                    let staged=if scrub{
+                        let clean=sess.redaction.scrub(red,value) catch {_=>fail .Shape}
+                        clean.text.clone()
+                    }else{value.clone()}
+                    bind(put,parameter,staged)?
+                },
+                5=>{if Sqlite.bind_null(put.raw,parameter)!=0{fail .Write}},
+                _=>fail .Version,
+            }
+        }
+        done(put)?;stock_reset(put)?
+    }
+}
+pub fn legacy_v7_detached(path:str,dest:Db,red:sess.redaction.Redactor)->LegacyV7Import
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    let source=migration_read(path)?
+    defer db_close(move source)
+    legacy_input(source)?
+    exec(dest,"PRAGMA cache_size=-32768;PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;PRAGMA secure_delete=ON;BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(dest,"ROLLBACK")}
+    exec(dest,REGISTRY_TABLES)?
+    exec(dest,USAGE_FACTS)?
+    set_native(dest,"auto_refresh","off")?
+    exec(dest,LEGACY_ENVELOPE)?
+    let limits=CopyBudget{rows:0,text_bytes:0}
+    legacy_copy(source,dest,"WITH keyed AS (SELECT *,count(*) OVER (PARTITION BY host,agent,external_id) AS similar FROM conversations) SELECT id,host,agent,CASE WHEN external_id IS NULL OR external_id='' OR similar>1 OR substr(external_id,1,14)='legacy-v7-row:' THEN 'legacy-v7-row:'||id ELSE external_id END,source_path,source_fingerprint,title,workspace,coalesce(started_at,0),coalesce(ended_at,0) FROM keyed ORDER BY id","conversations",10,[6i32],red,mut limits)?
+    legacy_copy(source,dest,"SELECT id,conversation_id,idx,role,content,coalesce(timestamp,0) FROM messages ORDER BY id","messages",6,[4i32],red,mut limits)?
+    legacy_copy(source,dest,"SELECT $CONVERSATION_FIELDS FROM conversations ORDER BY id","legacy_v7_conversations",17,[4i32],red,mut limits)?
+    legacy_copy(source,dest,"SELECT id,conversation_id,idx,timestamp,model,content_hash FROM messages ORDER BY id","legacy_v7_messages",6,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT $USAGE_FIELDS FROM usage_events ORDER BY id","legacy_v7_usage",35,[24i32,25i32],red,mut limits)?
+    legacy_copy(source,dest,"SELECT * FROM conversation_source_digests","legacy_v7_digests",4,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT * FROM conversation_links","legacy_v7_links",4,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT * FROM host_scan_state","legacy_v7_scan",8,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT * FROM receipt_cursors","legacy_v7_cursors",6,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT key,value FROM meta","legacy_v7_meta",2,[],red,mut limits)?
+    legacy_copy(source,dest,"SELECT name,seq FROM sqlite_sequence","legacy_v7_sequences",2,[],red,mut limits)?
+    exec(dest,"INSERT INTO source_lineage SELECT id,parent_external_id,logical_session_id FROM legacy_v7_conversations;
+        INSERT INTO provider_links SELECT conversation_id,agent,external_id FROM legacy_v7_links WHERE link_kind='s2code_provider';
+        INSERT INTO usage_events SELECT conversation_id,'legacy-v7:'||id,coalesce(timestamp,0),provider,model,usage_grain,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,reported_total_tokens,CASE WHEN actual_cost_usd IS NOT NULL THEN CAST(round(actual_cost_usd*1000000) AS INTEGER) END FROM legacy_v7_usage;
+        INSERT INTO usage_facts SELECT conversation_id,'legacy-v7:'||id,coalesce(cost_status,'unknown'),cost_source,actual_cost_usd,estimated_cost_usd,cost_currency,billing_base_url,billing_mode,model_variant,task,api_calls,request_attempts,interval_start,interval_end FROM legacy_v7_usage;
+        COMMIT;")?
+    let _=rebuild_stock_lexical(dest)?
+    let report=redaction_audit(dest,red)?
+    if report.changed!=0u64{fail .Shape}
+    let fk=prepare(dest,"PRAGMA foreign_key_check")?
+    defer finalize(move fk)
+    if next(fk)?{fail .Version}
+    LegacyV7Import{
+        conversations:migration_scalar(dest,"SELECT count(*) FROM conversations")?,
+        messages:migration_scalar(dest,"SELECT count(*) FROM messages")?,
+        usage:migration_scalar(dest,"SELECT count(*) FROM legacy_v7_usage")?,
+        attributed_messages:migration_scalar(dest,"SELECT count(*) FROM legacy_v7_messages WHERE model IS NOT NULL AND model<>''")?,
+        source_digests:migration_scalar(dest,"SELECT count(*) FROM legacy_v7_digests")?,
+        discarded_derived_embeddings:migration_scalar(source,"SELECT count(*) FROM embeddings")?,
+        unkeyed_conversations:migration_scalar(dest,"SELECT count(*) FROM legacy_v7_conversations WHERE external_id IS NULL OR external_id=''")?,
+        ambiguous_conversations:migration_scalar(dest,"SELECT coalesce(sum(cnt),0) FROM (SELECT count(*) AS cnt FROM legacy_v7_conversations WHERE external_id IS NOT NULL AND external_id<>'' GROUP BY host,agent,external_id HAVING count(*)>1)")?,
+        provenance_mode:"detached stock envelope; archived source witnesses not independently verified",
+    }
+}
+
+test "preserved historical metadata does not confer archive publication authority" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        exec(db,LEGACY_ENVELOPE)?
+        let row=fixture("synthetic archived conversation")
+        let change=upsert(db,"unverified","fixture-hash",row)?
+        let put=prepare(db,"INSERT INTO legacy_v7_conversations VALUES(?1,'unverified','codex','x',NULL,NULL,'/synthetic','synthetic',NULL,NULL,0,0,'fixture-hash',NULL,NULL,'top_level',0)")?
+        defer finalize(move put)
+        num(put,1,change.id)?;done(put)?
+        let denied=try {let _=export_sessions(db,"unverified",.None)?;false} catch {DbError.Shape=>true,_=>false}
+        assert denied
+        assert export_sessions(db,"other-host",.None)?.len()==0u64
+    }
+}

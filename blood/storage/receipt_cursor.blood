@@ -1,0 +1,135 @@
+namespace sess.storage
+
+pub struct ReceiptCheckpoint {
+    pub log_path:str,pub offset:i64,pub prefix_digest:str,pub last_seq:i64,
+}
+pub fn receipt_cursor(db:Db,h:str)->Option<ReceiptCheckpoint> needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(h) {fail .Shape}
+    if !table_known(db,"receipt_cursors")? {return .None}
+    let st=prepare(db,"SELECT log_path,byte_offset,prefix_digest,last_seq FROM receipt_cursors WHERE host=?1")?
+    defer finalize(move st)
+    bind(st,1,h)?
+    let rc=Sqlite.step(st.raw)
+    if rc==101 {return .None}
+    if rc!=100 {fail .Read}
+    .Some(ReceiptCheckpoint{log_path:text(st,0)?,offset:Sqlite.read_int(st.raw,1),prefix_digest:text(st,2)?,last_seq:Sqlite.read_int(st.raw,3)})
+}
+fn same_cursor(a:Option<ReceiptCheckpoint>,b:Option<ReceiptCheckpoint>)->bool {
+    if a is .Some(x) {if b is .Some(y) {return x.log_path==y.log_path && x.offset==y.offset && x.prefix_digest==y.prefix_digest && x.last_seq==y.last_seq};return false}
+    b.is_none()
+}
+pub struct PriorReceiptSet {pub fingerprint:Option<str>,pub files:Vec<MigrationFileReceipt>}
+fn conversation_fp(db:Db,h:str,agent:str,source:str)->Option<str> needs {Sqlite} fails {DbError} {
+    let st=prepare(db,"SELECT fingerprint FROM conversations WHERE host=?1 AND agent=?2 AND source=?3")?
+    defer finalize(move st)
+    bind(st,1,h)?;bind(st,2,agent)?;bind(st,3,source)?
+    let rc=Sqlite.step(st.raw)
+    if rc==101 {return .None}
+    if rc!=100 {fail .Read}
+    .Some(text(st,0)?)
+}
+pub fn prior_receipt_set(db:Db,h:str,agent:str,source:str)->PriorReceiptSet
+    needs {Sqlite} fails {DbError} {
+    let stamp=conversation_fp(db,h,agent,source)?
+    let result=Vec.new<MigrationFileReceipt>()
+    if stamp.is_none() || !receipt_table(db)? {return PriorReceiptSet{fingerprint:stamp,files:result}}
+    let st=prepare(db,"SELECT p.path,p.sha256,p.blake3,p.kind FROM migration_source_receipts p JOIN conversations c ON c.id=p.conversation WHERE c.host=?1 AND c.agent=?2 AND c.source=?3 AND c.fingerprint=?4 AND c.fingerprint=p.fingerprint ORDER BY p.path LIMIT 4097")?
+    defer finalize(move st)
+    bind(st,1,h)?;bind(st,2,agent)?;bind(st,3,source)?;bind(st,4,stamp??"")?
+    while next(st)? {
+        if result.len()>=4096 {fail .Shape}
+        result.push(MigrationFileReceipt{logical_path:text(st,0)?,sha256:text(st,1)?,blake3:text(st,2)?,kind:text(st,3)?})
+    }
+    PriorReceiptSet{fingerprint:stamp,files:result}
+}
+pub struct TicketedReceiptInput {
+    pub input:DetailedInput,pub evidence:Vec<MigrationFileReceipt>,
+    pub verify_prior:bool=false,pub prior_fingerprint:Option<str>=.None,pub merged_sqlite:Option<str>=.None,
+}
+pub fn commit_receipt_batch(db:Db,h:str,expected:Option<ReceiptCheckpoint>,new:ReceiptCheckpoint,batch:[TicketedReceiptInput],custom_redaction:bool)->i64
+    needs {Sqlite} fails {DbError} {
+    commit_exact_receipts(db,h,expected,new,batch,custom_redaction,.None,false)?
+}
+pub fn commit_file_page(db:Db,h:str,expected:Option<ReceiptCheckpoint>,new:ReceiptCheckpoint,
+    batch:[TicketedReceiptInput],custom_redaction:bool,binding:str,complete:bool)->i64 needs {Sqlite} fails {DbError} {
+    if binding.len()!=64||batch.len==0{fail .Shape}
+    commit_exact_receipts(db,h,expected,new,batch,custom_redaction,.Some(binding.clone()),complete)?
+}
+fn commit_exact_receipts(db:Db,h:str,expected:Option<ReceiptCheckpoint>,new:ReceiptCheckpoint,
+    batch:[TicketedReceiptInput],custom_redaction:bool,binding:Option<str>,complete:bool)->i64 needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(h)||batch.len>256||new.offset<0||new.last_seq<0||new.log_path.len()>4096||new.prefix_digest.len()!=64 {fail .Shape}
+    if legacy_host_retained(db,h)?{fail .Shape}
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    exec(db,REGISTRY_TABLES)?
+    let current=receipt_cursor(db,h)?
+    if !same_cursor(expected,current) {fail .Write}
+    bind_file_plan(db,h,current.is_none(),binding)?
+    if current is .Some(old) {
+        if old.log_path!=new.log_path || old.offset>new.offset || old.last_seq>new.last_seq {fail .Write}
+    }
+    if custom_redaction {set_native(db,"auto_refresh","off")?}
+    let n:i64=0
+    let keys=Map.new<str,bool>()
+    for verified in batch {
+        let row=verified.input
+        let provider=row.conversation.agent
+        let source=row.conversation.source_id
+        let key="$provider:$source"
+        let duplicate:Option<bool>=try keys.get(key)
+        if duplicate.is_some() {fail .Shape}
+        keys.insert(key,true)
+        if binding.is_some(){
+            if verified.evidence.len()!=1u64||verified.evidence[0].kind!="file"||
+               conversation_fp(db,h,provider,source)?.is_some(){fail .Shape}
+            let once=prepare(db,"INSERT INTO receipt_file_plan_seen VALUES(?1,?2)")?
+            defer finalize(move once)
+            bind(once,1,h)?;bind(once,2,verified.evidence[0].logical_path)?;done(once)?
+        }
+        if verified.verify_prior && conversation_fp(db,h,provider,source)?!=verified.prior_fingerprint {fail .Write}
+        guard_composite_transition(db,h,provider,source,row.conversation.source_path,verified.merged_sqlite)?
+        let update=upsert_inner(db,h,row.fingerprint,row.conversation)?
+        if update.changed {put_details(db,update.id,row.details)?;n+=1}
+        record_migration_receipts_inner(db,h,provider,source,row.fingerprint,verified.evidence)?
+    }
+    let st=prepare(db,"INSERT INTO receipt_cursors VALUES(?1,?2,?3,?4,?5) ON CONFLICT(host) DO UPDATE SET log_path=excluded.log_path,byte_offset=excluded.byte_offset,prefix_digest=excluded.prefix_digest,last_seq=excluded.last_seq")?
+    defer finalize(move st)
+    bind(st,1,h)?;bind(st,2,new.log_path)?;num(st,3,new.offset)?;bind(st,4,new.prefix_digest)?;num(st,5,new.last_seq)?;done(st)?
+    if complete && binding.is_some() {
+        let finish=prepare(db,"UPDATE receipt_file_plans SET complete=1 WHERE host=?1")?
+        defer finalize(move finish)
+        bind(finish,1,h)?;done(finish)?
+    }
+    exec(db,"COMMIT")?
+    n
+}
+
+pub fn file_plan_binding(db:Db,h:str)->Option<str> needs {Sqlite} fails {DbError} {
+    if !table_known(db,"receipt_file_plans")?{return .None}
+    let st=prepare(db,"SELECT binding FROM receipt_file_plans WHERE host=?1")?
+    defer finalize(move st)
+    bind(st,1,h)?
+    if next(st)? {.Some(text(st,0)?)}else{.None}
+}
+fn bind_file_plan(db:Db,h:str,fresh:bool,binding:Option<str>)->() needs {Sqlite} fails {DbError} {
+    let current=file_plan_binding(db,h)?
+    let .Some(pinned)=binding else {if current.is_some(){fail .Write};return}
+    if current.is_some(){if current!=binding||fresh{fail .Write};return}
+    if !fresh{fail .Write}
+    let occupied=prepare(db,"SELECT 1 FROM conversations WHERE host=?1 LIMIT 1")?
+    defer finalize(move occupied)
+    bind(occupied,1,h)?
+    if next(occupied)?{fail .Write}
+    exec(db,"CREATE TABLE IF NOT EXISTS receipt_file_plans(host TEXT PRIMARY KEY,binding TEXT NOT NULL,complete INTEGER NOT NULL CHECK(complete IN(0,1)));CREATE TABLE IF NOT EXISTS receipt_file_plan_seen(host TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(host,path)) WITHOUT ROWID")?
+    let pin=prepare(db,"INSERT INTO receipt_file_plans VALUES(?1,?2,0)")?
+    defer finalize(move pin)
+    bind(pin,1,h)?;bind(pin,2,pinned)?;done(pin)?
+}
+
+pub fn frozen_file_plan_complete(db:Db,h:str)->Option<bool> needs {Sqlite} fails {DbError} {
+    if !table_known(db,"receipt_file_plans")?{return .None}
+    let st=prepare(db,"SELECT complete FROM receipt_file_plans WHERE host=?1")?
+    defer finalize(move st)
+    bind(st,1,h)?
+    if next(st)? {.Some(Sqlite.read_int(st.raw,0)==1i64)}else{.None}
+}

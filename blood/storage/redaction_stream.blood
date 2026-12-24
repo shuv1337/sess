@@ -1,0 +1,117 @@
+namespace sess.storage
+
+// Table schemas come from code, never from arbitrary input sqlite_schema.
+const RECEIPT_SCHEMA:str="CREATE TABLE IF NOT EXISTS migration_source_receipts(conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,fingerprint TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT NOT NULL,blake3 TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('file','sqlite')),PRIMARY KEY(conversation,path)) WITHOUT ROWID;"
+const PLAN_SCHEMA:str="CREATE TABLE IF NOT EXISTS receipt_file_plans(host TEXT PRIMARY KEY,binding TEXT NOT NULL,complete INTEGER NOT NULL CHECK(complete IN(0,1)));CREATE TABLE IF NOT EXISTS receipt_file_plan_seen(host TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(host,path)) WITHOUT ROWID;"
+fn streamed_tables()->Vec<str> {
+    ["conversations","messages","usage_events","source_lineage","provider_links","usage_facts","source_registry",
+     "native_settings","receipt_cursors","migration_source_receipts","receipt_file_plans","receipt_file_plan_seen",
+     "legacy_v7_conversations","legacy_v7_messages","legacy_v7_usage","legacy_v7_digests",
+     "legacy_v7_links","legacy_v7_scan","legacy_v7_cursors","legacy_v7_meta","legacy_v7_sequences","legacy_v7_claim_proof"]
+}
+fn is_derived(name:str)->bool {
+    name=="minilm_embeddings"||name=="stock_lexical_docs"||name=="stock_lexical_meta"||
+    name=="stock_lexical_packed"||name=="stock_lexical_terms"||name=="search_rows"||name=="search_titles"||
+    name=="search_rows_data"||name=="search_rows_idx"||name=="search_rows_docsize"||name=="search_rows_config"||
+    name=="search_titles_data"||name=="search_titles_idx"||name=="search_titles_docsize"||name=="search_titles_config"
+}
+fn validate_stream_layout(db:Db)->() needs {Sqlite} fails {DbError} {
+    let known=streamed_tables()
+    let rows=prepare(db,"SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")?
+    defer finalize(move rows)
+    while next(rows)? {
+        let name=text(rows,0)?
+        if !known.contains(name) && !is_derived(name){fail .Version}
+    }
+}
+fn stream_columns(db:Db,table:str)->Vec<str> needs {Sqlite} fails {DbError} {
+    let fields=prepare(db,"SELECT name FROM pragma_table_xinfo(?1) ORDER BY cid")?
+    defer finalize(move fields)
+    bind(fields,1,table)?
+    let out=Vec.new<str>()
+    while next(fields)? {
+        if out.len()>=64u64{fail .Shape}
+        out.push(text(fields,0)?)
+    }
+    move out
+}
+fn streamed_sensitive(table:str,col:str)->bool {
+    (table=="conversations"&&col=="title")||(table=="messages"&&col=="content")||
+    ((table=="usage_facts"||table=="legacy_v7_usage")&&(col=="task"||col=="billing_base_url"))||
+    (table=="legacy_v7_conversations"&&col=="title")
+}
+struct CopyBudget {rows:u64,text_bytes:u64}
+fn stream_sanitized_table(source:Db,target:Db,table:str,red:sess.redaction.Redactor,mut budget:CopyBudget)->()
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    if !table_known(source,table)?{return}
+    let a=stream_columns(source,table)?
+    let b=stream_columns(target,table)?
+    if a.len()==0u64||a.len()!=b.len(){fail .Version}
+    let values=""
+    for i in 0u64..a.len(){
+        if a[i]!=b[i]{fail .Version}
+        let separator=if i==0u64 {""}else{","}
+        values="$values$separator?"
+    }
+    let rows=prepare(source,"SELECT * FROM $table")?
+    defer finalize(move rows)
+    let put=prepare(target,"INSERT INTO $table VALUES($values)")?
+    defer finalize(move put)
+    while next(rows)? {
+        budget.rows+=1u64
+        if budget.rows>10000000u64{fail .Shape}
+        for i in 0u64..a.len() {
+            let col=i.to_i32();let parameter=col+1i32
+            match Sqlite.col_type(rows.raw,col) {
+                1=>num(put,parameter,Sqlite.read_int(rows.raw,col))?,
+                2=>{if Sqlite.bind_money(put.raw,parameter,Sqlite.read_money(rows.raw,col))!=0 {fail .Write}},
+                3=>{
+                    let datum=text(rows,col)?
+                    budget.text_bytes+=datum.len()
+                    if budget.text_bytes>17179869184u64 {fail .Shape}
+                    let staged=if streamed_sensitive(table,a[i]){
+                        let safe=sess.redaction.scrub(red,datum) catch {_=>fail .Shape}
+                        safe.text.clone()
+                    }else{datum.clone()}
+                    bind(put,parameter,staged)?
+                },
+                5=>{if Sqlite.bind_null(put.raw,parameter)!=0{fail .Write}},
+                _=>fail .Version,
+            }
+        }
+        done(put)?;stock_reset(put)?
+    }
+}
+pub fn redaction_stream_detached(source:Db,red:sess.redaction.Redactor,destination:Db)->StoredRedactionReport
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    validate_stream_layout(source)?
+    let report=redaction_audit(source,red)?
+    let source_format=prepare(source,"PRAGMA user_version")?
+    defer finalize(move source_format)
+    if !next(source_format)?{fail .Version}
+    if Sqlite.read_int(source_format.raw,0)==4i64{initialize_packed_empty(destination)?}
+    // Only redacted rows ever enter the private candidate file. SQLite's cache
+    // is bounded; large temporary structures stay in the exclusive directory.
+    exec(destination,"PRAGMA cache_size=-32768;PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;PRAGMA secure_delete=ON;BEGIN IMMEDIATE;")?
+    errdefer {let _:Option<()>=try exec(destination,"ROLLBACK")}
+    exec(destination,USAGE_FACTS)?
+    exec(destination,REGISTRY_TABLES)?
+    exec(destination,RECEIPT_SCHEMA)?
+    exec(destination,PLAN_SCHEMA)?
+    if table_known(source,"legacy_v7_conversations")?{exec(destination,LEGACY_ENVELOPE)?;exec(destination,LEGACY_PROOF_TABLE)?}
+    let budget=CopyBudget{rows:0,text_bytes:0}
+    for table in streamed_tables() {stream_sanitized_table(source,destination,table,red,mut budget)?}
+    // Config is retained, but don't permit production or unattended refresh
+    // just because historical settings were preserved in a detached copy.
+    set_native(destination,"auto_refresh","off")?
+    exec(destination,"COMMIT")?
+    let _=rebuild_stock_lexical(destination)?
+    if redaction_audit(destination,red)?.changed!=0u64{fail .Shape}
+    let fk=prepare(destination,"PRAGMA foreign_key_check")?
+    defer finalize(move fk)
+    if next(fk)?{fail .Version}
+    let integrity=prepare(destination,"PRAGMA integrity_check")?
+    defer finalize(move integrity)
+    if !next(integrity)?||text(integrity,0)?!="ok"||next(integrity)?{fail .Write}
+    report
+}

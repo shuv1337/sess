@@ -1,0 +1,7 @@
+Package {
+ name:"sess.recall_stock_fixture"
+ caps:[.Clock,.Fs,.Process,.Random,.Stdio,.Env]
+ deps:[Dep{name:"sess.recall_route_cli",caps:[.Clock,.Fs,.Process,.Random,.Stdio,.Env],allow_ffi:true}]
+ ffi:.Some{value:Ffi{symbols:[]}}
+ entry:"sess.recall_stock_fixture.main"
+}

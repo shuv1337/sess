@@ -1,0 +1,72 @@
+// Synthetic fixture entry; copied into a standalone detached scratch package only.
+// The production workspace and primary executable never include this file.
+namespace sess.receipt_classifier_fixture
+
+@derive(std.Json)
+struct ProbeRoute {path:str,provider:Option<str>,sha256:Option<str>,cached_sha256:Option<str>}
+@derive(std.Json)
+struct ProbeReport {inventory:Vec<sess.discovery.Source>,direct:Vec<ProbeRoute>}
+pub fn main()->u8 {
+    provide {std.sys.Host,std.os.Libc} {
+        let args=std.os.args()
+        if args.len()<3u64 {return 2u8}
+        let root=sess.discovery.open_root(args[0]) catch {_=>return 3u8}
+        defer std.os.DirFd.close_quiet(move root)
+        let registry=sess.discovery.checked_receipt_file_routes(root,args[1]) catch {_=>return 4u8}
+        let inventory=sess.discovery.archive_inventory(root,args[1]) catch {_=>return 5u8}
+        let view=sess.discovery.exact_name_view()
+        if args[2]=="--invalidate"||args[2]=="--invalidate-after" {
+            if args.len()!=4u64||args[1]!="fixture"||!args[0].contains("/sess-classifier-matrix-"){return 7u8}
+            let before=sess.discovery.read_source_exact_view(root,args[3],1048576u64,mut view) catch {_=>return 8u8}
+            let home=if args[2]=="--invalidate-after"{
+                sess.discovery.open_root("${args[0]}/home/.codex/sessions/Year/Month") catch {_=>return 9u8}
+            }else{root.borrow_dir().open_dir_at_nofollow("home") catch {_=>return 9u8}}
+            defer std.os.DirFd.close_quiet(move home)
+            let marker=home.borrow_dir().open_at_bytes(b"probe-mutation-marker",std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow(),384u32) catch {_=>return 10u8}
+            std.os.close_quiet(move marker)
+            let invalidated=try {if args[2]=="--invalidate-after"{sess.discovery.validate_exact_name_view(root,view)?}else{let _=sess.discovery.read_source_exact_view(root,args[3],1048576u64,mut view)?};false} catch {sess.discovery.DiscoveryError.Changed=>true,_=>false}
+            let _=home.borrow_dir().unlink_at("probe-mutation-marker",0i32) catch {_=>return 11u8}
+            if !invalidated{return 12u8}
+            let response="{\"cache_invalidated\":true,\"before_sha256\":\"${std.enc.hex_32(std.crypto.sha256(before.view_of()))}\"}"
+            std.sys.Stdio.write_out(std.bytes.of_str(response)) catch {_=>return 13u8}
+            return 0u8
+        }
+        if args[2]=="--root-replacement" {
+            if args.len()!=4u64||args[1]!="fixture"||!args[0].contains("/sess-classifier-matrix-"){return 14u8}
+            let before=sess.discovery.read_source_exact_view(root,args[3],1048576u64,mut view) catch {_=>return 15u8}
+            sess.discovery.validate_held_root(root,args[0]) catch {_=>return 16u8}
+            // The Python fixture renames the held synthetic archive and puts a
+            // separate directory at its path only after observing this marker.
+            std.sys.Stdio.write_out(b"ready\n") catch {_=>return 17u8}
+            let signal=std.bytes.Bytes.new()
+            let n=std.sys.Stdio.read_in_max(mut signal,1u64) catch {_=>return 18u8}
+            if n!=1u64||signal.view_of()[0]!=120u8{return 19u8}
+            let refused=try {sess.discovery.validate_held_root(root,args[0])?;false} catch {sess.discovery.DiscoveryError.Changed=>true,_=>false}
+            if !refused{return 20u8}
+            // Confirm the old descriptor is still readable at its original
+            // source; only the visible root pathname identity has changed.
+            let after=sess.discovery.read_source(root,args[3],1048576u64) catch {_=>return 21u8}
+            let before_hash=std.enc.hex_32(std.crypto.sha256(before.view_of()))
+            if std.enc.hex_32(std.crypto.sha256(after.view_of()))!=before_hash{return 22u8}
+            let response="{\"root_replacement_refused\":true,\"held_sha256\":\"$before_hash\"}"
+            std.sys.Stdio.write_out(std.bytes.of_str(response)) catch {_=>return 23u8}
+            return 0u8
+        }
+        let direct=Vec.new<ProbeRoute>()
+        for path in args[2..] {
+            let provider=sess.discovery.classify_receipt_file(registry,path)
+            let sha256:Option<str>=if provider.is_some() {
+                let raw:Option<std.bytes.Bytes>=try {.Some(sess.discovery.read_source_exact(root,path,1048576u64)?)} catch {_=>.None}
+                if raw is .Some(bytes) {.Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))}else{.None}
+            }else{.None}
+            let cached_sha256:Option<str>=if provider.is_some() {
+                let raw:Option<std.bytes.Bytes>=try {.Some(sess.discovery.read_source_exact_view(root,path,1048576u64,mut view)?)} catch {_=>.None}
+                if raw is .Some(bytes) {.Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))}else{.None}
+            }else{.None}
+            direct.push(ProbeRoute{path:path.clone(),provider,sha256,cached_sha256})
+        }
+        let report=ProbeReport{inventory:move inventory,direct:move direct}
+        std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(report))) catch {_=>return 6u8}
+        0u8
+    }
+}

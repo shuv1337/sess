@@ -1,0 +1,546 @@
+namespace sess.storage
+const FIELD_NORMS:[u32;256]=[
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    42,
+    44,
+    46,
+    48,
+    50,
+    52,
+    54,
+    56,
+    60,
+    64,
+    68,
+    72,
+    76,
+    80,
+    84,
+    88,
+    96,
+    104,
+    112,
+    120,
+    128,
+    136,
+    144,
+    152,
+    168,
+    184,
+    200,
+    216,
+    232,
+    248,
+    264,
+    280,
+    312,
+    344,
+    376,
+    408,
+    440,
+    472,
+    504,
+    536,
+    600,
+    664,
+    728,
+    792,
+    856,
+    920,
+    984,
+    1_048,
+    1_176,
+    1_304,
+    1_432,
+    1_560,
+    1_688,
+    1_816,
+    1_944,
+    2_072,
+    2_328,
+    2_584,
+    2_840,
+    3_096,
+    3_352,
+    3_608,
+    3_864,
+    4_120,
+    4_632,
+    5_144,
+    5_656,
+    6_168,
+    6_680,
+    7_192,
+    7_704,
+    8_216,
+    9_240,
+    10_264,
+    11_288,
+    12_312,
+    13_336,
+    14_360,
+    15_384,
+    16_408,
+    18_456,
+    20_504,
+    22_552,
+    24_600,
+    26_648,
+    28_696,
+    30_744,
+    32_792,
+    36_888,
+    40_984,
+    45_080,
+    49_176,
+    53_272,
+    57_368,
+    61_464,
+    65_560,
+    73_752,
+    81_944,
+    90_136,
+    98_328,
+    106_520,
+    114_712,
+    122_904,
+    131_096,
+    147_480,
+    163_864,
+    180_248,
+    196_632,
+    213_016,
+    229_400,
+    245_784,
+    262_168,
+    294_936,
+    327_704,
+    360_472,
+    393_240,
+    426_008,
+    458_776,
+    491_544,
+    524_312,
+    589_848,
+    655_384,
+    720_920,
+    786_456,
+    851_992,
+    917_528,
+    983_064,
+    1_048_600,
+    1_179_672,
+    1_310_744,
+    1_441_816,
+    1_572_888,
+    1_703_960,
+    1_835_032,
+    1_966_104,
+    2_097_176,
+    2_359_320,
+    2_621_464,
+    2_883_608,
+    3_145_752,
+    3_407_896,
+    3_670_040,
+    3_932_184,
+    4_194_328,
+    4_718_616,
+    5_242_904,
+    5_767_192,
+    6_291_480,
+    6_815_768,
+    7_340_056,
+    7_864_344,
+    8_388_632,
+    9_437_208,
+    10_485_784,
+    11_534_360,
+    12_582_936,
+    13_631_512,
+    14_680_088,
+    15_728_664,
+    16_777_240,
+    18_874_392,
+    20_971_544,
+    23_068_696,
+    25_165_848,
+    27_263_000,
+    29_360_152,
+    31_457_304,
+    33_554_456,
+    37_748_760,
+    41_943_064,
+    46_137_368,
+    50_331_672,
+    54_525_976,
+    58_720_280,
+    62_914_584,
+    67_108_888,
+    75_497_496,
+    83_886_104,
+    92_274_712,
+    100_663_320,
+    109_051_928,
+    117_440_536,
+    125_829_144,
+    134_217_752,
+    150_994_968,
+    167_772_184,
+    184_549_400,
+    201_326_616,
+    218_103_832,
+    234_881_048,
+    251_658_264,
+    268_435_480,
+    301_989_912,
+    335_544_344,
+    369_098_776,
+    402_653_208,
+    436_207_640,
+    469_762_072,
+    503_316_504,
+    536_870_936,
+    603_979_800,
+    671_088_664,
+    738_197_528,
+    805_306_392,
+    872_415_256,
+    939_524_120,
+    1_006_632_984,
+    1_073_741_848,
+    1_207_959_576,
+    1_342_177_304,
+    1_476_395_032,
+    1_610_612_760,
+    1_744_830_488,
+    1_879_048_216,
+    2_013_265_944,
+]
+
+@derive(std.Json)
+pub struct StockLexicalHit {
+    pub conversation_id:i64,pub agent:str,pub title:str,pub workspace:str,pub host:str,
+    pub source_path:str,pub started_at:i64,pub preview:str,pub score:f32,
+}
+@derive(std.Json)
+pub struct StockLexicalResults {pub hits:Vec<StockLexicalHit>,pub total_hits:i64}
+
+fn norm_len(n:i64)->f32 {
+    if n<=40 {return n.to_f32()}
+    let lo=40u64;let hi=256u64
+    while hi-lo>1 {
+        let mid=(lo+hi)/2
+        if FIELD_NORMS[mid].to_i64()<=n {lo=mid} else {hi=mid}
+    }
+    FIELD_NORMS[lo].to_f32()
+}
+fn stock_idf(n:i64,df:i64)->f32 {
+    let total=n.to_f32();let freq=df.to_f32()
+    std.f32.ln(1.0f32+((total-freq)+0.5f32)/(freq+0.5f32))
+}
+fn stock_bm25(idf:f32,len:i64,avg:f32,freq:i64)->f32 {
+    if freq<=0 || avg<=0.0f32 {return 0.0f32}
+    let tf=freq.to_f32()
+    let length_bias=1.2f32*(0.25f32+0.75f32*norm_len(len)/avg)
+    (idf*2.2f32)*(tf/(tf+length_bias))
+}
+fn stock_recency(timestamp:i64,now:i64)->f32 {
+    if timestamp>=now {return 1.0f32}
+    let days=std.i64.saturating_sub(now,timestamp)/86400000i64
+    if days>365 {return 0.0f32}
+    1.0f32-days.to_f32()/365.0f32
+}
+fn stock_blend(bm:f32,time:f32,rank:Ranking)->f32 {
+    match rank {
+        .Recent=>bm*0.3f32+time*0.7f32,.Balanced=>bm*0.5f32+time*0.5f32,
+        .Relevance=>bm*0.8f32+time*0.2f32,.Newest=>time,.Oldest=>-time,
+    }
+}
+fn field_terms(s:Stmt,term:str,field:i64) needs {Sqlite} fails {DbError} {
+    stock_reset(s)?
+    bind(s,1,term)?;num(s,2,field)?
+}
+struct TermImpact {doc:i64,count:i64,norm:i64}
+fn term_freq(sel:Stmt,field:i64,term:str,n:i64,avg:f32,mut scores:Map<i64,f32>)
+    needs {Sqlite} fails {DbError} {
+    field_terms(sel,term,field)?
+    let hits=Vec.new<TermImpact>()
+    while stock_step(sel)? {
+        hits.push(TermImpact{doc:Sqlite.read_int(sel.raw,0),count:Sqlite.read_int(sel.raw,1),norm:Sqlite.read_int(sel.raw,2)})
+    }
+    let w=stock_idf(n,hits.len().to_i64())
+    for hit in hits {
+        let saved:Option<f32>=try scores.get(hit.doc)
+        let impact=stock_bm25(w,hit.norm,avg,hit.count)
+        scores.insert(hit.doc,(saved??0.0f32)+impact)
+    }
+}
+struct Occurrence {doc:i64,pos:i64,len:i64}
+fn positional_hits(sel:Stmt,term:str,field:i64,packed:bool)->Vec<Occurrence> needs {Sqlite} fails {DbError} {
+    field_terms(sel,term,field)?
+    let out=Vec.new<Occurrence>()
+    while stock_step(sel)? {
+        let doc=Sqlite.read_int(sel.raw,0)
+        if !packed {
+            if out.len()>=33554432 {fail .Shape}
+            out.push(Occurrence{doc,pos:Sqlite.read_int(sel.raw,1),len:Sqlite.read_int(sel.raw,2)})
+            continue
+        }
+        let freq=Sqlite.read_int(sel.raw,1)
+        let norm=Sqlite.read_int(sel.raw,2)
+        let n=Sqlite.read_len(sel.raw,3)
+        let blob=Sqlite.read_blob(sel.raw,3)
+        if freq<=0 || freq>16777216 || norm<freq || n<=0 || n>67108864 || n.to_i64()!=freq*4 || blob==0 {fail .Shape}
+        let bytes=std.bytes.Bytes.zeroed(n.to_u64())
+        let _=Sqlite.copy(mut bytes.slice_mut(0,n.to_u64()),blob,n.to_u64())
+        let seq=bytes.view_of()
+        let last=0i64
+        for j in 0u64..freq.to_u64() {
+            let k=j*4
+            let pos=(seq[k].to_u32() | (seq[k+1].to_u32()<<8u32) | (seq[k+2].to_u32()<<16u32) | (seq[k+3].to_u32()<<24u32)).to_i64()
+            if (j>0&&pos<=last) || out.len()>=33554432 {fail .Shape}
+            out.push(Occurrence{doc,pos,len:norm})
+            last=pos
+        }
+    }
+    out
+}
+fn phrase_doc_freq(rows:[Occurrence])->i64 {
+    let n=0i64;let previous=0i64
+    for o in rows {if o.doc!=previous {n+=1;previous=o.doc}}
+    n
+}
+fn phrase_freq(db:Db,field:i64,phrase:[str],n:i64,avg:f32,mut scores:Map<i64,f32>,packed:bool)
+    needs {Sqlite} fails {DbError} {
+    if phrase.len<2 {return}
+    let sel=prepare(db,if packed {
+        "SELECT doc,freq,norm,positions FROM stock_lexical_packed WHERE term=?1 AND field=?2 ORDER BY doc"
+    }else{
+        "SELECT t.doc,t.pos,CASE WHEN t.field=0 THEN d.title_tokens ELSE d.body_tokens END FROM stock_lexical_terms t JOIN stock_lexical_docs d ON d.doc=t.doc WHERE t.term=?1 AND t.field=?2 ORDER BY t.doc,t.pos"
+    })?
+    defer finalize(move sel)
+    let starts=positional_hits(sel,phrase[0],field,packed)?
+    let idf=stock_idf(n,phrase_doc_freq(starts))
+    for j in 1u64..phrase.len {
+        let next=positional_hits(sel,phrase[j],field,packed)?
+        idf+=stock_idf(n,phrase_doc_freq(next))
+        // Both SQL layouts yield lexicographically ordered (doc,pos)
+        // postings; packed blobs also validate increasing positions.
+        // Survivors preserve that order. Advancing a single cursor joins
+        // each phrase term in linear time without a formatted-key map.
+        let qualified=Vec.new<Occurrence>()
+        let at=0u64
+        for o in move starts {
+            let p=o.pos+j.to_i64()
+            while at<next.len() && (next[at].doc<o.doc || (next[at].doc==o.doc && next[at].pos<p)) {at+=1}
+            if at<next.len() && next[at].doc==o.doc && next[at].pos==p {qualified.push(move o)}
+        }
+        starts=move qualified
+        if starts.len()==0 {return}
+    }
+    let doc=0i64;let hits=0i64;let length=0i64
+    for s in starts {
+        if doc!=s.doc {
+            if hits>0 {
+                let prev:Option<f32>=try scores.get(doc)
+                scores.insert(doc,(prev??0.0f32)+stock_bm25(idf,length,avg,hits))
+            }
+            doc=s.doc;hits=0;length=s.len
+        }
+        hits+=1
+    }
+    if hits>0 {
+        let prev:Option<f32>=try scores.get(doc)
+        scores.insert(doc,(prev??0.0f32)+stock_bm25(idf,length,avg,hits))
+    }
+}
+@derive(Copy)
+struct ScoreRow {id:i64,time:i64,score:f32}
+fn score_order(a:ScoreRow,b:ScoreRow,dates:bool,old:bool)->std.Ordering {
+    if dates&&a.time!=b.time {
+        if (a.time<b.time)==old {.Less}else{.Greater}
+    } else if !dates&&a.score!=b.score {if a.score>b.score {.Less}else{.Greater}}
+    else if a.id<b.id {.Less}
+    else if a.id>b.id {.Greater}else{.Equal}
+}
+// Max-heap of retained results: root is the last result on the requested
+// page boundary, so each noncompetitive dense hit is discarded in O(1).
+fn rank_offer(mut heap:Vec<ScoreRow>,row:ScoreRow,cap:u64,dates:bool,old:bool) {
+    if cap==0 {return}
+    if heap.len()<cap {
+        heap.push(row)
+        let i=heap.len()-1
+        while i>0 {
+            let parent=(i-1)/2
+            if score_order(heap[i],heap[parent],dates,old)!=.Greater {break}
+            let lower=heap[parent]
+            heap[parent]=heap[i]
+            heap[i]=lower
+            i=parent
+        }
+        return
+    }
+    if score_order(row,heap[0],dates,old)!=.Less {return}
+    heap[0]=row
+    let i=0u64
+    loop {
+        let left=i*2+1
+        if left>=heap.len() {break}
+        let right=left+1
+        let worse=if right<heap.len() && score_order(heap[right],heap[left],dates,old)==.Greater {right}else{left}
+        if score_order(heap[worse],heap[i],dates,old)!=.Greater {break}
+        let lower=heap[i]
+        heap[i]=heap[worse]
+        heap[worse]=lower
+        i=worse
+    }
+}
+fn stock_filter_boost(db:Db,n:i64,f:Filter)->f32 needs {Sqlite} fails {DbError} {
+    let total=0.0f32
+    let keys:[Option<str>;2]=[f.host.clone(),f.agent.clone()]
+    let columns=["host","agent"]
+    for i in 0u64..2u64 {
+        if keys[i] is .Some(k) {
+            let c=columns[i]
+            let st=prepare(db,"SELECT count(*) FROM conversations WHERE $c=?1")?
+            defer finalize(move st)
+            bind(st,1,k)?
+            if !stock_step(st)? {fail .Read}
+            total+=stock_idf(n,Sqlite.read_int(st.raw,0))
+        }
+    }
+    total
+}
+fn stock_match_filter(sql:Stmt,f:Filter) needs {Sqlite} fails {DbError} {
+    bind_opt(sql,1,f.host)?;bind_opt(sql,2,f.agent)?;bind_opt(sql,3,f.workspace)?;num(sql,4,f.since)?;num(sql,5,f.until)?
+}
+
+/// Tantivy-style BM25 over a fresh immutable lexical snapshot. Stable ties
+/// use native ingestion ID; stock ties across old segments cannot be rebuilt
+/// from a detached SQLite index without historical segment identities.
+pub fn query_stock_lexical(db:Db,f:Filter,rank:Ranking,now:i64)->StockLexicalResults
+    needs {Sqlite} fails {DbError} {
+    if f.limit<0 || f.limit>1000 || f.offset<0 || f.offset>10000000 || f.since>f.until {fail .Query}
+    let read=prepare(db,"SELECT total,title_tokens,body_tokens,revision FROM stock_lexical_meta WHERE id=1 AND revision IN(1,2) AND dirty=0")?
+    defer finalize(move read)
+    if !stock_step(read)? {fail .Version}
+    let n=Sqlite.read_int(read.raw,0)
+    if n<0 {fail .Shape}
+    let packed=Sqlite.read_int(read.raw,3)==2
+    let title_avg=Sqlite.read_int(read.raw,1).to_f32()/n.to_f32()
+    let body_avg=Sqlite.read_int(read.raw,2).to_f32()/n.to_f32()
+    let terms=tantivy_query_terms(f.query)?
+    let scores=Map.new<i64,f32>()
+    let tf=prepare(db,if packed {
+        "SELECT doc,freq,norm FROM stock_lexical_packed WHERE term=?1 AND field=?2"
+    }else{
+        "WITH hits AS (SELECT doc,count(*) AS frequency FROM stock_lexical_terms WHERE term=?1 AND field=?2 GROUP BY doc) SELECT h.doc,h.frequency,CASE WHEN ?2=0 THEN d.title_tokens ELSE d.body_tokens END FROM hits h JOIN stock_lexical_docs d ON d.doc=h.doc"
+    })?
+    defer finalize(move tf)
+    for field in 0i64..2i64 {
+        let each=Map.new<i64,f32>()
+        for term in terms {
+            let avg=if field==0 {title_avg}else{body_avg}
+            term_freq(tf,field,term.literal,n,avg,mut each)?
+            phrase_freq(db,field,term.phrase,n,avg,mut each,packed)?
+        }
+        for (id,score) in each.entries() {
+            let prev:Option<f32>=try scores.get(id)
+            scores.insert(id,(prev??0.0f32)+score)
+        }
+    }
+    let need_all=terms.len()==0
+    let scan=need_all||scores.len().to_i64()>n/4
+    let filter_boost=stock_filter_boost(db,n,f)?
+    let select=prepare(db,if scan {
+        "SELECT c.id,c.started FROM conversations c JOIN stock_lexical_docs d ON d.doc=c.id WHERE (?1 IS NULL OR c.host=?1) AND (?2 IS NULL OR c.agent=?2) AND ${workspace_sql("c.workspace","?3",false)} AND c.started BETWEEN ?4 AND ?5"
+    } else {
+        "SELECT c.id,c.started FROM conversations c WHERE (?1 IS NULL OR c.host=?1) AND (?2 IS NULL OR c.agent=?2) AND ${workspace_sql("c.workspace","?3",false)} AND c.started BETWEEN ?4 AND ?5 AND c.id=?6"
+    })?
+    defer finalize(move select)
+    let dates=rank==.Newest||rank==.Oldest||(need_all&&(rank==.Recent||rank==.Balanced))
+    let oldest=rank==.Oldest
+    let retained=Vec.new<ScoreRow>()
+    let total=0i64
+    let cap=if f.limit==0 {0u64}else{std.num.min(n.to_u64(),(f.offset+f.limit).to_u64())}
+    if scan {
+        stock_match_filter(select,f)?
+        let base=if f.host.is_some()||f.agent.is_some()||f.workspace.is_some() {filter_boost}else{1.0f32}
+        while stock_step(select)? {
+            let id=Sqlite.read_int(select.raw,0)
+            let time=Sqlite.read_int(select.raw,1)
+            let score:Option<f32>=try scores.get(id)
+            if need_all||score.is_some() {
+                total+=1
+                rank_offer(mut retained,ScoreRow{id,time,score:stock_blend(if need_all {base}else{(score??0.0f32)+filter_boost},stock_recency(time,now),rank)},cap,dates,oldest)
+            }
+        }
+    } else {
+        for (id,s) in scores.entries() {
+            stock_match_filter(select,f)?
+            num(select,6,id)?
+            if stock_step(select)? {
+                let time=Sqlite.read_int(select.raw,1)
+                total+=1
+                rank_offer(mut retained,ScoreRow{id,time,score:stock_blend(s+filter_boost,stock_recency(time,now),rank)},cap,dates,oldest)
+            }
+            stock_reset(select)?
+        }
+    }
+    retained.sort_by(|a,b|score_order(a,b,dates,oldest))
+    let page=Vec.new<StockLexicalHit>()
+    let hydrate=prepare(db,"SELECT c.agent,d.title,coalesce(c.workspace,''),c.host,c.path,d.preview FROM conversations c JOIN stock_lexical_docs d ON d.doc=c.id WHERE c.id=?1")?
+    defer finalize(move hydrate)
+    let i=f.offset
+    while i<retained.len().to_i64()&&page.len().to_i64()<f.limit {
+        let h=retained[i.to_u64()]
+        num(hydrate,1,h.id)?
+        if !stock_step(hydrate)? {fail .Read}
+        page.push(StockLexicalHit{conversation_id:h.id,agent:text(hydrate,0)?,title:text(hydrate,1)?,workspace:text(hydrate,2)?,
+            host:text(hydrate,3)?,source_path:text(hydrate,4)?,started_at:h.time,preview:text(hydrate,5)?,score:h.score})
+        stock_reset(hydrate)?
+        i+=1
+    }
+    StockLexicalResults{hits:move page,total_hits:total}
+}

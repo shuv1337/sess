@@ -1,0 +1,425 @@
+namespace sess.connectors;
+
+pub const PARSER_REVISION:str="blood-conversation-v2-usage-facts"
+const MAX_SOURCE:u64=67108864
+const MAX_LINE:u64=2097152
+const MAX_TEXT:u64=33554432
+const MAX_TURNS:u64=200000
+
+@derive(Copy,Eq)
+pub enum ParseError { UnknownProvider, SourceLimit, LineLimit, Malformed, Header, TextLimit, TurnLimit, Archive }
+
+struct Candidate {id:str,content:str,timestamp:i64}
+struct Draft {
+    source_id:str,cwd:Option<str>,project:Option<str>,title:Option<str>,
+    start:i64,end:i64,messages:Vec<sess.model.Message>,candidates:Vec<Candidate>,turn_assistant:Option<Candidate>,turn_start:u64,
+    total:u64, headed:bool,
+}
+fn draft()->Draft {
+    Draft{source_id:"",cwd:.None,project:.None,title:.None,start:0i64,end:0i64,messages:[],candidates:[],turn_assistant:.None,turn_start:0,total:0,headed:false}
+}
+pub fn normalize_provider(p:str)->Option<str> {
+    match p {
+        "claude"|"claude-code"|"claude_code"=>.Some("claude_code"),
+        "codex"=>.Some("codex"),
+        "pi"|"pi-agent"|"pi_agent"=>.Some("pi_agent"),
+        "omp"|"oh-my-pi"|"oh_my_pi"=>.Some("oh_my_pi"),
+        "prime"|"prime-agent"|"prime_agent"=>.Some("prime_agent"),
+        "factory"|"droid"=>.Some("factory"),
+        "cursor"=>.Some("cursor"),
+        "shuvlr"=>.Some("shuvlr"),
+        "s2"|"s2code"=>.Some("s2code"),
+        "opencode"=>.Some("opencode"),
+        "hermes"=>.Some("hermes"),
+        "antigravity"=>.Some("antigravity"),
+        _=>.None,
+    }
+}
+pub fn canonical_role(role:str)->Option<str> {
+    match role {
+        "user"|"human"=>.Some("user"),
+        "assistant"|"agent"|"bot"|"model"=>.Some("assistant"),
+        "developer"|"system"|"custom"=>.Some("system"),
+        "tool"|"toolResult"|"tool_result"|"function"=>.Some("tool"),
+        _=>.None,
+    }
+}
+fn field(n:std.json.DocNode,key:str)->str {
+    if n.get(key) is .Some(v) {v.as_str()??""} else {""}
+}
+fn choose(a:str,b:str)->str {if a=="" {b.clone()} else {a.clone()}}
+fn nonempty(s:str)->Option<str> {if std.text.trim(s)=="" {.None} else {.Some(s.clone())}}
+fn string_of(n:std.json.DocNode)->str {
+    if n.as_str() is .Some(s) {return s}
+    let b=std.bytes.Bytes.new()
+    b.push_bytes(n.raw_bytes())
+    b.into_str_lossy()
+}
+fn trim_bytes(b:[u8])->[u8] from {b} {
+    let from:u64=0
+    let to=b.len
+    while from<to && b[from]<=32u8 && b[from]!=0u8 {from+=1}
+    while to>from && b[to-1]<=32u8 && b[to-1]!=0u8 {to-=1}
+    b[from..to]
+}
+fn time_node(v:std.json.DocNode)->i64 {
+    if v.as_i64() is .Some(i) { return i }
+    let raw=v.as_str()??""
+    if raw=="" {return 0i64}
+    try {std.time.parse_rfc3339(raw)?.ns/1000000i64} catch {_=>0i64}
+}
+fn time_field(n:std.json.DocNode,key:str)->i64 {if n.get(key) is .Some(t) {time_node(t)} else {0i64}}
+fn touch(mut d:Draft,t:i64) {
+    if t==0i64 {return}
+    if d.start==0i64 || t<d.start {d.start=t}
+    if d.end==0i64 || t>d.end {d.end=t}
+}
+fn append_text(mut out:std.bytes.Bytes,s:str) {
+    if std.text.trim(s)=="" { return }
+    if out.len()!=0 {out.push_byte(10u8)}
+    out.push_str(s)
+}
+fn flatten_at(n:std.json.DocNode,depth:u64)->str {
+    if depth>=16 {return ""}
+    if n.as_str() is .Some(s) {return s}
+    let out=std.bytes.Bytes.new()
+    if n.kind()==.Array {
+        for i in 0..n.len() {
+            if n.at(i) is .Some(b) {
+                if b.as_str() is .Some(s) {append_text(mut out,s);continue}
+                let kind=field(b,"type")
+                if kind=="" || kind=="text" || kind=="input_text" || kind=="output_text" || kind=="reasoning" || kind=="thinking" {
+                    let text=choose(field(b,"text"),field(b,"thinking"))
+                    if text=="" && b.get("content") is .Some(raw) {append_text(mut out,flatten_at(raw,depth+1))}
+                    else {append_text(mut out,text)}
+                } else if kind=="tool_use" || kind=="toolCall" || kind=="tool-call" {
+                    append_text(mut out,"[Tool: ${choose(field(b,"name"),"unknown")}]")
+                } else if kind=="tool_result" {
+                    if b.get("content") is .Some(raw) {append_text(mut out,flatten_at(raw,depth+1))}
+                }
+            }
+        }
+    } else {
+        let text=field(n,"text")
+        if text!="" {append_text(mut out,text)}
+        else if n.get("content") is .Some(c) {append_text(mut out,flatten_at(c,depth+1))}
+        else if n.get("message") is .Some(c) {append_text(mut out,flatten_at(c,depth+1))}
+    }
+    out.into_str_lossy()
+}
+fn flatten(n:std.json.DocNode)->str {flatten_at(n,0)}
+fn content(n:std.json.DocNode)->str {
+    if n.get("content") is .Some(raw) {return flatten(raw)}
+    field(n,"text")
+}
+fn user_context(s:str)->bool {
+    let s=std.text.trim(s)
+    std.text.starts_with(s,"<environment_context>") || std.text.starts_with(s,"# AGENTS.md instructions for ")
+}
+fn append(mut d:Draft, id:str,role:str,text:str,t:i64,dedup:bool) fails {ParseError} {
+    if std.text.trim(text)=="" || role=="" {return}
+    if dedup && d.messages.len()!=0 {
+        let last=d.messages[d.messages.len()-1]
+        if last.role==role && last.content==text && (last.timestamp==t || last.timestamp==0i64 || t==0i64 ||
+              (last.timestamp>=-900000000000000000i64 && last.timestamp<=900000000000000000i64 &&
+              t>=-900000000000000000i64 && t<=900000000000000000i64 &&
+              last.timestamp-t<2000i64 && t-last.timestamp<2000i64)) {return}
+    }
+    if d.messages.len()>=MAX_TURNS {fail .TurnLimit}
+    if text.len()>MAX_TEXT-d.total {fail .TextLimit}
+    if d.title is .None && role=="user" {d.title=.Some(text.clone())}
+    d.total+=text.len()
+    touch(mut d,t)
+    let ordinal=d.messages.len()
+    d.messages.push(sess.model.Message{id:choose(id,"message:${ordinal}"),role:role.clone(),content:text.clone(),timestamp:t})
+}
+fn path_id(path:str)->str {
+    let leaf=try {std.text.rsplit_once(path,"/")?.after} catch {_=>path.clone()}
+    let ext=try {std.text.split_once(leaf,".")?.before} catch {_=>leaf.clone()}
+    if ext=="" {leaf} else {ext}
+}
+fn finalize(move d:Draft,p:str,path:str)->Option<sess.model.Conversation> {
+    if d.messages.len()==0 {return .None}
+    let source=choose(d.source_id,path_id(path))
+    let id="${p}:${source}"
+    .Some(sess.model.Conversation{
+       id,source_id:source,source_path:path.clone(),agent:p.clone(),project:move d.project,cwd:move d.cwd,
+       title:move d.title,started_at:d.start,ended_at:d.end,messages:move d.messages,
+    })
+}
+
+fn basic(mut d:Draft,n:std.json.DocNode,p:str) fails {ParseError} {
+    let typ=field(n,"type")
+    if p=="claude_code" {
+        if typ=="summary" || typ=="file-history-snapshot" || typ=="files-read" {return}
+        let .Some(m)=n.get("message") else {return}
+        if d.source_id=="" {d.source_id=field(n,"sessionId")}
+        if d.cwd is .None {d.cwd=nonempty(field(n,"cwd"))}
+        let role=canonical_role(choose(field(m,"role"),typ))??"user"
+        append(mut d,choose(field(m,"id"),field(n,"uuid")),role,content(m),time_field(n,"timestamp"),false)?
+        return
+    }
+    if p=="cursor" {
+        let role=canonical_role(field(n,"role"))??""
+        let .Some(m)=n.get("message") else {return}
+        if d.cwd is .None {d.cwd=nonempty(choose(field(n,"cwd"),field(m,"cwd")))}
+        append(mut d,field(n,"id"),role,content(m),0i64,false)?
+        return
+    }
+    if typ=="session" || typ=="session_start" {
+        let id=field(n,"id")
+        if id!="" {d.source_id=id}
+        d.cwd=nonempty(field(n,"cwd"))
+        d.project=nonempty(field(n,"project"))
+        touch(mut d,time_field(n,"timestamp"))
+    } else if typ=="message" {
+        let .Some(m)=n.get("message") else {return}
+        let role=canonical_role(field(m,"role"))??"user"
+        let outer=time_field(n,"timestamp")
+        append(mut d,choose(field(n,"id"),field(m,"id")),role,content(m),if outer!=0i64 {outer} else {time_field(m,"timestamp")},false)?
+    }
+}
+fn codex_flush(mut d:Draft) fails {ParseError} {
+    let user_seen=false
+    let assistant_seen=false
+    for i in d.turn_start..d.messages.len() {
+        let role=d.messages[i].role
+        if role=="user" {user_seen=true}
+        if role=="assistant" {assistant_seen=true}
+    }
+    let at=d.turn_start
+    let candidates=std.mem.replace<Vec<Candidate>>(mut d.candidates,[])
+    for c in candidates {
+        let r=if user_context(c.content) {"system"} else {"user"}
+        if user_seen && r=="user" {continue}
+        let found=false
+        for i in d.turn_start..d.messages.len() {if d.messages[i].content==c.content {found=true}}
+        if found {continue}
+        let end=d.messages.len()
+        append(mut d,c.id,r,c.content,c.timestamp,false)?
+        if d.messages.len()>end {
+            let msg=try {d.messages.pop()?} catch {_=>fail ParseError.Malformed}
+            try {d.messages.insert(at,move msg)?} catch {_=>fail ParseError.Malformed}
+            at+=1
+        }
+    }
+    if !assistant_seen && d.turn_assistant is .Some(c) {
+        append(mut d,c.id,"assistant",c.content,c.timestamp,false)?
+    }
+    d.turn_assistant=.None
+    d.turn_start=d.messages.len()
+}
+fn codex(mut d:Draft,n:std.json.DocNode, line:u64) fails {ParseError} {
+    let .Some(m)=n.get("payload") else {return}
+    let typ=field(n,"type")
+    let outer=time_field(n,"timestamp")
+    let t=if outer!=0i64 {outer} else {time_field(m,"timestamp")}
+    if typ=="session_meta" {
+        if d.source_id=="" {d.source_id=choose(field(m,"id"),field(m,"session_id"))}
+        if d.cwd is .None {d.cwd=nonempty(field(m,"cwd"))}
+        if d.title is .None {d.title=nonempty(field(m,"title"))}
+        touch(mut d,t)
+    } else if typ=="response_item" {
+        let subtype=field(m,"type")
+        if subtype!="" && subtype!="message" {return}
+        let s=content(m)
+        let role=canonical_role(field(m,"role"))??""
+        append(mut d,choose(field(m,"id"),"line:${line}"),if role=="user" && user_context(s) {"system"} else {role},s,t,true)?
+    } else if typ=="event_msg" {
+        let kind=field(m,"type")
+        let s=field(m,"message")
+        if kind=="user_message" {
+            append(mut d,"line:${line}",if user_context(s) {"system"} else {"user"},s,t,true)?
+        } else if kind=="agent_message" {
+            append(mut d,"line:${line}","assistant",s,t,true)?
+        } else if kind=="agent_reasoning" {
+            append(mut d,"line:${line}","assistant",field(m,"text"),t,false)?
+        } else if kind=="task_started" {
+            codex_flush(mut d)?
+        } else if kind=="item_completed" && m.get("item") is .Some(item) && field(item,"type")=="UserMessage" {
+            let id=field(item,"id")
+            let seen=false
+            if id!="" {for i in 0..d.candidates.len() {if d.candidates[i].id==id {seen=true}}}
+            if !seen && d.candidates.len()<1024 {
+                d.candidates.push(Candidate{id:choose(id,"line:${line}"),content:content(item),timestamp:t})
+            }
+        } else if kind=="task_complete" {
+            let last=field(m,"last_agent_message")
+            if last!="" {d.turn_assistant=.Some(Candidate{id:"line:${line}",content:last,timestamp:t})}
+            codex_flush(mut d)?
+        }
+    }
+}
+fn capped(s:str,cap:u64)->str {
+    if s.len()<=cap {return s.clone()}
+    let i=cap
+    while i>0 && (s.byte(i)&192u8)==128u8 {i-=1}
+    let b=std.bytes.of_str(s)
+    let out=std.bytes.Bytes.with_capacity(i+3)
+    out.push_bytes(b.view_of()[0..i])
+    out.push_str("…")
+    out.into_str_lossy()
+}
+fn slice_text(s:str,from:u64,to:u64)->str {
+    let raw=std.bytes.of_str(s)
+    let b=std.bytes.Bytes.with_capacity(to-from)
+    b.push_bytes(raw.view_of()[from..to])
+    b.into_str_lossy()
+}
+fn cap_prefix(s:str,cap:u64)->str {
+    if s.len()<=cap {return s.clone()}
+    let n=cap
+    while n>0 && s.byte(n)&192u8==128u8 {n-=1}
+    let last_break:u64=0
+    let last_space:u64=0
+    for i in 0..n {
+        if s.byte(i)==10u8 {last_break=i+1}
+        if s.byte(i)==32u8 || s.byte(i)==9u8 || s.byte(i)==13u8 {last_space=i+1}
+    }
+    slice_text(s,0,if last_break!=0 {last_break} else if last_space!=0 {last_space} else {n})
+}
+fn cap_tail(s:str,cap:u64)->str {
+    if s.len()<=cap {return s.clone()}
+    let n=s.len()-cap
+    while n<s.len() && s.byte(n)&192u8==128u8 {n+=1}
+    if n==0 || s.byte(n-1)==10u8 {return slice_text(s,n,s.len())}
+    let first_space:u64=0
+    for i in n..s.len() {
+        if s.byte(i)==10u8 {return slice_text(s,i+1,s.len())}
+        if first_space==0 && (s.byte(i)==32u8 || s.byte(i)==9u8 || s.byte(i)==13u8) {first_space=i+1}
+    }
+    slice_text(s,if first_space!=0 {first_space} else {n},s.len())
+}
+fn cap_head_tail(s:str,cap:u64)->str {
+    if s.len()<=cap*2 {s.clone()} else {"${cap_prefix(s,cap)}\n… output truncated …\n${cap_tail(s,cap)}"}
+}
+fn path_changes(n:std.json.DocNode)->str {
+    let files=Vec.new<str>()
+    let one=field(n,"fileName")
+    if one!="" {files.push(one)}
+    if n.get("changes") is .Some(a) && a.kind()==.Array {
+        for i in 0..a.len() {
+            if a.at(i) is .Some(p) {
+                let name=field(p,"path")
+                if name!="" {files.push(name)}
+            }
+        }
+    }
+    files.sort_by_key(|v| v.clone())
+    let out=std.bytes.Bytes.new()
+    let prev=""
+    for name in files {
+        if name!=prev {append_text(mut out,name);prev=name.clone()}
+    }
+    out.into_str_lossy()
+}
+fn render_field(m:std.json.DocNode,key:str)->str {
+    if m.get(key) is .Some(v) {string_of(v)} else {""}
+}
+fn s2(mut d:Draft,n:std.json.DocNode,line:u64) fails {ParseError} {
+    let typ=field(n,"recordType")
+    if !d.headed {
+        if line!=1 || typ!="header" || field(n,"schemaVersion")!="s2code-thread-export.v1" {fail .Header}
+        d.source_id=field(n,"threadId")
+        if std.text.trim(d.source_id)=="" {fail .Header}
+        d.title=nonempty(field(n,"title"))
+        d.cwd=nonempty(choose(field(n,"worktreePath"),field(n,"projectPath")))
+        d.project=nonempty(field(n,"projectPath"))
+        touch(mut d,time_field(n,"createdAt")); touch(mut d,time_field(n,"updatedAt"))
+        d.headed=true
+        return
+    }
+    if typ=="header" {fail .Header}
+    if typ=="message" {
+        append(mut d,choose(field(n,"messageId"),field(n,"id")),canonical_role(field(n,"role"))??"",field(n,"text"),time_field(n,"createdAt"),false)?
+    } else if typ=="turn_item" {
+        let .Some(item)=n.get("payload") else {return}
+        let kind=field(n,"type")
+        let data=match kind {
+            "command_execution"=>"command_execution\ncommand: ${render_field(item,"input")}\nexit_code: ${choose(render_field(item,"exitCode"),"unknown")}\noutput:\n${cap_head_tail(render_field(item,"output"),4096)}",
+            "dynamic_tool"=>"dynamic_tool\nname: ${choose(field(item,"toolName"),"unknown")}\narguments:\n${render_field(item,"input")}\nresult:\n${cap_prefix(render_field(item,"output"),4096)}",
+            "file_change"=>"file_change\npaths:\n${path_changes(item)}\nadditions: ${choose(render_field(item,"additions"),"0")}\ndeletions: ${choose(render_field(item,"deletions"),"0")}",
+            "reasoning"=>if field(item,"text")=="" {""}else{"reasoning\n${cap_prefix(field(item,"text"),8192)}"},
+            _=>"",
+        }
+        append(mut d,field(n,"id"),"tool",data,time_field(n,"updatedAt"),false)?
+    }
+}
+fn lines(provider:str,path:str,input:[u8])->Option<sess.model.Conversation> fails {ParseError} {
+    let d=draft()
+    let from:u64=0
+    let line:u64=0
+    while from<input.len {
+        let end=from
+        while end<input.len && input[end]!=10u8 {
+            if end-from>=MAX_LINE {fail .LineLimit}
+            end+=1
+        }
+        let b=trim_bytes(input[from..end])
+        from=end+1
+        line+=1
+        if b.len==0 {continue}
+        let parsed:Option<std.json.Doc>=try {.Some(std.json.Doc.parse_bytes_with(b,std.json.ParseOptions{max_depth:48})?)} catch {_=>.None}
+        let .Some(doc)=parsed else {
+            if provider=="codex" {continue}
+            fail .Malformed
+        }
+        let n=doc.root()
+        if provider=="codex" {codex(mut d,n,line)?}
+        else if provider=="s2code" {s2(mut d,n,line)?}
+        else {basic(mut d,n,provider)?}
+    }
+    if provider=="s2code" && !d.headed {fail .Header}
+    if provider=="codex" {codex_flush(mut d)?}
+    finalize(move d,provider,path)
+}
+
+fn object_export(provider:str,path:str,input:[u8])->Option<sess.model.Conversation> fails {ParseError} {
+    let document=try {std.json.Doc.parse_bytes_with(input,std.json.ParseOptions{max_depth:48})?} catch {_=>fail ParseError.Malformed}
+    let d=draft()
+    let n=document.root()
+    let meta=if n.get("session") is .Some(s) {s} else if n.get("info") is .Some(i) {i} else {n}
+    d.source_id=choose(field(meta,"id"),field(meta,"sessionId"))
+    d.cwd=nonempty(choose(field(meta,"cwd"),field(meta,"directory")))
+    d.project=nonempty(choose(field(meta,"project"),field(meta,"projectID")))
+    d.title=nonempty(field(meta,"title"))
+    touch(mut d,time_field(meta,"createdAt"));touch(mut d,time_field(meta,"updatedAt"))
+    let .Some(items)=if provider=="codex" {n.get("items")} else {n.get("messages")} else {return .None}
+    for idx in 0..items.len() {
+        if items.at(idx) is .Some(item) {
+            let m=if item.get("info") is .Some(i) {i} else {item}
+            let role=canonical_role(field(m,"role"))??""
+            let parts=if item.get("parts") is .Some(p) {flatten(p)} else {content(m)}
+            let raw=time_field(m,"timestamp")
+            let t=if provider=="codex" {
+                if m.get("timestamp") is .Some(stamp) && stamp.as_f64() is .Some(seconds) &&
+                  seconds>-9000000000000.0f64 && seconds<9000000000000.0f64 {
+                    (seconds*1000.0f64).to_i64()
+                } else {raw}
+            } else {raw}
+            append(mut d,field(m,"id"),role,parts,t,false)?
+        }
+    }
+    finalize(move d,provider,path)
+}
+
+pub fn parse_checked(provider:str,path:str,bytes:[u8])->Option<sess.model.Conversation> fails {ParseError} {
+    let .Some(p)=normalize_provider(provider) else {fail .UnknownProvider}
+    if bytes.len>MAX_SOURCE {fail .SourceLimit}
+    if bytes.len==0 {return .None}
+    // S2's input can be the stored native Zstandard archive or an already decoded stream.
+    if bytes.len>=4 && bytes[0]==40u8 && bytes[1]==181u8 && bytes[2]==47u8 && bytes[3]==253u8 {
+        if p!="s2code" && p!="codex" {fail .Archive}
+        let content=try {std.compress.zstd.decompress(bytes,MAX_SOURCE)?} catch {_=>fail ParseError.Archive}
+        return lines(p,path,content)?
+    }
+    if p=="opencode" || p=="hermes" || p=="antigravity" || (p=="codex" && std.text.ends_with(path,".json") && !std.text.ends_with(path,".jsonl")) {
+        object_export(p,path,bytes)?
+    } else {
+        lines(p,path,bytes)?
+    }
+}
+
+pub fn parse(provider:str,path:str,bytes:[u8])->Option<sess.model.Conversation> {
+    try {parse_checked(provider,path,bytes)?} catch {_=>.None}
+}

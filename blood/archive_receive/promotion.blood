@@ -1,0 +1,316 @@
+namespace sess.archive_receive
+
+const MAX_BODY:u64=16777216
+const REG:u16=32768u16
+const DIR:u16=16384u16
+const DIR_MODE:u32=448u32
+const FILE_MODE:u32=384u32
+const NOFOLLOW:u32=0u32
+
+shareable extern service PosixArchive {
+    fn mkdir_at(parent:i32,@ptr name:[u8],mode:u32)->i32 fails {std.os.Errno} = "mkdirat";
+    fn rename_at(src:i32,@ptr old:[u8],dst:i32,@ptr new:[u8])->i32 fails {std.os.Errno} = "renameat";
+    fn link_at(src:i32,@ptr old:[u8],dst:i32,@ptr new:[u8],flags:u32)->i32 fails {std.os.Errno} = "linkat";
+    fn unlink_at(parent:i32,@ptr name:[u8],flags:u32)->i32 fails {std.os.Errno} = "unlinkat";
+    fn symlink_at(@ptr target:[u8],parent:i32,@ptr leaf:[u8])->i32 fails {std.os.Errno} = "symlinkat";
+    fn truncate(fd:i32,size:i64)->i32 fails {std.os.Errno} = "ftruncate";
+}
+@derive(Copy,Eq)
+pub enum PromotionError { Invalid, Refused, Read, Write, Conflict, Interrupted }
+@derive(std.Json)
+pub struct Plan {
+    pub schema:str,pub tx:str,pub host:str,pub logical_path:str,pub sha256:str,pub bytes:u64,
+    pub old_sha:Option<str>,pub received_at:i64,
+}
+@derive(std.Json)
+pub struct ReceiveInput {pub tx:str,pub host:str,pub logical_path:str,pub sha256:str,pub received_at:i64}
+@derive(std.Json)
+pub struct PromotionReceipt {
+    pub schema:str,pub tx:str,pub host:str,pub logical_path:str,pub sha256:str,pub bytes:u64,
+    pub old_sha:Option<str>,pub old_physical:Option<str>,pub received_at:i64,
+}
+/// The receiver can stop with verified durable state before/after a commit.
+/// Only a fixture/admin controller supplies this cancellation check.
+pub service PromotionControl {fn checkpoint(point:u8)->bool;}
+
+fn checked(root:std.os.Fd)->() needs {sess.archive.ArchiveGuard} fails {PromotionError} {
+    if !sess.archive.ArchiveGuard.admit(root){fail .Refused}
+}
+fn paused(root:std.os.Fd,phase:u8)->() needs {sess.archive.ArchiveGuard,PromotionControl} fails {PromotionError} {
+    checked(root)?
+    if !PromotionControl.checkpoint(phase){fail .Interrupted}
+}
+fn name(s:str)->Vec<u8> fails {PromotionError} {
+    if s.is_empty()||s.len()>255||s=="."||s==".."||s.contains("/")||s.contains("\\"){fail .Invalid}
+    for b in std.bytes.of_str(s).view_of(){if b<32u8||b==127u8{fail .Invalid}}
+    let bytes:Vec<u8>=[]
+    for b in std.bytes.of_str(s).view_of(){bytes.push(b)}
+    bytes.push(0u8)
+    move bytes
+}
+fn raw(fd:std.os.Fd)->i32 {fd.borrow().raw_fd()}
+fn filetype(fd:std.os.Fd)->u16 needs {std.os.Libc} fails {PromotionError} {
+    let meta:Option<std.sys.CStat>=try fd.fstat()
+    std.sys.stat_mode(meta ?? {fail .Read})&61440u16
+}
+fn sync(fd:std.os.Fd)->() needs {std.os.Libc} fails {PromotionError} {
+    let flushed:Option<i32>=try std.os.Libc.fsync(raw(fd))
+    if flushed!=.Some(0i32){fail .Write}
+}
+fn open_regular(parent:std.os.Fd,path:str,flags:i32)->std.os.Fd needs {std.os.Libc} fails {PromotionError} {
+    let _=name(path)?
+    let opened:Option<std.os.Fd>=try std.os.openat(parent,path,flags|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow(),FILE_MODE)
+    let .Some(file)=move opened else {fail .Read}
+    errdefer std.os.close_quiet(move file)
+    if filetype(file)?!=REG {fail .Refused}
+    move file
+}
+fn open_dir(parent:std.os.Fd,path:str)->std.os.Fd needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    let component=name(path)?
+    let flags=std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow()
+    let first:Option<std.os.Fd>=try std.os.openat(parent,path,flags,0u32)
+    if move first is .Some(d) {
+        errdefer std.os.close_quiet(move d)
+        if filetype(d)?!=DIR {fail .Refused}
+        return move d
+    }
+    let made:Option<i32>=try PosixArchive.mkdir_at(raw(parent),component,DIR_MODE)
+    if made!=.Some(0i32){fail .Write}
+    sync(parent)?
+    let next:Option<std.os.Fd>=try std.os.openat(parent,path,flags,0u32)
+    let .Some(d)=move next else{fail .Write}
+    errdefer std.os.close_quiet(move d)
+    if filetype(d)?!=DIR {fail .Refused}
+    move d
+}
+fn make_parent(base:std.os.Fd,path:[str],start:u64)->std.os.Fd needs {std.os.Libc,PosixArchive} fails {PromotionError} {
+    if start>=path.len||start>=66 {fail .Invalid}
+    let d=open_dir(base,path[start])?
+    if start+1==path.len {return move d}
+    defer std.os.close_quiet(move d)
+    make_parent(d,path,start+1)?
+}
+fn lock_host(state:std.os.Fd,host:str)->std.os.Fd needs {std.os.Libc,std.sys.Fs,PosixArchive} fails {PromotionError} {
+    let dir=open_dir(state,"locks")?
+    defer std.os.close_quiet(move dir)
+    let f=open_regular(dir,"$host.lock",std.os.O_RDWR|std.os.O_CREAT)?
+    errdefer std.os.close_quiet(move f)
+    let locked:Option<()>=try std.sys.Fs.lock(f,.ExclusiveNonBlocking)
+    if locked.is_none(){fail .Conflict}
+    move f
+}
+fn fragment(parent:std.os.Fd,path:str,cap:u64)->Option<std.bytes.Bytes> needs {std.os.Libc} fails {PromotionError} {
+    let result=try open_regular(parent,path,std.os.O_RDONLY)
+    let .Ok(fd)=move result else{return .None}
+    defer std.os.close_quiet(move fd)
+    let data=std.bytes.Bytes.new()
+    let page:[u8;8192]=[0u8;8192]
+    loop {
+        let result:Option<u64>=try fd.read(mut page)
+        let n=result ?? {fail .Read}
+        if n==0 {break}
+        if n>cap-data.len(){fail .Read}
+        data.push_bytes(page[..n])
+    }
+    .Some(move data)
+}
+fn write_new(parent:std.os.Fd,path:str,bytes:[u8])->() needs {std.os.Libc,std.sys.Random,PosixArchive} fails {PromotionError} {
+    let uuid:Option<std.Uuid>=try std.Uuid.v4()
+    let id=uuid ?? {fail .Write}
+    let tmp=".sess-tmp-${id.text()}"
+    let leaf=name(tmp)?
+    let destination=name(path)?
+    let f=open_regular(parent,tmp,std.os.O_RDWR|std.os.O_CREAT|std.os.O_EXCL)?
+    defer std.os.close_quiet(move f)
+    let at:u64=0
+    while at<bytes.len {
+        let got:Option<u64>=try f.pwrite(bytes[at..],at)
+        let n=got ?? {fail .Write}
+        if n==0||n>bytes.len-at{fail .Write}
+        at+=n
+    }
+    sync(f)?
+    let linked:Option<i32>=try PosixArchive.link_at(raw(parent),leaf,raw(parent),destination,NOFOLLOW)
+    let removed:Option<i32>=try PosixArchive.unlink_at(raw(parent),leaf,0u32)
+    if removed!=.Some(0i32){fail .Write}
+    if linked!=.Some(0i32){
+        let same=fragment(parent,path,bytes.len)?
+        let .Some(previous)=same else{fail .Conflict}
+        if std.bytes.cmp(previous.view_of(),bytes)!=.Equal{fail .Conflict}
+    }
+    sync(parent)?
+}
+struct TransferNames {host:str,logical:str,tx:str,sha:str}
+fn facts_valid(n:TransferNames)->bool {
+    sess.archive.valid_host(n.host)&&sess.archive.valid_rel(n.logical)&&sess.archive.valid_version(n.tx)&&sess.archive.valid_digest(n.sha)
+}
+fn digest(parent:std.os.Fd,n:str)->Option<str> needs {std.os.Libc} {
+    try sess.archive.digest_at(parent,n,MAX_BODY)
+}
+fn same_digest(got:Option<str>,exp:Option<str>)->bool {got==exp}
+fn expected_old(p:Plan)->str { "versions/${p.tx}/${p.logical_path}" }
+fn into_receipt(p:Plan)->PromotionReceipt {
+    PromotionReceipt{schema:"sess-native-promotion.v1",tx:p.tx.clone(),host:p.host.clone(),logical_path:p.logical_path.clone(),
+        sha256:p.sha256.clone(),bytes:p.bytes,old_sha:p.old_sha.clone(),
+        old_physical:if p.old_sha.is_some(){.Some(expected_old(p))}else{.None},received_at:p.received_at}
+}
+fn decode_plan(bytes:std.bytes.Bytes,h:str,tx:str)->Plan fails {PromotionError} {
+    let decoded:Option<Plan>=try std.json.decode_bytes<Plan>(bytes.view_of())
+    let p=decoded ?? {fail .Read}
+    if h!=p.host||tx!=p.tx||p.schema!="sess-native-plan.v1"||p.bytes>MAX_BODY||
+       !facts_valid(TransferNames{host:p.host.clone(),logical:p.logical_path.clone(),tx:p.tx.clone(),sha:p.sha256.clone()})||p.received_at<0 {fail .Read}
+    if p.old_sha is .Some(old) && (!sess.archive.valid_digest(old)||old==p.sha256){fail .Read}
+    move p
+}
+
+fn replay(root:std.os.Fd,state:std.os.Fd,host:std.os.Fd,staged:std.os.Fd,p:Plan)->PromotionReceipt
+    needs {std.os.Libc,std.sys.Random,sess.archive.ArchiveGuard,PromotionControl,PosixArchive} fails {PromotionError} {
+    let info=into_receipt(p)
+    let receipt_text=std.json.encode(info)
+    let cpath=["native-receipts",p.host.clone()]
+    let receipts=make_parent(state,cpath,0)?
+    defer std.os.close_quiet(move receipts)
+    let receipt_name="${p.tx}.json"
+    let published=fragment(receipts,receipt_name,32768)?
+    if published is .Some(bytes) {
+        if std.bytes.cmp(bytes.view_of(),receipt_text)!=.Equal{fail .Conflict}
+        return move info
+    }
+    let elements=p.logical_path.split("/")
+    let live_dir=make_parent(host,elements[..elements.len()-1],0)?
+    defer std.os.close_quiet(move live_dir)
+    let leaf=elements[elements.len()-1]
+    let latest=digest(live_dir,leaf)
+    let wanted=Option.Some(p.sha256.clone())
+    if !same_digest(latest,wanted) {
+        if !same_digest(latest,p.old_sha){fail .Conflict}
+        if !same_digest(digest(staged,"payload"),wanted){fail .Conflict}
+        let data=fragment(staged,"payload",MAX_BODY)?
+        let .Some(bytes)=data else{fail .Conflict}
+        if bytes.len()!=p.bytes{fail .Conflict}
+        paused(root,1u8)?
+        if p.old_sha is .Some(old) {
+            let vp=expected_old(p).split("/")
+            let version=make_parent(host,vp[..vp.len()-1],0)?
+            defer std.os.close_quiet(move version)
+            let fname=name(leaf)?
+            let linked:Option<i32>=try PosixArchive.link_at(raw(live_dir),fname,raw(version),fname,NOFOLLOW)
+            if digest(version,leaf)!=.Some(old.clone()){fail .Conflict}
+            if linked==.Some(0i32){sync(version)?}
+            if digest(live_dir,leaf)!=.Some(old.clone()){fail .Conflict}
+        } else {
+            // An unreadable extant leaf is not a missing file. linkat's no
+            // overwrite behavior resolves this without parsing path errors.
+            let installed:Option<i32>=try PosixArchive.link_at(raw(staged),name("payload")?,raw(live_dir),name(leaf)?,NOFOLLOW)
+            if installed!=.Some(0i32){fail .Conflict}
+        }
+        paused(root,2u8)?
+        if p.old_sha.is_some() {
+            let replaced:Option<i32>=try PosixArchive.rename_at(raw(staged),name("payload")?,raw(live_dir),name(leaf)?)
+            if replaced!=.Some(0i32){fail .Write}
+        }
+    }
+    sync(live_dir)?
+    sync(staged)?
+    if digest(live_dir,leaf)!=wanted{fail .Conflict}
+    if p.old_sha is .Some(old) {
+        if digest(host,expected_old(p))!=.Some(old.clone()){fail .Conflict}
+    }
+    paused(root,3u8)?
+    let wire=std.bytes.of_str(receipt_text)
+    write_new(receipts,receipt_name,wire.view_of())?
+    move info
+}
+
+pub fn receive_blob(root:std.os.Fd,state:std.os.Fd,input:ReceiveInput,body:[u8])->PromotionReceipt
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,PromotionControl,PosixArchive}
+    fails {PromotionError} {
+    if !facts_valid(TransferNames{host:input.host.clone(),logical:input.logical_path.clone(),tx:input.tx.clone(),sha:input.sha256.clone()})||body.len>MAX_BODY||
+       input.received_at<0||std.enc.hex_32(std.crypto.sha256(body))!=input.sha256{fail .Invalid}
+    checked(root)?
+    let held=lock_host(state,input.host)?
+    defer std.os.close_quiet(move held)
+    let path=["raw",input.host.clone()]
+    let host=make_parent(root,path,0)?
+    defer std.os.close_quiet(move host)
+    let tx=open_dir(host,".sess-stage-${input.tx}")?
+    defer std.os.close_quiet(move tx)
+    if fragment(tx,"plan.json",32768)? is .Some(ready) {
+        let p=decode_plan(ready,input.host,input.tx)?
+        if p.logical_path!=input.logical_path || p.sha256!=input.sha256 || p.bytes!=body.len {fail .Conflict}
+        return replay(root,state,host,tx,p)?
+    }
+    write_new(tx,"payload",body)?
+    let old=digest(host,input.logical_path)
+    let prior:Option<str>=if old==.Some(input.sha256.clone()){.None}else{old}
+    let p=Plan{schema:"sess-native-plan.v1",tx:input.tx.clone(),host:input.host.clone(),logical_path:input.logical_path.clone(),
+        sha256:input.sha256.clone(),bytes:body.len,old_sha:prior,received_at:input.received_at}
+    let plan=std.bytes.of_str(std.json.encode(p))
+    write_new(tx,"plan.json",plan.view_of())?
+    replay(root,state,host,tx,p)?
+}
+
+pub fn recover_blob(root:std.os.Fd,state:std.os.Fd,h:str,id:str)->PromotionReceipt
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,PromotionControl,PosixArchive}
+    fails {PromotionError} {
+    if !sess.archive.valid_host(h)||!sess.archive.valid_version(id){fail .Invalid}
+    checked(root)?
+    let held=lock_host(state,h)?
+    defer std.os.close_quiet(move held)
+    let path=["raw",h.clone()]
+    let host=make_parent(root,path,0)?
+    defer std.os.close_quiet(move host)
+    let tx=open_dir(host,".sess-stage-$id")?
+    defer std.os.close_quiet(move tx)
+    let prior=fragment(tx,"plan.json",32768)?
+    let .Some(bytes)=prior else{fail .Read}
+    let p=decode_plan(bytes,h,id)?
+    replay(root,state,host,tx,p)?
+}
+
+/// Re-read the durable native receipt under the common per-host lock; do not
+/// publish remote supplied evidence. A superseded live tx cannot overwrite the ledger.
+pub fn reconcile_native_receipt(root:std.os.Fd,state:std.os.Fd,ledger_path:str,h:str,id:str)->PromotionReceipt
+    needs {std.os.Libc,std.sys.Fs,PosixArchive,sess.archive.ArchiveGuard,sess.storage.Sqlite} fails {PromotionError} {
+    if !sess.archive.valid_host(h)||!sess.archive.valid_version(id){fail .Invalid}
+    checked(root)?
+    let held=lock_host(state,h)?
+    defer std.os.close_quiet(move held)
+    let receipts=make_parent(state,["native-receipts",h.clone()],0)?
+    defer std.os.close_quiet(move receipts)
+    let loaded=fragment(receipts,"$id.json",32768)?
+    let proof=loaded ?? {fail .Read}
+    let maybe:Option<PromotionReceipt>=try std.json.decode_bytes<PromotionReceipt>(proof.view_of())
+    let r=maybe ?? {fail .Read}
+    if r.schema!="sess-native-promotion.v1"||r.host!=h||r.tx!=id||!facts_valid(TransferNames{host:h.clone(),logical:r.logical_path.clone(),tx:id.clone(),sha:r.sha256.clone()}){fail .Read}
+    let host=make_parent(root,["raw",h.clone()],0)?
+    defer std.os.close_quiet(move host)
+    let current=digest(host,r.logical_path)==.Some(r.sha256.clone())
+    let members:Vec<sess.storage.LedgerWrite>=[]
+    if r.old_sha is .Some(old) {
+        let v=r.old_physical ?? {fail .Read}
+        if !sess.archive.valid_digest(old)||v!="versions/$id/${r.logical_path}"||digest(host,v)!=.Some(old.clone()){fail .Read}
+        let meta:Option<u64>=try sess.archive.size_at(host,v)
+        let size=meta ?? {fail .Read}
+        members.push(sess.storage.LedgerWrite{relative:v.clone(),raw_class:"raw_versioned",sha256:old.clone(),size:size.to_i64()})
+    } else if r.old_physical.is_some(){fail .Read}
+    if current {
+        let observed:Option<u64>=try sess.archive.size_at(host,r.logical_path)
+        if observed!=.Some(r.bytes){fail .Conflict}
+        members.push(sess.storage.LedgerWrite {relative:r.logical_path.clone(),raw_class:"raw_live",sha256:r.sha256.clone(),size:r.bytes.to_i64()})
+    }
+    checked(root)?
+    // A later promotion can supersede this live object; publish only its
+    // preserved historical member rather than overwriting newer ledger state.
+    if members.is_empty() {return move r}
+    let done:Option<()>=try sess.storage.record_archive_transaction(ledger_path,
+        sess.storage.LedgerTransaction{host:h.clone(),logical:r.logical_path.clone(),at:r.received_at,members:move members})
+    if done.is_none(){fail .Write}
+    checked(root)?
+    if current {
+        append_compat_receipt(state,LegacyReceipt {schema:"sess-receipt.v1",host:h.clone(),logical_path:r.logical_path.clone(),
+            physical_rel:r.logical_path.clone(),storage_class:"raw_live",size_bytes:r.bytes,sha256:r.sha256.clone(),
+            received_at:r.received_at,source:"blood_native"})?
+    }
+    move r
+}

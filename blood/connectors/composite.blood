@@ -1,0 +1,316 @@
+namespace sess.connectors;
+
+pub struct CompositeFile {pub stem:str,pub body:std.bytes.Bytes,pub mtime:i64}
+pub struct LegacyTurn {pub info:CompositeFile,pub parts:Vec<CompositeFile>}
+pub struct CompositeConversation {pub conversation:sess.model.Conversation,pub metadata:SourceMetadata,pub plain_merge_safe:bool=false}
+
+fn legacy_doc(v:[u8])->std.json.Doc fails {ParseError} {
+    std.json.Doc.parse_bytes_with(v,std.json.ParseOptions{max_depth:48}) catch {_=>fail .Malformed}
+}
+fn hex_escape(v:[u8],start:u64)->Option<u32> {
+    if start+6>v.len || v[start]!=92u8 || v[start+1]!=117u8 {return .None}
+    let code=0u32
+    for i in start+2..start+6 {
+        let c=v[i]
+        let digit=if c>='0'&&c<='9' {c-'0'}
+        else if c>='A'&&c<='F' {c-'A'+10u8}
+        else if c>='a'&&c<='f' {c-'a'+10u8}
+        else {return .None}
+        code=code*16+digit.to_u32()
+    }
+    .Some(code)
+}
+fn repaired_part(v:[u8])->std.bytes.Bytes fails {ParseError} {
+    if v.len>16777216 {fail .SourceLimit}
+    // The stock exception applies only to OpenCode part JSON. Never
+    // reinterpret genuine double-escaped text or broaden Cursor's parser.
+    let out=std.bytes.Bytes.with_capacity(v.len)
+    let i=0u64
+    while i<v.len {
+        if i+2<=v.len && v[i]==92u8 && v[i+1]==92u8 {
+            out.push_bytes(v[i..i+2]);i+=2;continue
+        }
+        if hex_escape(v,i) is .Some(c) {
+            let next=hex_escape(v,i+6)??0u32
+            if c>=0xd800u32&&c<=0xdbffu32&&next>=0xdc00u32&&next<=0xdfffu32 {
+                out.push_bytes(v[i..i+12]);i+=12;continue
+            }
+            if c>=0xd800u32&&c<=0xdfffu32 {out.push_bytes([92u8,117u8,70u8,70u8,70u8,68u8])}
+            else {out.push_bytes(v[i..i+6])}
+            i+=6;continue
+        }
+        out.push_byte(v[i]);i+=1
+    }
+    out
+}
+fn refuse_unpaired(v:[u8]) fails {ParseError} {
+    let i=0u64
+    while i<v.len {
+        if i+2<=v.len && v[i]==92u8 && v[i+1]==92u8 {i+=2;continue}
+        if hex_escape(v,i) is .Some(c) {
+            let pair=hex_escape(v,i+6)??0u32
+            if c>=0xd800u32&&c<=0xdbffu32&&pair>=0xdc00u32&&pair<=0xdfffu32 {i+=12;continue}
+            if c>=0xd800u32&&c<=0xdfffu32 {fail .Malformed}
+            i+=6;continue
+        }
+        i+=1
+    }
+}
+fn safe_legacy_id(x:str)->bool {
+    if x.is_empty() || x.len()>200 || x=="." || x==".." || x.starts_with(".") {return false}
+    for i in 0..x.len() {
+        let c=x.byte(i)
+        if !((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.') {return false}
+    }
+    true
+}
+pub fn legacy_session_id(raw:[u8])->str fails {ParseError} {
+    let d=legacy_doc(raw)?
+    let id=field(d.root(),"id")
+    if !safe_legacy_id(id)||field(d.root(),"projectID")=="" {fail .Header}
+    id
+}
+pub fn legacy_message_id(raw:[u8],session:str)->str fails {ParseError} {
+    let d=legacy_doc(raw)?
+    let id=field(d.root(),"id")
+    if !safe_legacy_id(id)||field(d.root(),"sessionID")!=session||field(d.root(),"role")=="" {fail .Header}
+    id
+}
+fn child_time(n:std.json.DocNode,k:str)->i64 {
+    if n.get("time") is .Some(t) {return time_field(t,k)}
+    0i64
+}
+fn optional_json(n:std.json.DocNode,k:str)->Option<str> {nonempty(field(n,k))}
+fn oc_legacy_usage(n:std.json.DocNode,sid:str,id:str,timestamp:i64)->Option<UsageEvent> {
+    let tokens:Option<std.json.DocNode>=if n.get("tokens") is .Some(t) {.Some(t)}else{n.get("usage")}
+    let .Some(t)=tokens else {return .None}
+    let count_in=count(t,"input","input_tokens")
+    let reasoning=count(t,"reasoning","reasoning_tokens")
+    let count_out=std.u64.saturating_add(count(t,"output","output_tokens"),reasoning)
+    let cache_read=if t.get("cache") is .Some(c) {count(c,"read","read_tokens")}else{count(t,"cacheRead","cache_read")}
+    let cache_write=if t.get("cache") is .Some(c) {count(c,"write","write_tokens")}else{count(t,"cacheWrite","cache_write")}
+    let reported:Option<u64>=if opt_count(t,"total","total_tokens") is .Some(n) {.Some(n)}else{opt_count(t,"totalTokens","totalTokens")}
+    let raw_cost:Option<f64>=if n.get("cost") is .Some(c) {
+        if c.as_f64() is .Some(v) {.Some(v)}
+        else if c.get("total") is .Some(total) {total.as_f64()}else{.None}
+    }else if n.get("cost_usd") is .Some(c) {c.as_f64()}else{.None}
+    let cost:Option<f64>=if raw_cost is .Some(v) && v>=0.0f64 && v<=1000000000.0f64 {.Some(v)}else{.None}
+    let total=if (reported??0)>0 {reported??0}else{aggregate(count_in,count_out,cache_read,cache_write)}
+    if total==0 && reasoning==0 && cost.is_none() {return .None}
+    let provider=if n.get("model") is .Some(m) {choose(field(m,"providerID"),field(n,"providerID"))}else{field(n,"providerID")}
+    let model=if n.get("model") is .Some(m) {choose(choose(field(m,"id"),field(m,"modelID")),field(n,"modelID"))}else{field(n,"modelID")}
+    let variant=if n.get("model") is .Some(m) {choose(field(m,"variant"),field(n,"variant"))}else{field(n,"variant")}
+    .Some(UsageEvent{id:"opencode-message:$sid:$id",timestamp,provider:nonempty(provider),model:nonempty(model),
+        semantics:"opencode.non-overlapping-components.v1",input:count_in,output:count_out,cache_read,cache_write,reasoning,total,
+        reported_total:reported,cost_usd:.None,estimated_usd:cost,cost_kind:if cost.is_some() {if cost==.Some(0.0f64) {"source_reported_zero"}else{"source_estimated"}}else{"unknown"},
+        cost_source:if cost.is_some() {.Some("opencode.message.cost")}else{.None},variant:nonempty(variant),task:optional_json(n,"agent"),api_calls:.Some(1u64),attempts:.Some(1u64)})
+}
+pub fn compose_legacy_opencode(path:str,session:[u8],turns:[LegacyTurn])->Option<CompositeConversation> fails {ParseError} {
+    let d=draft()
+    let doc=legacy_doc(session)?
+    let met=doc.root()
+    d.source_id=legacy_session_id(session)?
+    d.title=optional_json(met,"title");d.cwd=optional_json(met,"directory")
+    let parent=optional_json(met,"parentID")
+    let events=Vec.new<UsageEvent>()
+    let ids=Map.new<str,bool>()
+    let merge_safe=true
+    for turn in turns {
+        let raw=turn.info.body.view_of()
+        let id=legacy_message_id(raw,d.source_id)?
+        let was:Option<bool>=try ids.get(id)
+        if was.is_some() {fail .Header}
+        ids.insert(id.clone(),true)
+        let message=legacy_doc(raw)?
+        let info=message.root()
+        let role=canonical_role(std.text.ascii_lower_str(field(info,"role")))??"user"
+        let t=child_time(info,"created")
+        if t<=0 || info.get("model").is_some() || info.get("modelID").is_some() ||
+           info.get("providerID").is_some() || info.get("tokens").is_some() || info.get("usage").is_some() || info.get("cost").is_some() || info.get("error").is_some() {merge_safe=false}
+        if role=="assistant" && oc_legacy_usage(info,d.source_id,id,t) is .Some(event) {events.push(move event)}
+        let parts=Vec.new<(str,str)>()
+        let seen=Map.new<str,bool>()
+        for part in turn.parts {
+            let repaired=repaired_part(part.body.view_of())?
+            let data=legacy_doc(repaired.view_of())?
+            let p=data.root()
+            let part_id=field(p,"id")
+            if !safe_legacy_id(part_id)||field(p,"messageID")!=id {fail .Header}
+            let duplicate:Option<bool>=try seen.get(part_id)
+            if duplicate.is_some() {fail .Header}
+            seen.insert(part_id.clone(),true)
+            let text=match field(p,"type") {
+                "text"=>field(p,"text"),
+                "subtask"=>{let x=field(p,"prompt");if x.is_empty(){""}else{"[Subtask] $x"}},
+                "tool"=>"[Tool: ${choose(field(p,"name"),"unknown")}]",
+                _=>"",
+            }
+            parts.push((part_id,text))
+        }
+        parts.sort_by_key(|v| v.0.clone())
+        for (pid,text) in parts {append(mut d,pid,role,text,t,false)?}
+    }
+    d.messages.sort_by_key(|v| v.timestamp)
+    if d.start==0 {d.start=child_time(met,"created")}
+    if d.end==0 {d.end=child_time(met,"updated")}
+    if d.end<d.start {d.end=d.start}
+    let s=d.source_id.clone()
+    let meta=SourceMetadata{fingerprint:"",parent_source_id:parent.clone(),logical_source_id:.Some((parent??s).clone()),links:[],usage:events}
+    if d.messages.len()==0 && meta.usage.len()>0 {
+        let c=sess.model.Conversation{id:"opencode:$s",agent:"opencode",source_id:s,source_path:path.clone(),project:.None,
+            cwd:move d.cwd,title:move d.title,started_at:d.start,ended_at:d.end,messages:[]}
+        return .Some(CompositeConversation{conversation:c,metadata:meta})
+    }
+    if finalize(move d,"opencode",path) is .Some(c) {.Some(CompositeConversation{conversation:c,metadata:meta,plain_merge_safe:merge_safe})}else{.None}
+}
+
+fn cursor_blocks(n:std.json.DocNode)->str {
+    if n.kind()!=.Array {return flatten(n)}
+    let out=std.bytes.Bytes.new()
+    for i in 0..n.len() {
+        if n.at(i) is .Some(b) {
+            if field(b,"type")=="tool_use" {
+                let id=choose(field(b,"name"),"unknown")
+                let args=if b.get("input") is .Some(v) {shape_json(v,0)}else{""}
+                let cut=std.text.char_count(args)>2000u64
+                if cut {
+                    let text=std.text.Builder.new()
+                    let count=0u64
+                    for ch in args.chars() {
+                        if count>=2000u64 {break}
+                        if std.text.Char.check(ch) is .Some(c) {text.push_char(c)}
+                        count+=1
+                    }
+                    append_text(mut out,"[Tool: $id] ${text.finish()}…")
+                } else {
+                    append_text(mut out,std.text.trim("[Tool: $id] $args"))
+                }
+            } else {
+                let desc=if b.as_str() is .Some(s) {s} else {flatten(b)}
+                append_text(mut out,desc)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+fn shape_json(v:std.json.DocNode,depth:u64)->str {
+    if depth>=48 {return ""}
+    if v.kind()==.Object {
+        let keys=Vec.new<str>()
+        let it=v.fields()
+        while it.next(v) is .Some(item) {keys.push(item.key_str().clone())}
+        keys.sort_by_key(|k|k.clone())
+        let w=std.text.Builder.new();w.push_str("{")
+        let started=false
+        for k in keys {
+            if v.get(k) is .Some(value) {
+                if started {w.push_str(",")} else {started=true}
+                w.push_str(std.json.encode(k));w.push_str(":");w.push_str(shape_json(value,depth+1))
+            }
+        }
+        w.push_str("}");return w.finish()
+    }
+    if v.kind()==.Array {
+        let w=std.text.Builder.new();w.push_str("[")
+        for i in 0..v.len() {
+            if i>0 {w.push_str(",")}
+            if v.at(i) is .Some(item) {w.push_str(shape_json(item,depth+1))}
+        }
+        w.push_str("]");return w.finish()
+    }
+    if v.as_str() is .Some(x) {return std.json.encode(x)}
+    string_of(v)
+}
+fn cursor_request(content:str)->str {
+    let bridge:Option<str>=try {std.text.rsplit_once(content,"\nUser: ")?.after}
+    if bridge is .Some(prompt) {
+        let end:Option<str>=try {std.text.split_once(prompt,"\nAnswer the latest user request above")?.before}
+        return std.text.trim(end??prompt)
+    }
+    let tagged:Option<str>=try {std.text.split_once(content,"<user_request>")?.after}
+    if tagged is .Some(body) {
+        let ending:Option<str>=try {std.text.split_once(body,"</user_request>")?.before}
+        return std.text.trim(ending??body)
+    }
+    let rest=content.clone()
+    let output=std.text.Builder.new()
+    loop {
+        let found:Option<str>=try {std.text.split_once(rest,"<")?.before}
+        if found.is_none() {output.push_str(rest);break}
+        let before=found??""
+        let tail=rest[before.len()+1..rest.len()].clone()
+        output.push_str(before)
+        let tag:Option<str>=try {std.text.split_once(tail,">")?.before}
+        let name=tag??""
+        if name=="user_query" || name=="/user_query" {rest=tail[name.len()+1..tail.len()].clone();continue}
+        let valid=!name.is_empty()
+        for i in 0..name.len() {
+            let ch=name.byte(i)
+            if !((ch>='0'&&ch<='9')||(ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||ch=='_') {valid=false;break}
+        }
+        if !valid {output.push_str("<");rest=tail.clone();continue}
+        let following:Option<str>=try {std.text.split_once(tail,"</$name>")?.after}
+        rest=following??""
+    }
+    std.text.trim(output.finish())
+}
+fn cursor_cwd(body:str)->Option<str> {
+    for line in body.split("\n") {
+        if line.starts_with("Current working directory: ") {
+            let cwd=std.text.trim(line[27..line.len()])
+            if cwd.starts_with("/") {return .Some(cwd)}
+        }
+    }
+    .None
+}
+pub fn compose_cursor(path:str,id:str,parent:Option<str>,input:CompositeFile,meta:Option<CompositeFile>,segments:[CompositeFile])->Option<CompositeConversation>
+    fails {ParseError} {
+    let d=draft()
+    d.source_id=id.clone()
+    let t0=0i64;let t1=input.mtime
+    if meta is .Some(m) {
+        refuse_unpaired(m.body.view_of())?
+        let doc=legacy_doc(m.body.view_of())?
+        let n=doc.root()
+        d.cwd=optional_json(n,"cwd");t0=time_field(n,"createdAtMs")
+        let update=time_field(n,"updatedAtMs");if update>t1 {t1=update}
+    }
+    let earliest=0i64
+    for segment in segments {
+        if earliest==0 || segment.mtime<earliest {earliest=segment.mtime}
+        let copy=std.bytes.Bytes.new();copy.push_bytes(segment.body.view_of())
+        let text=copy.into_str() catch {_=>fail .Malformed}
+        if std.text.trim(text)!="" {append(mut d,"","system","[Compacted history: ${segment.stem}]\n$text",0i64,false)?}
+    }
+    let bytes=input.body.view_of()
+    let from=0u64
+    while from<bytes.len {
+        let end=from
+        while end<bytes.len && bytes[end]!=10u8 {
+            if end-from>=MAX_LINE {fail .LineLimit}
+            end+=1
+        }
+        let row=trim_bytes(bytes[from..end])
+        from=end+1
+        if row.len==0 {continue}
+        if row.len>MAX_LINE {fail .LineLimit}
+        refuse_unpaired(row)?
+        let doc=legacy_doc(row)?
+        let root=doc.root()
+        if root.get("message") is .Some(m) {
+            if m.get("content") is .Some(b) {
+                let raw_role=field(root,"role")
+                if raw_role.is_empty(){continue}
+                append(mut d,"",canonical_role(raw_role)??"user",cursor_blocks(b),0i64,false)?
+            }
+        }
+    }
+    if d.title is .Some(first) {
+        if d.cwd.is_none() {d.cwd=cursor_cwd(first)}
+        d.title=.Some(cursor_request(first))
+    }
+    d.start=if t0!=0 {t0}else if earliest!=0 {earliest}else{t1}
+    d.end=if t1<d.start {d.start}else{t1}
+    let extra=SourceMetadata{fingerprint:"",parent_source_id:parent.clone(),logical_source_id:.Some((parent??id.clone()).clone()),links:[],usage:[]}
+    if finalize(move d,"cursor",path) is .Some(c) {.Some(CompositeConversation{conversation:c,metadata:extra})}else{.None}
+}

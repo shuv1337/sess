@@ -1,0 +1,768 @@
+namespace sess.cli
+
+extern service Native {
+    fn umask(mode:u32)->u32 = "umask";
+}
+@derive(Copy)
+enum CliError { Args, Empty, Storage, Input, Private, Output }
+
+fn fail_usage()->u8 needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln("Usage: sess --data-dir PRIVATE_DIRECTORY [--all] [--no-semantic] index --manifest FILE [--host HOST] [--redaction-patterns FILE] [--dry-run] (or --source-home HOST=/canonical/snapshot/home) [--paths-from RECEIPTS_JSONL [--receipt-page-size N | --receipt-independent-only]] | search QUERY [--agent A] [--host H] [--workspace PATH] [--ranking recent|balanced|relevance|newest|oldest] [--embedding-snapshot FILE | --native-model-config FILE] [--no-group] [--rrf-k K] [--json] | embed --host H --native-model-config FILE [--limit N] | config [--source-home HOST=DIR | --archive-home HOST=DIR] [--remove-source-home HOST] [--default-host HOST] [--archive-mode on|off] [--auto-refresh on|off] | stats [--host H] [--json] | usage [--host H] [--agent A] [--provider P] [--model M] [--bucket auto|day|week|month] [--top N] [--json | --html FILE] [--events [--legacy-provenance --provider-family X --model-family X --token-semantics X]] [--variant X] [--task X] | agents [--host H] | view ID [--host H] | view --host H --source PATH [--workspace PATH] [--limit N] [--offset N] [--json] | sources --manifest FILE | sources --source-home HOST=/canonical/snapshot/home | redact --migrate [--dry-run | --redact-output PRIVATE_DIRECTORY] | prove-legacy-archive DETACHED_DB HOST=ARCHIVE [--stamp-private] | import-legacy-v7 STOCK_DETACHED_DB PRIVATE_OUTPUT_DIRECTORY | ui | verify-migration OLD_DETACHED_DB NEW_DETACHED_DB [--archive-home HOST=/canonical/archive ...]")
+    2u8
+}
+fn out(s:str)->() needs {std.sys.Stdio} fails {CliError} {
+    let ok:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    if ok.is_none() {fail .Output}
+}
+fn hash(bytes:[u8])->str {
+    let h=std.hash.Blake3.new()
+    h.update(bytes)
+    std.enc.hex_32(h.finish())
+}
+fn clean_usage(r:sess.redaction.Redactor,x:Option<str>)->Option<str> needs {sess.redaction.Pcre} fails {CliError} {
+    if x is .Some(v) {
+        let clean=sess.redaction.scrub(r,v) catch {_=>fail .Input}
+        return .Some(clean.text.clone())
+    }
+    .None
+}
+fn details(m:sess.connectors.SourceMetadata, r:sess.redaction.Redactor)->sess.storage.Details
+    needs {sess.redaction.Pcre} fails {CliError} {
+    let usage=Vec.new<sess.storage.UsageEvent>()
+    for row in m.usage {
+        // Pi/OpenCode report adapter price estimates, not billed charges.
+        // Only the Hermes columns explicitly named actual_cost_usd feed
+        // native actual cost. All estimates retain independent provenance.
+        let actual:Option<f64>=if row.semantics.starts_with("hermes-"){row.cost_usd}else{.None}
+        let estimate=row.estimated_usd
+        let cost:Option<i64>=if actual is .Some(v) {
+            if !v.is_finite() || v<0.0 || v>1000000000.0 {fail .Input}
+            .Some(std.f64.round(v*1000000.0).to_i64())
+        } else {.None}
+        let facts=sess.storage.UsageFacts{cost_status:row.cost_kind.clone(),
+            cost_source:clean_usage(r,row.cost_source)?,actual_usd:actual,estimated_usd:estimate,
+            currency:if actual.is_some() || estimate.is_some(){.Some("USD")}else{.None},
+            billing_base_url:clean_usage(r,row.billing_base_url)?,billing_mode:clean_usage(r,row.billing_mode)?,
+            variant:clean_usage(r,row.variant)?,task:clean_usage(r,row.task)?,api_calls:row.api_calls,attempts:row.attempts,
+            interval_start:row.interval_start,interval_end:row.interval_end}
+        let provider:Option<str>=if row.provider is .Some(v) {
+            let safe=sess.redaction.scrub(r,v) catch {_=>fail .Input}
+            .Some(safe.text.clone())
+        } else {.None}
+        let model:Option<str>=if row.model is .Some(v) {
+            let safe=sess.redaction.scrub(r,v) catch {_=>fail .Input}
+            .Some(safe.text.clone())
+        } else {.None}
+        usage.push(sess.storage.UsageEvent{event:row.id.clone(),timestamp:row.timestamp,provider,model,
+            grain:row.semantics.clone(),input:row.input,output:row.output,cache_read:row.cache_read,cache_write:row.cache_write,
+            reasoning:row.reasoning,total:row.total,reported_total:row.reported_total,cost_micros:cost,facts:.Some(move facts)})
+    }
+    let links=Vec.new<sess.storage.ProviderLink>()
+    for link in m.links {links.push(sess.storage.ProviderLink{agent:link.agent.clone(),source_id:link.source_id.clone()})}
+    sess.storage.Details{parent:m.parent_source_id.clone(),logical:m.logical_source_id.clone(),usage:move usage,links:move links}
+}
+
+fn safe_piece(p:str)->bool {
+    if !p.starts_with("/") || p.len()>4096 {return false}
+    for t in p.split("/") {if t=="." || t==".." {return false}}
+    true
+}
+fn load(path:str,max:u64)->std.bytes.Bytes needs {std.sys.Fs} fails {CliError} {
+    if !safe_piece(path) {fail .Args}
+    let v:Option<std.bytes.Bytes>=try std.sys.Fs.read_regular_bounded_nofollow(path,max)
+    v ?? {fail .Input}
+}
+@derive(std.Json)
+struct ManifestEntry {provider:str,path:str}
+@derive(std.Json)
+struct Manifest {schema:str, entries:Vec<ManifestEntry>}
+fn private_dir(path:str)->() needs {std.sys.Fs} fails {CliError} {
+    if !safe_piece(path) {fail .Private}
+    // Check the already-created directory, do not create or use default
+    // session data automatically in this experimental port.
+    let state=std.sys.Fs.lstat(path) catch {_=>fail .Private}
+    if state.kind!=.Dir || (state.mode&0x1ff)!=0x1c0 {fail .Private}
+}
+
+@derive(std.Json)
+struct ListedSource {provider:str,path:str}
+fn list_manifest(path:str, agent:Option<str>)->() needs {std.sys.Fs,std.sys.Stdio} fails {CliError} {
+    let bytes=load(path,16777216)?
+    let raw=bytes.to_str() catch {_=>fail .Input}
+    let m=std.json.decode<Manifest>(raw) catch {_=>fail .Input}
+    if m.schema!="sess.synthetic-manifest.v1" || m.entries.len()>1000000 {fail .Input}
+    let listed=Vec.new<ListedSource>()
+    for e in m.entries {
+        let p=sess.connectors.normalize_provider(e.provider) ?? {fail .Input}
+        if !safe_piece(e.path) {fail .Input}
+        if agent is .Some(a) {if a!=p {continue}}
+        listed.push(ListedSource{provider:p,path:e.path.clone()})
+    }
+    out(std.json.encode(listed))?
+}
+fn prepared_input(move c:sess.model.Conversation,fp:str,meta:sess.connectors.SourceMetadata,r:sess.redaction.Redactor)->sess.storage.DetailedInput
+    needs {sess.redaction.Pcre} fails {CliError} {
+    if c.title is .Some(v) {
+        let safe=sess.redaction.scrub(r,v) catch {_=>fail .Input}
+        c.title=.Some(safe.text.clone())
+    }
+    for i in 0..c.messages.len() {
+        let safe=sess.redaction.scrub(r,c.messages[i].content) catch {_=>fail .Input}
+        c.messages[i].content=safe.text.clone()
+    }
+    let derived=details(meta,r)?
+    sess.storage.DetailedInput{fingerprint:fp.clone(),conversation:move c,details:move derived}
+}
+@derive(std.Json)
+struct Discovered {schema:str,host:str,home:str,sources:Vec<sess.discovery.Source>}
+struct Home {host:str,path:str,archive:bool,recover:bool=false}
+fn source_home(v:str,archive:bool)->Home fails {CliError} {
+    let parts=std.text.split_once(v,"=") ?? {fail .Args}
+    if !sess.model.valid_host(parts.before) || !safe_piece(parts.after) {fail .Args}
+    Home{host:parts.before.clone(),path:parts.after.clone(),archive}
+}
+fn list_home(h:Home,agent:Option<str>)->() needs {std.os.Libc,std.sys.Stdio,std.sys.Fs} fails {CliError} {
+    let root=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+    defer std.os.DirFd.close_quiet(move root)
+    let rows=if h.archive {
+        sess.discovery.archive_inventory(root,h.host) catch {_=>fail .Input}
+    } else {sess.discovery.inventory(root) catch {_=>fail .Input}}
+    let selected=Vec.new<sess.discovery.Source>()
+    for e in rows {
+        if agent is .Some(a) {if a!=e.provider {continue}}
+        selected.push(sess.discovery.Source{provider:e.provider.clone(),relative:e.relative.clone(),kind:e.kind.clone()})
+    }
+    out(std.json.encode(Discovered{schema:sess.discovery.VERSION,host:h.host.clone(),home:h.path.clone(),sources:move selected}))?
+}
+fn save_chunk(db:sess.storage.Db,host:str,mut group:Vec<sess.storage.DetailedInput>)->i64
+    needs {sess.storage.Sqlite} fails {CliError} {
+    if group.len()==0 {return 0}
+    let changed=sess.storage.upsert_detailed(db,host,group) catch {_=>fail .Storage}
+    group.clear()
+    changed
+}
+fn index_home(db:sess.storage.Db,h:Home,extra:str,agent:Option<str>,dry:bool,report:bool)->() needs
+    {std.os.Libc,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,sess.redaction.Pcre,sess.provider_db.ProviderSqlite}
+    fails {CliError} {
+    if !dry && (sess.storage.legacy_host_retained(db,h.host) catch {_=>fail .Storage}){fail .Input}
+    if !dry && (sess.storage.file_plan_binding(db,h.host) catch {_=>fail .Storage}).is_some(){fail .Input}
+    let root=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+    defer std.os.DirFd.close_quiet(move root)
+    let rows=if h.archive {
+        sess.discovery.archive_inventory(root,h.host) catch {_=>fail .Input}
+    } else {sess.discovery.inventory(root) catch {_=>fail .Input}}
+    if h.recover {
+        let orphan=sess.discovery.opencode_orphans(root,rows,h.archive) catch {_=>fail .Input}
+        for v in move orphan {rows.push(move v)}
+    }
+    let extras=if extra.is_empty(){""}else{
+        let bytes=load(extra,65536u64)?
+        bytes.to_str() catch {_=>fail .Input}
+    }
+    let signature=hash(std.bytes.of_str(extras).view_of())
+    let r=sess.redaction.make_with_extra(extras) catch {_=>fail .Input}
+    defer sess.redaction.close(move r)
+    let probe=sess.storage.fingerprint_probe(db) catch {_=>fail .Storage}
+    defer sess.storage.close_probe(move probe)
+    let group=Vec.new<sess.storage.DetailedInput>()
+    let changed=0i64
+    let skipped=0u64
+    let failed=0u64
+    let acquired=Map.new<str,str>()
+    let legacy=Map.new<str,sess.discovery.Source>()
+    let duplicate=Map.new<str,bool>()
+    let handled=Map.new<str,bool>()
+    let open_databases=0u64
+    if agent.is_none() || agent==.Some("opencode") {
+        for e in rows {
+            if e.kind=="sqlite"&&e.provider=="opencode" {open_databases+=1}
+            let id:Option<str>=if e.kind=="opencode-legacy" {
+                let read:Option<std.bytes.Bytes>=try sess.discovery.read_source(root,e.relative,16777216u64)
+                if read is .Some(raw) {try sess.connectors.legacy_session_id(raw.view_of())}else{.None}
+            } else if e.kind=="opencode-orphan" {try {std.text.rsplit_once(e.relative,"/")?.after}}else{.None}
+            if id is .Some(key) {
+                let prior:Option<sess.discovery.Source>=try legacy.get(key)
+                if prior.is_some() {duplicate.insert(key,true)}else{
+                    legacy.insert(key,sess.discovery.Source{provider:e.provider.clone(),relative:e.relative.clone(),kind:e.kind.clone()})
+                }
+            }
+        }
+    }
+    // Reconcile detached OpenCode databases before materializing remaining
+    // one-store legacy groups, independent of original inventory order.
+    rows.sort_by_key(|e|if e.provider=="opencode"&&e.kind=="sqlite" {0i64}else{1i64})
+    for e in rows {
+        if agent is .Some(a) {if a!=e.provider {continue}}
+        let label=if h.archive {e.relative.clone()} else {std.path.join(h.path,e.relative)}
+        if e.kind=="companion" || e.kind=="archive-only" {continue}
+        if e.kind=="cursor-compound" || e.kind=="opencode-legacy" || e.kind=="opencode-orphan" {
+            let compound:Option<Option<sess.discovery.CompositeRecord>>=try sess.discovery.read_composite(root,e,label)
+            let .Some(inner)=move compound else {failed+=1;continue}
+            let .Some(v)=move inner else {continue}
+            let source=v.conversation.source_path.clone()
+            if e.provider=="opencode" {
+                let already:Option<bool>=try handled.get(v.conversation.source_id)
+                let ambiguous:Option<bool>=try duplicate.get(v.conversation.source_id)
+                if already.is_some() {continue}
+                if ambiguous.is_some() {failed+=1;continue}
+            }
+            let key="${e.provider}:${v.conversation.source_id}"
+            let existing:Option<str>=try acquired.get(key)
+            let competing:Option<bool>=try sess.storage.competing_composite(db,h.host,e.provider,v.conversation.source_id,source)
+            if existing.is_some() || (competing??true) {failed+=1;continue}
+            acquired.insert(key,source.clone())
+            let fp="home-composite-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$signature:${v.metadata.fingerprint}"
+            let same=sess.storage.probe_path(probe,h.host,e.provider,source,fp) catch {_=>fail .Storage}
+            if same {skipped+=1;continue}
+            let d=prepared_input(move v.conversation,fp,v.metadata,r)?
+            if dry {changed+=1}
+            else {
+                let proofs=Vec.new<sess.storage.MigrationFileReceipt>()
+                if h.archive {
+                    for row in v.receipts {
+                        proofs.push(sess.storage.MigrationFileReceipt{logical_path:row.path.clone(),sha256:row.sha256.clone(),blake3:row.blake3.clone(),kind:"file"})
+                    }
+                }
+                changed+=sess.storage.upsert_composite(db,h.host,d,proofs) catch {_=>fail .Storage}
+            }
+        } else if e.kind=="file" {
+            let candidate:Option<std.bytes.Bytes>=try sess.discovery.read_source(root,e.relative,67108864u64)
+            let .Some(raw)=move candidate else {failed+=1;continue}
+            let fp="home-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$signature:${hash(raw.view_of())}"
+            let same=sess.storage.probe_path(probe,h.host,e.provider,label,fp) catch {_=>fail .Storage}
+            if same {skipped+=1;continue}
+            let parsed:Option<Option<sess.model.Conversation>>=try sess.connectors.parse_checked(e.provider,label,raw.view_of())
+            let .Some(.Some(conv))=move parsed else {failed+=1;continue}
+            let parsed_meta:Option<sess.connectors.SourceMetadata>=try sess.connectors.inspect_source(e.provider,raw.view_of())
+            let .Some(meta)=move parsed_meta else {failed+=1;continue}
+            let d=prepared_input(move conv,fp,meta,r)?
+            if dry {changed+=1} else {group.push(move d)}
+        } else if e.kind=="sqlite" {
+            let img:Option<std.bytes.Bytes>=try sess.discovery.read_snapshot(root,e.relative)
+            let .Some(raw)=move img else {failed+=1;continue}
+            let records:Option<Vec<sess.provider_db.ProviderRecord>>=try sess.provider_db.read_image_details(e.provider,label,raw.view_of(),10000u64)
+            let .Some(items)=move records else {failed+=1;continue}
+            let archive_sha=if e.provider=="opencode" {std.enc.hex_32(std.crypto.sha256(raw.view_of()))}else{""}
+            let archive_b3=if e.provider=="opencode" {hash(raw.view_of())}else{""}
+            for v in move items {
+                if e.provider=="opencode" {
+                    let sid=v.conversation.source_id.clone()
+                    let key="opencode:$sid"
+                    let seen:Option<str>=try acquired.get(key)
+                    if seen.is_some() {failed+=1;continue}
+                    acquired.insert(key,v.conversation.source_path.clone())
+                    let old:Option<sess.discovery.Source>=try legacy.get(sid)
+                    let duplicated:Option<bool>=try duplicate.get(sid)
+                    if old.is_some() {
+                        handled.insert(sid.clone(),true)
+                        if duplicated.is_some() || open_databases!=1 {failed+=1;continue}
+                        let input=old??{fail .Input}
+                        let old_label=if h.archive {input.relative.clone()}else{std.path.join(h.path,input.relative)}
+                        let parsed:Option<Option<sess.discovery.CompositeRecord>>=try sess.discovery.read_composite(root,input,old_label)
+                        let .Some(.Some(left))=move parsed else {failed+=1;continue}
+                        let merged:Option<sess.discovery.CompositeRecord>=try merge_plain_opencode(move left,move v,label,archive_sha,archive_b3,raw.len())
+                        let .Some(result)=move merged else {failed+=1;continue}
+                        let saved=store_composite(db,h,e,move result,r,signature,dry,.Some(label.clone())) catch {_=>fail .Storage}
+                        if saved==0 {skipped+=1}else{changed+=saved}
+                        continue
+                    }
+                    let competing:Option<bool>=try sess.storage.competing_composite(db,h.host,e.provider,sid,v.conversation.source_path)
+                    if competing??true {failed+=1;continue}
+                }
+                let fp="home-db-v1:${sess.redaction.VERSION}:$signature:${v.metadata.fingerprint}"
+                let same=sess.storage.probe_path(probe,h.host,e.provider,v.conversation.source_path,fp) catch {_=>fail .Storage}
+                if same {skipped+=1;continue}
+                let d=prepared_input(move v.conversation,fp,v.metadata,r)?
+                if dry {changed+=1} else {group.push(move d)}
+                if group.len()>=256 {changed+=save_chunk(db,h.host,mut group)?}
+            }
+        } else {failed+=1}
+        if group.len()>=256 {changed+=save_chunk(db,h.host,mut group)?}
+    }
+    changed+=save_chunk(db,h.host,mut group)?
+    let k=if dry {"would_index"}else{"indexed"}
+    if report {out("{\"$k\":$changed,\"unchanged\":$skipped,\"rejected\":$failed}")?}
+    if failed!=0 {fail .Input}
+}
+fn index(db:sess.storage.Db,host:str,path:str,extra_path:str,dry:bool)->() needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,Native,sess.storage.Sqlite,sess.redaction.Pcre} fails {CliError} {
+    if !sess.model.valid_host(host) {fail .Args}
+    if !dry && (sess.storage.legacy_host_retained(db,host) catch {_=>fail .Storage}){fail .Input}
+    if !dry && (sess.storage.file_plan_binding(db,host) catch {_=>fail .Storage}).is_some(){fail .Input}
+    let bytes=load(path,16777216)?
+    let raw=bytes.to_str() catch {_=>fail .Input}
+    let manifest=std.json.decode<Manifest>(raw) catch {_=>fail .Input}
+    if manifest.schema!="sess.synthetic-manifest.v1" || manifest.entries.len()>1000000 {fail .Input}
+    let start=std.sys.Clock.now()
+    let extras=if extra_path.is_empty() {""} else {
+        let source=load(extra_path,65536u64)?
+        source.to_str() catch {_=>fail .Input}
+    }
+    let redaction_key=hash(std.bytes.of_str(extras).view_of())
+    let redactor=sess.redaction.make_with_extra(extras) catch {_=>fail .Input}
+    defer sess.redaction.close(move redactor)
+    let probe=sess.storage.fingerprint_probe(db) catch {_=>fail .Storage}
+    defer sess.storage.close_probe(move probe)
+    let chunk=Vec.new<sess.storage.DetailedInput>()
+    let changed:i64=0
+    let skipped:u64=0
+    let rejected:u64=0
+    for entry in manifest.entries {
+        let a=sess.connectors.normalize_provider(entry.provider) ?? {fail .Input}
+        let source=load(entry.path,67108864)?
+        let fp="b3-v1:${sess.connectors.PARSER_REVISION}:${sess.redaction.VERSION}:$redaction_key:${hash(source.view_of())}"
+        let same:Option<bool>=try sess.storage.probe_path(probe,host,a,entry.path,fp)
+        if same ?? {fail .Storage} {skipped+=1;continue}
+        let parsed:Option<Option<sess.model.Conversation>>=try sess.connectors.parse_checked(a,entry.path,source.view_of())
+        if parsed is .Some(.Some(conv)) {
+            if conv.title is .Some(v) {
+                let safe=sess.redaction.scrub(redactor,v) catch {_=>fail .Input}
+                conv.title=.Some(safe.text.clone())
+            }
+            for i in 0..conv.messages.len() {
+                let safe=sess.redaction.scrub(redactor,conv.messages[i].content) catch {_=>fail .Input}
+                conv.messages[i].content=safe.text.clone()
+            }
+            let meta=sess.connectors.inspect_source(a,source.view_of()) catch {_=>fail .Input}
+            let derived=details(meta,redactor)?
+            if dry {changed+=1}
+            else {chunk.push(sess.storage.DetailedInput{fingerprint:fp.clone(),conversation:move conv,details:move derived})}
+        } else {rejected+=1}
+        if chunk.len()==256 {
+            let n:Option<i64>=try sess.storage.upsert_detailed(db,host,chunk)
+            changed+=n ?? {fail .Storage}
+            chunk.clear()
+        }
+    }
+    if chunk.len()>0 {
+        let n:Option<i64>=try sess.storage.upsert_detailed(db,host,chunk)
+        changed+=n ?? {fail .Storage}
+    }
+    let end=std.sys.Clock.now()
+    let elapsed=(end-start)/1000000u64
+    if dry {out("{\"would_index\":$changed,\"unchanged\":$skipped,\"rejected\":$rejected,\"elapsed_ms\":$elapsed}")?}
+    else {out("{\"indexed\":$changed,\"unchanged\":$skipped,\"rejected\":$rejected,\"elapsed_ms\":$elapsed}")?}
+    if rejected!=0 {fail .Input}
+}
+
+/// CLI human output must treat transcript text as text, not ANSI/OSC terminal
+/// instructions. JSON remains machine escaped through the standard writer.
+fn terminal_text(raw:str)->str {
+    let buf=std.bytes.Bytes.new()
+    let i:u64=0
+    while i<raw.len() {
+        let b=raw.byte(i)
+        if b<32u8 || b==127u8 {buf.push_byte(32u8)}
+        else if b==194u8 && i+1<raw.len() && raw.byte(i+1)>=128u8 && raw.byte(i+1)<=159u8 {
+            buf.push_byte(32u8)
+            i+=1
+        } else {buf.push_byte(b)}
+        i+=1
+    }
+    buf.into_str_lossy()
+}
+test "human search output does not permit terminal control or corrupt Unicode" {
+    assert terminal_text("x\x1b]52;invented\x07山\u{009b}y")=="x ]52;invented 山 y"
+}
+
+@derive(std.Json)
+struct ModelConfig {schema:str,vocab:str,model:str,runtime:str,ffi:str}
+const NATIVE_MODEL_ID:str="qdrant-all-minilm-l6-v2-d1395466-cpu-ort20-v1";
+fn model_config(path:str)->ModelConfig needs {std.sys.Fs} fails {CliError} {
+    let raw=load(path,16384u64)?
+    let s=raw.to_str() catch {_=>fail .Input}
+    let m=std.json.decode<ModelConfig>(s) catch {_=>fail .Input}
+    if m.schema!="sess.native-minilm.v1" {fail .Input}
+    m
+}
+fn cache_native(db:sess.storage.Db,host:str,path:str,limit:i64)->() needs
+    {std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,sess.minilm.Ort,std.os.Libc} fails {CliError} {
+    let m=model_config(path)?
+    let tok=sess.minilm.vocab_file(m.vocab) catch {_=>fail .Input}
+    let engine=sess.minilm.open_engine(m.model,m.runtime,m.ffi) catch {_=>fail .Input}
+    defer sess.minilm.close_engine(move engine)
+    sess.storage.ensure_embeddings(db) catch {_=>fail .Storage}
+    let pending=sess.storage.embedding_todo(db,host,NATIVE_MODEL_ID,limit) catch {_=>fail .Storage}
+    let added:u64=0
+    for job in pending {
+        let body=sess.storage.embedding_text(db,job.id) catch {_=>fail .Storage}
+        let v=sess.minilm.embed(engine,tok,body) catch {_=>fail .Input}
+        sess.storage.store_embedding(db,job.id,NATIVE_MODEL_ID,job.fingerprint,v) catch {_=>fail .Storage}
+        added+=1
+    }
+    out("{\"computed\":$added,\"model\":\"$NATIVE_MODEL_ID\"}")?
+}
+fn inferred_query(db:sess.storage.Db,f:sess.storage.Filter,r:sess.storage.Ranking,now:i64,path:str,k:u64)
+    ->sess.storage.Results needs {std.sys.Fs,sess.storage.Sqlite,sess.minilm.Ort,std.os.Libc} fails {CliError} {
+    let host=f.host ?? {fail .Args}
+    let vector_rows=sess.storage.cached_embeddings(db,f,NATIVE_MODEL_ID) catch {_=>fail .Storage}
+    if vector_rows.len()==0 {fail .Empty}
+    let m=model_config(path)?
+    let tok=sess.minilm.vocab_file(m.vocab) catch {_=>fail .Input}
+    let engine=sess.minilm.open_engine(m.model,m.runtime,m.ffi) catch {_=>fail .Input}
+    defer sess.minilm.close_engine(move engine)
+    let q=sess.minilm.embed(engine,tok,f.query) catch {_=>fail .Input}
+    let snap=sess.storage.EmbeddingSnapshot{schema:"sess.native-embedding-snapshot.v1",host:host.clone(),query:f.query.clone(),model:NATIVE_MODEL_ID,
+        query_vector:move q,rows:move vector_rows}
+    sess.storage.query_hybrid(db,f,r,now,snap,k) catch {_=>fail .Storage}
+}
+fn search(db:sess.storage.Db,f:sess.storage.Filter,ranking:sess.storage.Ranking,json:bool,embedding_path:str,k:u64,model_path:str,no_group:bool) needs {sess.storage.Sqlite,std.sys.Clock,std.sys.Stdio,std.sys.Fs,sess.minilm.Ort,std.os.Libc} fails {CliError} {
+    let t=std.sys.Clock.now()
+    let now=std.sys.Clock.wall().ns/1000000i64
+    let group=if no_group {false} else {sess.storage.maybe_groupable(db,f.host,f.agent) catch {_=>fail .Storage}}
+    let retrieval=sess.storage.Filter{query:f.query.clone(),host:f.host.clone(),agent:f.agent.clone(),workspace:f.workspace.clone(),
+        since:f.since,until:f.until,offset:if group {0i64}else{f.offset},limit:if group {1000i64}else{f.limit},relevance:f.relevance}
+    let results:Option<sess.storage.Results>=if !model_path.is_empty(){try inferred_query(db,retrieval,ranking,now,model_path,k)}
+    else if embedding_path.is_empty(){try sess.storage.query_ranked(db,retrieval,ranking,now)}else{
+        let bytes=load(embedding_path,16777216u64)?
+        let raw=bytes.to_str() catch {_=>fail .Input}
+        let snapshot=std.json.decode<sess.storage.EmbeddingSnapshot>(raw) catch {_=>fail .Input}
+        try sess.storage.query_hybrid(db,retrieval,ranking,now,snapshot,k)
+    }
+    let plain=results ?? {fail .Storage}
+    let page=if group {sess.storage.grouped_page(db,plain,f) catch {_=>fail .Storage}}
+      else {sess.storage.GroupedPage{result:move plain,context:Map.new<i64,sess.storage.LinkedContext>()}}
+    let r=page.result
+    let ms=(std.sys.Clock.now()-t)/1000000u64
+    if !json {
+        for h in r.hits {out("${h.id}  ${terminal_text(h.agent)}  ${terminal_text(h.title)}\n${terminal_text(h.snippet)}")?}
+        out("${r.total} result(s)")?
+        return
+    }
+    let json=std.json.Writer.new()
+    json.begin_object()
+    json.field("total_hits",r.total)
+    json.field("query_time_ms",ms)
+    json.key("hits");json.begin_array()
+    for h in r.hits {
+        json.begin_object();json.field("conversation_id",h.id);json.field_str("agent",h.agent);json.field_str("host",h.host)
+        let title:Option<str>=if h.title.is_empty() { .None } else { .Some(h.title.clone()) }; json.field("title",title)
+        let workspace:Option<str>=if h.workspace.is_empty() { .None } else { .Some(h.workspace.clone()) }; json.field("workspace",workspace)
+        json.field_str("source_path",h.source);json.field_str("preview",h.snippet);json.field_str("snippet",h.snippet)
+        json.field("created_at",h.started);json.field("match_count",h.match_count)
+        let thread:Option<sess.storage.LinkedContext>=try page.context.get(h.id)
+        if thread.is_some() {json.field("linked_thread",thread)}
+        json.end_object()
+    }
+    json.end_array();json.end_object()
+    out(json.finish())?
+}
+@derive(std.Json)
+struct ShownMessage {index:i64,timestamp:i64,role:str,content:str,model:Option<str>,legacy:Option<sess.storage.MessageModel>}
+@derive(std.Json)
+struct ShownPage {id:i64,host:str,agent:str,title:str,workspace:str,offset:i64,total:i64,clipped:bool,legacy_identity_ambiguous:bool,messages:Vec<ShownMessage>}
+fn read_refresh(path:str,host:str,age:i64)->Option<sess.storage.RegisteredSource> needs
+    {sess.storage.Sqlite,std.sys.Clock} fails {CliError} {
+    let d=sess.storage.db_open_read(path) catch {_=>fail .Storage}
+    defer sess.storage.db_close(move d)
+    let cfg=sess.storage.native_config(d) catch {_=>fail .Storage}
+    if !cfg.auto_refresh {return .None}
+    let now=std.sys.Clock.wall().ns/1000000i64
+    for h in cfg.sources {
+        if h.host==host && h.refreshed_ms<=now && now-h.refreshed_ms>=age {
+            return .Some(sess.storage.RegisteredSource{host:h.host.clone(),path:h.path.clone(),mode:h.mode.clone(),refreshed_ms:h.refreshed_ms})
+        }
+    }
+    .None
+}
+fn auto_refresh(path:str,r:sess.storage.RegisteredSource) needs
+    {std.os.Libc,std.sys.Fs,std.sys.Stdio,std.sys.Clock,sess.storage.Sqlite,sess.redaction.Pcre,sess.provider_db.ProviderSqlite} fails {CliError} {
+    let d=sess.storage.db_open(path) catch {_=>fail .Storage}
+    defer sess.storage.db_close(move d)
+    let cfg=sess.storage.native_config(d) catch {_=>fail .Storage}
+    if !cfg.auto_refresh {return}
+    for observed in cfg.sources {
+        if observed.host==r.host && observed.path==r.path && observed.mode==r.mode && observed.refreshed_ms==r.refreshed_ms {
+            index_home(d,Home{host:r.host.clone(),path:r.path.clone(),archive:r.mode=="archive"},"",.None,false,false)?
+            sess.storage.record_refresh(d,r.host,r.path,r.mode,std.sys.Clock.wall().ns/1000000i64) catch {_=>fail .Storage}
+            return
+        }
+    }
+    fail .Storage
+}
+fn command(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,Native,sess.storage.Sqlite,sess.redaction.Pcre,sess.provider_db.ProviderSqlite,sess.minilm.Ort,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,sess.discovery.ProjectPaths,std.sys.Random,RedactionFiles} fails {CliError} {
+    let _=Native.umask(0x3fu32)
+    let directory=""
+    let manifest=""
+    let home=""
+    let archive_home=false
+    let added=Vec.new<sess.storage.SourceLease>()
+    let removed=Vec.new<str>()
+    let cfg_host:Option<str>=.None
+    let cfg_archive:Option<str>=.None
+    let cfg_auto:Option<str>=.None
+    let no_refresh=false
+    let max_age:i64=300000i64
+    let extra_rules=""
+    let action=""
+    let query=""
+    let source_path=""
+    let paths_from=""
+    let receipt_page=0u64
+    let receipt_independent=false
+    let host:Option<str>=.None
+    let agent:Option<str>=.None
+    let workspace:Option<str>=.None
+    let force_global=false
+    let provider:Option<str>=.None
+    let model:Option<str>=.None
+    let usage_hosts=Vec.new<str>()
+    let usage_agents=Vec.new<str>()
+    let usage_providers=Vec.new<str>()
+    let usage_models=Vec.new<str>()
+    let usage_variants=Vec.new<str>()
+    let usage_tasks=Vec.new<str>()
+    let event_rows=false
+    let legacy_provenance=false
+    let usage_provider_family:Option<str>=.None
+    let usage_model_family:Option<str>=.None
+    let usage_token_semantics:Option<str>=.None
+    let bucket="auto"
+    let usage_top=10i64
+    let usage_output=""
+    let offset:i64=0
+    let limit:i64=20
+    let since=std.i64.MIN
+    let until=std.i64.MAX
+    let ranking:sess.storage.Ranking=.Recent
+    let embeddings=""
+    let model_config_path=""
+    let no_semantic=false
+    let no_group=false
+    let rrf:u64=60
+    let migrate=false
+    let redact_output=""
+    let dry=false
+    let recover=false
+    let json=false
+    let i:u64=0
+    while i<args.len() {
+        let arg=args[i]
+        match arg {
+            "--help"|"-h"=>{let _=fail_usage();return 0},
+            "--version"|"-V"=>{out("sess 0.1.1-blood-preview")?;return 0},
+            "--all"|"--global"|"-g"=>{force_global=true},
+            "--no-auto-index"|"--no-refresh"=>{no_refresh=true},
+            "--no-semantic"=>{no_semantic=true},
+            "--recover-opencode-orphans"=>{recover=true},
+            "--no-group"=>{no_group=true},
+            "--json"=>{json=true},
+            "--events"=>{event_rows=true},
+            "--legacy-provenance"=>{legacy_provenance=true},
+            "--dry-run"=>{dry=true},
+            "--receipt-independent-only"=>{receipt_independent=true},
+            "--migrate"=>{migrate=true},
+            "--data-dir"|"--redact-output"|"--manifest"|"--source-home"|"--archive-home"|"--source"|"--paths-from"|"--receipt-page-size"|"--remove-source-home"|"--default-host"|"--archive-mode"|"--auto-refresh"|"--stale-cleanup"|"--max-age-ms"|"--redaction-patterns"|"--embedding-snapshot"|"--native-model-config"|"--rrf-k"|"--host"|"--agent"|"--provider"|"--model"|"--provider-family"|"--model-family"|"--token-semantics"|"--variant"|"--task"|"--bucket"|"--top"|"--html"|"--workspace"|"--ranking"|"--limit"|"--offset"|"--since-ms"|"--until-ms"|"--since"|"--until"=>{
+                i+=1
+                if i>=args.len() {fail .Args}
+                let v=args[i]
+                match arg {
+                    "--data-dir"=>{directory=v.clone()}, "--redact-output"=>{redact_output=v.clone()}, "--manifest"=>{manifest=v.clone()}, "--source-home"|"--archive-home"=>{
+                        if added.len()>=128 {fail .Args}
+                        let kind=arg=="--archive-home"
+                        let h=source_home(v,kind)?
+                        added.push(sess.storage.SourceLease{host:h.host.clone(),path:h.path.clone(),mode:if kind {"archive"}else{"home"}})
+                        if home.is_empty() {archive_home=kind;home=v.clone()}
+                    }, "--redaction-patterns"=>{extra_rules=v.clone()}, "--host"=>{host=.Some(v.clone());usage_hosts.push(v.clone())}, "--source"=>{source_path=v.clone()}, "--paths-from"=>{paths_from=v.clone()}, "--receipt-page-size"=>{receipt_page=v.parse_u64() ?? {fail .Args};if receipt_page==0u64 || receipt_page>256u64 {fail .Args}},
+                    "--agent"=>{let canonical=sess.connectors.normalize_provider(v) ?? {fail .Args};agent=.Some(canonical.clone());usage_agents.push(canonical)},
+                    "--provider"=>{provider=.Some(v.clone());usage_providers.push(v.clone())},
+                    "--model"=>{model=.Some(v.clone());usage_models.push(v.clone())},
+                    "--provider-family"=>{usage_provider_family=.Some(v.clone())},
+                    "--model-family"=>{usage_model_family=.Some(v.clone())},
+                    "--token-semantics"=>{usage_token_semantics=.Some(v.clone())},
+                    "--variant"=>{usage_variants.push(v.clone())}, "--task"=>{usage_tasks.push(v.clone())},
+                    "--bucket"=>{if v!="auto"&&v!="day"&&v!="week"&&v!="month"{fail .Args};bucket=v.clone()},
+                    "--top"=>{usage_top=std.num.parse_i64(v) ?? {fail .Args}}, "--html"=>{usage_output=v.clone()}, "--workspace"=>{if !v.starts_with("/"){fail .Args};workspace=.Some(v.clone())},
+                    "--ranking"=>{ranking=match v {"recent"=>.Recent,"balanced"=>.Balanced,"relevance"=>.Relevance,"newest"=>.Newest,"oldest"=>.Oldest,_=>fail .Args}},
+                    "--embedding-snapshot"=>{embeddings=v.clone()}, "--native-model-config"=>{model_config_path=v.clone()}, "--rrf-k"=>{rrf=v.parse_u64() ?? {fail .Args}},
+                    "--remove-source-home"=>{if removed.len()>=128 || !sess.model.valid_host(v){fail .Args};removed.push(v.clone())},
+                    "--default-host"=>{if !sess.model.valid_host(v){fail .Args};cfg_host=.Some(v.clone())},
+                    "--archive-mode"=>{if v!="on" && v!="off"{fail .Args};cfg_archive=.Some(v.clone())},
+                    "--auto-refresh"=>{if v!="on" && v!="off"{fail .Args};cfg_auto=.Some(v.clone())},
+                    "--stale-cleanup"=>{if v!="off"{fail .Args}},
+                    "--max-age-ms"=>{max_age=std.num.parse_i64(v) ?? {fail .Args};if max_age<0||max_age>31536000000i64{fail .Args}},
+                    "--limit"=>{limit=std.num.parse_i64(v) ?? {fail .Args}}, "--offset"=>{offset=std.num.parse_i64(v) ?? {fail .Args}},
+                    "--since-ms"=>{since=std.num.parse_i64(v) ?? {fail .Args}}, "--until-ms"=>{until=std.num.parse_i64(v) ?? {fail .Args}},
+                    "--since"=>{since=date_arg(v,false)?}, "--until"=>{until=date_arg(v,true)?},
+                    _=>fail .Args,
+                }
+            },
+            _=>{
+                if action.is_empty() {if !(arg=="index"||arg=="search"||arg=="stats"||arg=="usage"||arg=="ui"||arg=="view"||arg=="agents"||arg=="sources"||arg=="embed"||arg=="config"||arg=="redact"){fail .Args};action=arg.clone()}
+                else if (action=="search" || action=="view") && query.is_empty() {query=arg.clone()}
+                else {fail .Args}
+            },
+        }
+        i+=1
+    }
+    if (legacy_provenance && (action!="usage"||!event_rows||usage_hosts.len()>1||usage_agents.len()>1||usage_providers.len()>1||usage_models.len()>1||usage_variants.len()>0||usage_tasks.len()>0)) || (!legacy_provenance&&(usage_provider_family.is_some()||usage_model_family.is_some()||usage_token_semantics.is_some())) {fail .Args}
+    if !usage_output.is_empty() && (json || event_rows || action!="usage"){fail .Args}
+    if action!="usage" && (event_rows || usage_variants.len()>0 || usage_tasks.len()>0){fail .Args}
+    if recover && (action!="index" || home.is_empty() || !paths_from.is_empty()) {fail .Args}
+    if receipt_independent && (action!="index"||paths_from.is_empty()||home.is_empty()||!archive_home||receipt_page!=0u64||recover||usage_hosts.len()!=1){fail .Args}
+    if receipt_page!=0u64 && (paths_from.is_empty()||home.is_empty()||!archive_home||recover) {fail .Args}
+    if !paths_from.is_empty() && (action!="index" || dry || !manifest.is_empty() || host.is_none() || agent.is_some()) {fail .Args}
+    if !source_path.is_empty() && (action!="view" || !query.is_empty() || host.is_none()) {fail .Args}
+    if !model_config_path.is_empty() && ((action!="search" && action!="embed") || no_semantic || !embeddings.is_empty()) {fail .Args}
+    if action=="embed" && (model_config_path.is_empty() || host.is_none()) {fail .Args}
+    if !embeddings.is_empty() && (action!="search" || no_semantic || rrf>10000) {fail .Args}
+    if action!="config" && (removed.len()>0 || cfg_host.is_some() || cfg_archive.is_some() || cfg_auto.is_some() || added.len()>1) {fail .Args}
+    if !home.is_empty() && (action!="sources" && action!="index" && action!="config" || !manifest.is_empty()) {fail .Args}
+    if action=="sources" {
+        if dry || !extra_rules.is_empty() {fail .Args}
+        if !home.is_empty() {list_home(source_home(home,archive_home)?,agent)?}
+        else {list_manifest(manifest,agent)?}
+        return 0
+    }
+    if action.is_empty() || directory.is_empty() {fail .Args}
+    if action=="redact" {
+        if !migrate||host.is_some()||agent.is_some()||workspace.is_some()||!extra_rules.is_empty()||!manifest.is_empty(){fail .Args}
+        return redact_index(directory,redact_output,dry,json)?
+    }
+    if migrate||!redact_output.is_empty(){fail .Args}
+    if dry && action!="index" {fail .Args}
+    if action=="ui" {
+        if !manifest.is_empty() || !extra_rules.is_empty() {fail .Args}
+        return sess.ui.run_scoped(directory,sess.discovery.current_project(force_global)) catch {_=>fail .Output}
+    }
+    if !extra_rules.is_empty() && action!="index" {fail .Args}
+    private_dir(directory)?
+    let path=std.path.join(directory,"sess-blood.sqlite3")
+    let config_write=action=="config" && (added.len()>0||removed.len()>0||cfg_host.is_some()||cfg_archive.is_some()||cfg_auto.is_some())
+    if config_write {
+        for h in added {
+            let guard=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+            std.os.DirFd.close_quiet(move guard)
+        }
+    }
+    if action=="search" && !no_refresh {
+        if host is .Some(h) {
+            if read_refresh(path,h,max_age)? is .Some(registered) {auto_refresh(path,registered)?}
+        }
+    }
+    let opened:Option<sess.storage.Db>=if action=="index" && !dry || action=="embed" || config_write {try sess.storage.db_open(path)} else {try sess.storage.db_open_read(path)}
+    let db=move opened ?? {fail .Storage}
+    defer sess.storage.db_close(move db)
+    if workspace.is_none() && (action=="search" || action=="usage" || action=="stats"){
+        if sess.discovery.current_project(force_global) is .Some(project){
+            let values=sess.storage.project_workspace_values(db) catch {_=>fail .Storage}
+            workspace=.Some(sess.discovery.project_workspace_set(project,values,action=="usage"))
+        }
+    }
+    if action=="config" {
+        let cfg=if config_write {
+            sess.storage.update_config(db,added,removed,cfg_host,cfg_archive,cfg_auto) catch {_=>fail .Storage}
+        } else {sess.storage.native_config(db) catch {_=>fail .Storage}}
+        out(std.json.encode(cfg))?
+    } else if action=="index" {
+        if !dry && paths_from.is_empty() && !extra_rules.is_empty() {sess.storage.fence_custom_redaction(db) catch {_=>fail .Storage}}
+        if !home.is_empty() {
+            let h=source_home(home,archive_home)?
+            h.recover=recover
+            if host is .Some(expected) {if expected!=h.host {fail .Args}}
+            if receipt_page!=0u64 {frozen_file_receipt_page(db,h,paths_from,extra_rules,receipt_page)?}
+            else if !paths_from.is_empty() {receipt_index(db,h,paths_from,extra_rules,receipt_independent)?}
+            else {index_home(db,h,extra_rules,agent,dry,true)?}
+        } else {
+            let cfg=sess.storage.native_config(db) catch {_=>fail .Storage}
+            let h=host ?? cfg.default_host
+            if !manifest.is_empty() {index(db,h,manifest,extra_rules,dry)?}
+            else {
+                let selected:Option<sess.storage.RegisteredSource>=.None
+                for reg in cfg.sources {
+                    if reg.host==h {selected=.Some(sess.storage.RegisteredSource{host:reg.host.clone(),path:reg.path.clone(),mode:reg.mode.clone(),refreshed_ms:reg.refreshed_ms})}
+                }
+                let e=selected ?? {fail .Args}
+                let h=Home{host:e.host.clone(),path:e.path.clone(),archive:e.mode=="archive"}
+                if !paths_from.is_empty() {receipt_index(db,h,paths_from,extra_rules,false)?}
+                else {index_home(db,h,extra_rules,agent,dry,true)?}
+                if !dry && paths_from.is_empty() && agent.is_none() && extra_rules.is_empty() {
+                    sess.storage.record_refresh(db,e.host,e.path,e.mode,std.sys.Clock.wall().ns/1000000i64) catch {_=>fail .Storage}
+                }
+            }
+        }
+    } else if action=="embed" {
+        cache_native(db,host ?? {fail .Args},model_config_path,limit)?
+    } else if action=="search" {
+        search(db,sess.storage.Filter {query:query.clone(),host,agent,workspace,since,until,offset,limit,relevance:false},ranking,json,embeddings,rrf,model_config_path,no_group)?
+    } else if action=="view" {
+        let id=if !source_path.is_empty() {
+            let h=host ?? {fail .Args}
+            let found=sess.storage.view_source_id(db,h,source_path,workspace) catch {_=>fail .Storage}
+            found ?? {fail .Empty}
+        } else {std.num.parse_i64(query) ?? {fail .Args}}
+        let raw:Option<Option<sess.storage.RecallPage>>=try sess.storage.recall_page(db,id,workspace,offset,limit,150000u64)
+        let provided=raw ?? {fail .Storage}
+        let page=provided ?? {fail .Empty}
+        if host is .Some(h) {if h!=page.host {fail .Empty}}
+        let rows=Vec.new<ShownMessage>()
+        for message in page.messages {
+            let legacy=sess.storage.legacy_message_model(db,id,message.index) catch {_=>fail .Storage}
+            let model:Option<str>=if legacy is .Some(m){m.original_model.clone()}else{.None}
+            rows.push(ShownMessage{index:message.index,timestamp:message.timestamp,role:message.role.clone(),content:message.content.clone(),model,legacy})
+        }
+        if json {
+            let ambiguous=sess.storage.legacy_ambiguity(db,id) catch {_=>fail .Storage}
+            let body=std.json.encode(ShownPage{id,legacy_identity_ambiguous:ambiguous,host:page.host.clone(),agent:page.agent.clone(),title:page.title.clone(),
+                workspace:page.workspace.clone(),offset,total:page.total,clipped:page.payload_clipped,messages:move rows})
+            out(body)?
+        } else {
+            let title=terminal_text(page.title)
+            out("$title")?
+            for r in rows {
+                let role=terminal_text(r.role)
+                let body=terminal_text(r.content)
+                if r.model is .Some(m){out("$role [${terminal_text(m)}]: $body")?}
+                else{out("$role: $body")?}
+            }
+        }
+    } else if action=="agents" {
+        let read:Option<Vec<sess.storage.AgentCount>>=try sess.storage.indexed_agents(db,host)
+        let agents=read ?? {fail .Storage}
+        out(std.json.encode(agents))?
+    } else if action=="usage" {
+        if legacy_provenance {
+            let rows=sess.storage.legacy_usage_presentation(db,sess.storage.LegacyUsageSelection{host,agent,workspace,provider,model,
+                family:usage_provider_family,model_family:usage_model_family,token_semantics:usage_token_semantics,since,until,limit,offset}) catch {_=>fail .Storage}
+            let raw=std.json.encode(rows)
+            out("{\"schema\":\"sess.native-stock-v7-usage.v1\",\"events\":$raw}")?
+            return 0u8
+        }
+        let advanced=event_rows || usage_variants.len()>0 || usage_tasks.len()>0 || json || !usage_output.is_empty() || workspace.is_some() || bucket!="auto" || usage_top!=10 || usage_hosts.len()>1 ||
+          usage_agents.len()>1 || usage_providers.len()>1 || usage_models.len()>1
+        if advanced {
+            let f=sess.storage.ReportFilter{hosts:move usage_hosts,agents:move usage_agents,providers:move usage_providers,models:move usage_models,variants:move usage_variants,tasks:move usage_tasks,
+                workspace,since,until,bucket:bucket.clone(),top:usage_top}
+            if event_rows {
+                let rows=sess.storage.usage_events_page(db,f,offset,limit) catch {_=>fail .Storage}
+                let raw=std.json.encode(rows)
+                out("{\"schema\":\"sess.native-usage-events.v1\",\"events\":$raw}")?
+            } else {
+                let report=sess.storage.usage_report(db,f) catch {_=>fail .Storage}
+                if usage_output.is_empty() {out(std.json.encode(report))?} else {usage_html(usage_output,report)?}
+            }
+        } else {
+            let raw:Option<Vec<sess.storage.UsageGroup>>=try sess.storage.usage(db,sess.storage.UsageFilter{host,agent,provider,model,since,until})
+            let groups=raw ?? {fail .Storage}
+            let body=std.json.encode(groups)
+            out("{\"groups\":$body,\"coverage\":\"native provider event records only\",\"cost_unit\":\"reported usd micros\"}")?
+        }
+    } else {
+        let rows:Option<sess.storage.Counts>=try sess.storage.counts_scoped(db,host,workspace)
+        let c=rows ?? {fail .Storage}
+        out("{\"conversations\":${c.conversations},\"messages\":${c.messages}}")?
+    }
+    0
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host,Native,sess.storage.Sqlite,sess.redaction.Pcre,sess.provider_db.ProviderSqlite,sess.minilm.Ort,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,sess.discovery.ProjectPaths,RedactionFiles} {
+        try {
+            let args=std.os.args()
+            if args.len()>0 && args[0]=="verify-migration" {migration_command(args)?} else if args.len()>0 && args[0]=="import-legacy-v7" {import_legacy_command(args)?} else if args.len()>0 && args[0]=="prove-legacy-archive" {legacy_archive_proof_command(args)?} else {command(args)?}
+        } catch {
+            CliError.Args=>fail_usage(),
+            CliError.Private=>{std.sys.Stdio.eprintln("Use a dedicated existing data directory with mode 0700");2u8},
+            _=>{std.sys.Stdio.eprintln("Operation failed; native preview data was not assumed valid");1u8},
+        }
+    }
+}

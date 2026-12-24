@@ -1,0 +1,44 @@
+namespace sess.deploy
+
+priv fn example()->Plan {
+    Plan{schema:"sess-deployment-plan.v1",deployment:"lab",profile:"stage",platform:"Linux-aarch64",
+        commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",install_root:"/opt/sess-native",
+        local_index:"/state/personal",local_source:"/scratch/fixtures/home",local_host:"fixture",
+        archive_index:"/state/hub",archive:.Some(ArchivePlan{mount:"/nas/share",raw_root:"/nas/share/sess",
+            state:"/state/archive",nfs_source:"fixture.invalid:/export",nfs_type:"nfs4",marker:"fixture archive",hosts:["node"]}),
+        recall:[RecallPlan{name:"ro",host:"node",project:.Some("/fixture/proj"),snapshot_dir:"/grants/ro"}]}
+}
+test "native templates pin exact release paths, give receipts separate services, and never stage active keys" {
+    let p=example()
+    let files=render(p)?
+    assert files.len()==9
+    let root=prefix(p)
+    for f in files {
+        assert !f.text.contains("/bin/sh")&&!f.text.contains("ssh-ed25519")&&!f.text.contains("systemctl")
+        if f.name.ends_with(".service"){assert f.text.contains(root)}
+        if f.name.ends_with(".authorized_keys.example"){assert f.text.contains("restrict,command=")&&f.text.contains("INSERT_APPROVED_PUBLIC_KEY")}
+        if f.name=="recall-ro.authorized_keys.example"{
+            assert f.text.contains("--scope-host node --scope-project /fixture/proj")&&!f.text.contains("receive")
+        }
+        if f.name=="sess-native-central-node.service"{
+            assert f.text.contains("check-nas-guard")&&f.text.contains("--no-semantic index --archive-home node=/state/archive/view/node")&&
+                f.text.contains("--paths-from /state/archive/receipts/node.jsonl")
+        }
+    }
+}
+test "deployment rejects paths, host and marker injection, shared snapshot directories and incoherent target claims" {
+    let p=example()
+    p.install_root="/opt/sess%h"
+    assert (try validate(p)) is .Err(.Invalid)
+    p.install_root="/opt/sess-native"
+    p.platform="Darwin-arm64"
+    assert (try validate(p)) is .Err(.Invalid)
+    p.profile="fixture"
+    assert (try validate(p)) is .Ok(_)
+    p.local_source="/state/personal/inject"
+    assert (try validate(p)) is .Err(.Invalid)
+    p.local_source="/scratch/fixtures/home"
+    p.recall.push(RecallPlan{name:"also-ro",host:"node",project:.None,snapshot_dir:"/grants/ro"})
+    assert (try validate(p)) is .Err(.Invalid)
+    assert (try parse_plan(b"{\"schema\":\"a\",\"schema\":\"b\"}")) is .Err(.Invalid)
+}

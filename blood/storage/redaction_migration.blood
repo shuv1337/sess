@@ -1,0 +1,68 @@
+namespace sess.storage
+
+@derive(std.Json)
+pub struct StoredRedactionReport {
+    pub scanned:u64,pub changed:u64,pub titles:u64,pub messages:u64,pub usage:u64,pub counts:Map<str,u64>
+}
+fn counted(r:sess.redaction.Redactor,value:str,mut totals:Map<str,u64>,mut bytes:u64)->str
+    needs {sess.redaction.Pcre} fails {DbError} {
+    bytes+=value.len()
+    if bytes>17179869184u64 {fail .Shape}
+    let safe=sess.redaction.scrub_counted(r,value) catch {_=>fail .Shape}
+    for hit in safe.kinds {
+        let total=totals.get(hit.kind) ?? 0u64
+        totals.insert(hit.kind.clone(),total+hit.count)
+    }
+    safe.text.clone()
+}
+pub fn redaction_audit(db:Db,r:sess.redaction.Redactor)->StoredRedactionReport
+    needs {Sqlite,sess.redaction.Pcre} fails {DbError} {
+    let titles=prepare(db,"SELECT id,coalesce(title,'') FROM conversations ORDER BY id")?
+    defer finalize(move titles)
+    let msgs=prepare(db,"SELECT id,content FROM messages WHERE conversation=?1 ORDER BY seq,id")?
+    defer finalize(move msgs)
+    let have_usage=table_known(db,"usage_facts")?
+    let facts=prepare(db,if have_usage {
+        "SELECT event,coalesce(task,''),coalesce(billing_base_url,'') FROM usage_facts WHERE conversation=?1 ORDER BY event"
+    }else{"SELECT 0,'','' WHERE ?1<0"})?
+    defer finalize(move facts)
+    let seen=0u64;let scanned=0u64;let changed=0u64;let n_title=0u64;let n_messages=0u64;let n_usage=0u64;let used=0u64
+    let count=Map.new<str,u64>()
+    while next(titles)? {
+        let id=Sqlite.read_int(titles.raw,0)
+        if id<=0i64||scanned>=100000u64{fail .Shape}
+        scanned+=1u64
+        let c_changed=false
+        let title=text(titles,1)?
+        let safe=counted(r,title,mut count,mut used)?
+        if safe!=title{
+            n_title+=1u64;c_changed=true
+        }
+        stock_reset(msgs)?;num(msgs,1,id)?
+        while next(msgs)? {
+            seen+=1u64
+            if seen>10000000u64 {fail .Shape}
+            let body=text(msgs,1)?
+            let edit=counted(r,body,mut count,mut used)?
+            if edit!=body {
+                n_messages+=1u64;c_changed=true
+            }
+        }
+        stock_reset(facts)?;num(facts,1,id)?
+        while next(facts)?{
+            seen+=1u64
+            if seen>10000000u64 {fail .Shape}
+            let event=text(facts,0)?
+            if event.is_empty() || event.len()>1024u64 {fail .Shape}
+            let task=text(facts,1)?
+            let url=text(facts,2)?
+            let fixed_task=counted(r,task,mut count,mut used)?
+            let fixed_url=counted(r,url,mut count,mut used)?
+            if fixed_task!=task||fixed_url!=url{
+                n_usage+=1u64;c_changed=true
+            }
+        }
+        if c_changed{changed+=1u64}
+    }
+    StoredRedactionReport{scanned,changed,titles:n_title,messages:n_messages,usage:n_usage,counts:move count}
+}

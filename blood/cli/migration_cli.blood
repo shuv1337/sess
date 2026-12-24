@@ -1,0 +1,72 @@
+namespace sess.cli
+
+fn detached_snapshot(path:str) needs {std.sys.Fs} fails {CliError} {
+    if !safe_piece(path) || path.starts_with("//") {fail .Args}
+    let metadata=std.sys.Fs.lstat(path) catch {_=>fail .Input}
+    if metadata.kind!=.File || (metadata.mode&63)!=0 {fail .Private}
+    for suffix in ["-wal","-shm","-journal"] {
+        try {
+            let _=std.sys.Fs.lstat("$path$suffix")?
+            fail CliError.Input
+        } catch {
+            std.sys.IoError{kind:.NotFound,..}=>{},
+            _=>fail CliError.Input,
+        }
+    }
+}
+fn migration_command(args:[str])->u8
+    needs {std.os.Libc,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,sess.redaction.Pcre} fails {CliError} {
+    if args.len()<3 || args.len()>131 || args.len()%2!=1 {fail .Args}
+    if args[1]==args[2] {fail .Args}
+    detached_snapshot(args[1])?
+    detached_snapshot(args[2])?
+    let proof=Vec.new<sess.storage.MigrationDigest>()
+    let hosts=Map.new<str,bool>()
+    let i=3u64
+    while i<args.len() {
+        if args[i]!="--archive-home" {fail .Args}
+        let h=source_home(args[i+1],true)?
+        i+=2
+        let already:Option<bool>=try hosts.get(h.host)
+        if already.is_some() {fail .Args}
+        hosts.insert(h.host.clone(),true)
+        let root=sess.discovery.open_root(h.path) catch {_=>fail .Input}
+        defer std.os.DirFd.close_quiet(move root)
+        let rows=sess.discovery.archive_inventory(root,h.host) catch {_=>fail .Input}
+        let seen=Map.new<str,str>()
+        for item in rows {
+            if item.kind=="cursor-compound" || item.kind=="opencode-legacy" {
+                let r=sess.discovery.read_composite(root,item,item.relative) catch {_=>fail .Input}
+                if r is .Some(data) {
+                    for witness in data.receipts {
+                        let k=witness.path
+                        let old:Option<str>=try seen.get(k)
+                        if old.is_some() {
+                            if old!=.Some(witness.sha256.clone()) {fail .Input}
+                            continue
+                        }
+                        seen.insert(k.clone(),witness.sha256.clone())
+                        proof.push(sess.storage.MigrationDigest{host:h.host.clone(),path:k.clone(),legacy_sha256:witness.sha256.clone(),new_blake3:witness.blake3.clone()})
+                    }
+                }
+                continue
+            }
+            let raw=if item.kind=="file" {
+                sess.discovery.read_source(root,item.relative,67108864u64) catch {_=>fail .Input}
+            } else if item.kind=="sqlite" {
+                sess.discovery.read_snapshot(root,item.relative) catch {_=>fail .Input}
+            } else {continue}
+            let sha=std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+            let old:Option<str>=try seen.get(item.relative)
+            if old.is_some() {
+                if old!=.Some(sha.clone()) {fail .Input}
+                continue
+            }
+            seen.insert(item.relative.clone(),sha.clone())
+            proof.push(sess.storage.MigrationDigest{host:h.host.clone(),path:item.relative.clone(),legacy_sha256:sha,new_blake3:hash(raw.view_of())})
+        }
+    }
+    let r=sess.storage.migration_report(args[1],args[2],proof) catch {_=>fail .Storage}
+    out(std.json.encode(r))?
+    if r.ready {0u8} else {1u8}
+}

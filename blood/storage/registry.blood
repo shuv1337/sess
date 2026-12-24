@@ -1,0 +1,107 @@
+namespace sess.storage
+
+const REGISTRY_TABLES:str="CREATE TABLE IF NOT EXISTS source_registry(host TEXT PRIMARY KEY, path TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('home','archive')), refreshed_ms INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS native_settings(setting TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS receipt_cursors(host TEXT PRIMARY KEY,log_path TEXT NOT NULL,byte_offset INTEGER NOT NULL,prefix_digest TEXT NOT NULL,last_seq INTEGER NOT NULL);"
+@derive(std.Json)
+pub struct RegisteredSource {pub host:str,pub path:str,pub mode:str,pub refreshed_ms:i64}
+@derive(std.Json)
+pub struct NativeConfig {pub default_host:str,pub archive_mode:bool,pub stale_cleanup:bool,pub auto_refresh:bool,pub sources:Vec<RegisteredSource>}
+pub struct SourceLease {pub host:str,pub path:str,pub mode:str}
+
+fn table_known(db:Db,key:str)->bool needs {Sqlite} fails {DbError} {
+    let s=prepare(db,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+    defer finalize(move s)
+    bind(s,1,key)?
+    let rc=Sqlite.step(s.raw)
+    if rc==100 {return true}
+    if rc!=101 {fail .Read}
+    false
+}
+pub fn native_config(db:Db)->NativeConfig needs {Sqlite} fails {DbError} {
+    let sources=Vec.new<RegisteredSource>()
+    if !table_known(db,"source_registry")? {return NativeConfig{default_host:"local",archive_mode:false,stale_cleanup:false,auto_refresh:false,sources:move sources}}
+    let base=prepare(db,"SELECT host,path,mode,refreshed_ms FROM source_registry ORDER BY host LIMIT 129")?
+    defer finalize(move base)
+    loop {
+        let rc=Sqlite.step(base.raw)
+        if rc==101 {break}
+        if rc!=100 || sources.len()>=128 {fail .Read}
+        sources.push(RegisteredSource{host:text(base,0)?,path:text(base,1)?,mode:text(base,2)?,refreshed_ms:Sqlite.read_int(base.raw,3)})
+    }
+    let settings=prepare(db,"SELECT coalesce((SELECT value FROM native_settings WHERE setting='default_host'),'local'),coalesce((SELECT value FROM native_settings WHERE setting='archive_mode'),'off'),coalesce((SELECT value FROM native_settings WHERE setting='auto_refresh'),'off')")?
+    defer finalize(move settings)
+    if Sqlite.step(settings.raw)!=100 {fail .Read}
+    let host=text(settings,0)?
+    if !sess.model.valid_host(host) {fail .Shape}
+    NativeConfig{default_host:host,archive_mode:text(settings,1)?=="on",stale_cleanup:false,auto_refresh:text(settings,2)?=="on",sources:move sources}
+}
+fn set_native(db:Db,key:str,value:str) needs {Sqlite} fails {DbError} {
+    let s=prepare(db,"INSERT INTO native_settings VALUES(?1,?2) ON CONFLICT(setting) DO UPDATE SET value=excluded.value")?
+    defer finalize(move s)
+    bind(s,1,key)?;bind(s,2,value)?;done(s)?
+}
+pub fn update_config(db:Db,added:[SourceLease],removed:[str],new_host:Option<str>,archive_mode:Option<str>,auto:Option<str>)->NativeConfig
+    needs {Sqlite} fails {DbError} {
+    if added.len>128||removed.len>128 {fail .Shape}
+    exec(db,"BEGIN IMMEDIATE;")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    exec(db,REGISTRY_TABLES)?
+    for h in removed {
+        if !sess.model.valid_host(h) {fail .Shape}
+        let s=prepare(db,"DELETE FROM source_registry WHERE host=?1")?
+        defer finalize(move s)
+        bind(s,1,h)?;done(s)?
+        // Existing corpus rows deliberately survive unregistering a source.
+    }
+    for cfg in added {
+        if !sess.model.valid_host(cfg.host) || !cfg.path.starts_with("/") || cfg.path.len()>2048 ||
+            !(cfg.mode=="home" || cfg.mode=="archive") {fail .Shape}
+        let s=prepare(db,"INSERT INTO source_registry(host,path,mode) VALUES(?1,?2,?3) ON CONFLICT(host) DO UPDATE SET path=excluded.path,mode=excluded.mode,refreshed_ms=CASE WHEN path=excluded.path AND mode=excluded.mode THEN refreshed_ms ELSE 0 END")?
+        defer finalize(move s)
+        bind(s,1,cfg.host)?;bind(s,2,cfg.path)?;bind(s,3,cfg.mode)?;done(s)?
+    }
+    if archive_mode is .Some(m) {
+        if m!="on" && m!="off" {fail .Shape}
+        set_native(db,"archive_mode",m)?
+    }
+    if auto is .Some(m) {
+        if m!="on" && m!="off" {fail .Shape}
+        set_native(db,"auto_refresh",m)?
+    }
+    if new_host is .Some(h) {
+        if !sess.model.valid_host(h) {fail .Shape}
+        let prior=native_config(db)?
+        let old=prior.default_host.clone()
+        if old!=h {
+            for e in prior.sources {if e.host==old || e.host==h {fail .Shape}}
+            let s=prepare(db,"UPDATE conversations SET host=?1 WHERE host=?2 AND NOT EXISTS(SELECT 1 FROM conversations WHERE host=?1)")?
+            defer finalize(move s)
+            let exists=prepare(db,"SELECT 1 FROM conversations WHERE host=?1 LIMIT 1")?
+            defer finalize(move exists)
+            bind(exists,1,h)?
+            if Sqlite.step(exists.raw)!=101 {fail .Shape}
+            bind(s,1,h)?;bind(s,2,old)?;done(s)?
+            set_native(db,"default_host",h)?
+        }
+    }
+    let current=native_config(db)?
+    exec(db,"COMMIT")?
+    current
+}
+pub fn record_refresh(db:Db,h:str,path:str,mode:str,now:i64)->() needs {Sqlite} fails {DbError} {
+    if now<=0i64 {fail .Shape}
+    let s=prepare(db,"UPDATE source_registry SET refreshed_ms=?4 WHERE host=?1 AND path=?2 AND mode=?3 RETURNING host")?
+    defer finalize(move s)
+    bind(s,1,h)?;bind(s,2,path)?;bind(s,3,mode)?;num(s,4,now)?
+    if Sqlite.step(s.raw)!=100 || text(s,0)?!=h {fail .Write}
+    done(s)?
+}
+
+/// An explicit extra redaction policy must not be silently overwritten by an
+/// unattended future refresh using only the built-in redactor.
+pub fn fence_custom_redaction(db:Db)->() needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    exec(db,REGISTRY_TABLES)?
+    set_native(db,"auto_refresh","off")?
+    exec(db,"COMMIT")?
+}

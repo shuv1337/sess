@@ -1,0 +1,202 @@
+namespace sess.recall_route_cli
+
+@derive(Copy,Eq)
+enum CliError {Invalid,Unavailable}
+@derive(std.Json)
+struct Endpoint {
+    route:sess.recall.RecallRoute,profile:str,program:str,program_sha256:str,
+    binding_file:str,binding_sha256:str,revision_file:str,revision_sha256:str,
+}
+@derive(std.Json)
+struct Registry {schema:str,endpoints:Vec<Endpoint>}
+shareable extern service Input {
+    fn poll(@ptr mut items:[u32],n:u32,ms:i32)->i32="poll";
+    fn read(fd:i32,@ptr mut bytes:[u8],len:u64)->i64="read";
+}
+fn file_hash(path:str,digest:str,max:u64)->bool needs {std.sys.Fs} {
+    if !sess.recall.valid_snapshot_scope(path)||!sess.archive.valid_digest(digest){return false}
+    let real:Option<str>=try std.sys.Fs.resolve(path)
+    if real!=.Some(path.clone()){return false}
+    let raw:Option<std.bytes.Bytes>=try std.sys.Fs.read_regular_bounded_nofollow(path,max)
+    let data=raw ?? {return false}
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))==digest
+}
+fn keys(node:std.json.DocNode,allowed:[str])->() fails {CliError} {
+    if !node.is_object()||node.len()!=allowed.len{fail .Invalid}
+    let seen:Vec<str>=[]
+    let iterator=node.fields()
+    while iterator.next(node) is .Some(f) {
+        let key=f.key_str()
+        let known=for k in allowed {if k==key{break true}}else{false}
+        if !known||seen.contains(key){fail .Invalid}
+        seen.push(key.clone())
+    }
+}
+fn strict_registry(bytes:[u8])->() fails {CliError} {
+    let parsed:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions{max_depth:8,surrogates:.Reject})
+    let d=parsed ?? {fail .Invalid}
+    let root=d.root()
+    keys(root,["schema","endpoints"])?
+    let a=root.get("endpoints") ?? {fail .Invalid}
+    if !a.is_array()||a.len()==0||a.len()>16{fail .Invalid}
+    for i in 0u64..a.len(){
+        let row=a.at(i) ?? {fail .Invalid}
+        keys(row,["route","profile","program","program_sha256","binding_file","binding_sha256","revision_file","revision_sha256"])?
+        let route=row.get("route") ?? {fail .Invalid}
+        keys(route,["endpoint","slot","host","project","priority","verify"])?
+    }
+}
+fn load_config(path:str)->Registry needs {std.os.Libc} fails {CliError} {
+    if !sess.recall.valid_snapshot_scope(path){fail .Invalid}
+    let pcs=path.split("/")
+    let filename=pcs[pcs.len()-1]
+    let base=path[..path.len()-filename.len()-1]
+    let probe:Option<std.os.Fd>=try sess.archive_receive.private_snapshot_dir(base)
+    let .Some(root)=move probe else{fail .Unavailable}
+    defer std.os.close_quiet(move root)
+    let load:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,filename,65536)
+    let bytes=load ?? {fail .Unavailable}
+    strict_registry(bytes.view_of())?
+    let config:Option<Registry>=try std.json.decode_bytes<Registry>(bytes.view_of())
+    let r=config ?? {fail .Invalid}
+    if r.schema!="sess-recall-routing.v1"||r.endpoints.len()==0||r.endpoints.len()>16{fail .Invalid}
+    move r
+}
+fn endpoint_cmd(e:Endpoint,allow_stock:bool)->std.sys.Command needs {std.sys.Fs} fails {CliError} {
+    if !file_hash(e.program,e.program_sha256,67108864)||
+       !file_hash(e.binding_file,e.binding_sha256,65536)||
+       !file_hash(e.revision_file,e.revision_sha256,65536){fail .Unavailable}
+    let cmd=std.sys.command(e.program)
+    cmd.cwd="/"
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LANG=C.UTF-8","LC_ALL=C.UTF-8","HOME=/nonexistent"])
+    std.sys.arg(mut cmd,"--serve-stdin")
+    if e.profile=="stock" {
+        if !allow_stock||!e.program.ends_with("/sess-recall"){fail .Invalid}
+        std.sys.arg(mut cmd,"--config");std.sys.arg(mut cmd,e.binding_file)
+    }else if e.profile=="native" {
+        if (!e.program.ends_with("/sess-remote-serve")&&!e.program.ends_with("/sess-remote"))||e.route.verify||e.binding_file!=e.revision_file||
+            !e.binding_file.ends_with("/manifest.json"){fail .Invalid}
+        let dir=e.binding_file[..e.binding_file.len()-14].clone()
+        if !sess.recall.valid_snapshot_scope(dir){fail .Invalid}
+        std.sys.arg(mut cmd,"--snapshot-root");std.sys.arg(mut cmd,dir)
+        std.sys.arg(mut cmd,"--scope-host");std.sys.arg(mut cmd,e.route.host)
+        if e.route.project is .Some(p){
+            std.sys.arg(mut cmd,"--scope-project");std.sys.arg(mut cmd,p)
+        }else{std.sys.arg(mut cmd,"--host-wide")}
+    }else{fail .Invalid}
+    move cmd
+}
+fn exchange(e:Endpoint,wire:str,deadline:u64,allow_stock:bool)->Option<sess.recall.Reply>
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    if wire.len()>4096||std.sys.Clock.now()>=deadline{return .None}
+    let pending:Option<std.sys.Command>=try endpoint_cmd(e,allow_stock)
+    let .Some(cmd)=move pending else{return .None}
+    let opts=std.sys.SpawnOptions{stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let possible:Option<std.sys.IoChild>=try std.sys.spawn_io(cmd,opts)
+    let .Some(child)=move possible else{return .None}
+    // Fixed local executables read stdin first; one <=4096 byte write.
+    // No command, local executable or argv is derived from request JSON.
+    let wrote:Option<()>=try child.write_all(std.bytes.of_str(wire).view_of())
+    if wrote.is_none(){child.abort();return .None}
+    child.close_stdin()
+    let body=std.bytes.Bytes.new()
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=deadline{child.abort();return .None}
+        let read:Option<u64>=try child.read_stdout_within(mut body,deadline-now)
+        let n=read ?? {child.abort();return .None}
+        if body.len()>sess.recall.MAX_OUTPUT{child.abort();return .None}
+        if n==0{break}
+    }
+    let remaining=std.sys.Clock.now()
+    if remaining>=deadline{child.abort();return .None}
+    let after:Option<Option<std.sys.Exit>>=try child.wait_within(deadline-remaining)
+    let .Some(.Some(status))=after else{child.abort();return .None}
+    let done:Option<std.sys.Exit>=try child.wait()
+    let .Code {code}=status else{return .None}
+    if !(done is .Some(.Code{code:code}))||code>1u8||
+       !file_hash(e.binding_file,e.binding_sha256,65536)||
+       !file_hash(e.revision_file,e.revision_sha256,65536){return .None}
+    let text:Option<str>=try body.to_str()
+    let result=text ?? {return .None}
+    .Some(sess.recall.Reply{code,body:result.trim().clone()})
+}
+priv layer FixedLocalRoutes(move r:Registry,allow_stock:bool):sess.recall.FixedRecallEndpoint
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    fn exchange(endpoint:str,wire:str,deadline_ns:u64)->Option<sess.recall.Reply>{
+        for e in r.endpoints{if e.route.endpoint==endpoint{return exchange(e,wire,deadline_ns,allow_stock)}}
+        .None
+    }
+    fn confirm(endpoint:str)->bool{
+        for e in r.endpoints {
+            if e.route.endpoint==endpoint {
+                return file_hash(e.binding_file,e.binding_sha256,65536)&&
+                    file_hash(e.revision_file,e.revision_sha256,65536)
+            }
+        }
+        false
+    }
+}
+fn input()->std.bytes.Bytes needs {Input,std.sys.Clock} fails {CliError} {
+    let deadline=std.sys.Clock.now()+10000000000u64
+    let result=std.bytes.Bytes.new()
+    let bytes:[u8;4096]=[0u8;4096]
+    loop{
+        let now=std.sys.Clock.now()
+        if now>=deadline{fail .Unavailable}
+        let p:[u32;2]=[0u32,1u32]
+        if Input.poll(mut p,1u32,((deadline-now+999999u64)/1000000u64).to_i32())!=1i32||
+           ((p[1]>>16)&17u32)==0u32{fail .Unavailable}
+        let n=Input.read(0i32,mut bytes,std.num.min(4096,sess.recall.MAX_INPUT+1u64-result.len()))
+        if n<0i64{fail .Unavailable}
+        if n==0i64{break}
+        result.push_bytes(bytes[..n.to_u64()])
+        if result.len()>sess.recall.MAX_INPUT{fail .Invalid}
+    }
+    move result
+}
+fn emit(s:str)->() needs {std.sys.Stdio} fails {CliError} {
+    let sent:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    if sent.is_none(){fail .Unavailable}
+}
+fn run(args:[str],allow_stock:bool)->u8 needs {Input,std.os.Libc,std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio}
+   fails {CliError} {
+    if args.len==1&&(args[0]=="--help"||args[0]=="-h"){
+        emit("sess-recall-route --router-config PRIVATE_JSON search|view|verify --json | --rpc-v1")?
+        return 0u8
+    }
+    if args.len<3||args[0]!="--router-config"{fail .Invalid}
+    let spec=load_config(args[1])?
+    if !allow_stock {for item in spec.endpoints {if item.profile!="native"{fail .Invalid}}}
+    let entries:Vec<sess.recall.RecallRoute>=[]
+    for endpoint in spec.endpoints {entries.push(endpoint.route.clone())}
+    let checked:Option<sess.recall.RecallPlan>=try sess.recall.validate_routes(entries[..])
+    let plan=checked ?? {fail .Invalid}
+    let wire=input()?
+    let now=std.sys.Clock.wall().ns/1000000i64
+    let parsed:Option<sess.recall.Request>=if args.len==3&&args[2]=="--rpc-v1"{
+        try sess.recall.decode_rpc(wire.view_of(),now)
+    }else{
+        if args.len!=4||args[3]!="--json"{fail .Invalid}
+        let op:sess.recall.RecallOp=match args[2]{"search"=>.Search,"view"=>.View,"verify"=>.Verify,_=>fail .Invalid}
+        try sess.recall.decode_json(op,wire.view_of(),now)
+    }
+    let req=parsed ?? {fail .Invalid}
+    let response=provide {FixedLocalRoutes(move spec,allow_stock)} {
+        sess.recall.route_remote(plan,req,10000000000u64)
+    }
+    emit(response.body)?
+    response.code
+}
+fn start(allow_stock:bool)->u8 needs {Input,std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Env} {
+    try{run(std.os.args(),allow_stock)?}catch{
+        CliError.Invalid=>{std.sys.Stdio.eprintln("{\"error\":{\"code\":\"invalid_request\",\"message\":\"Invalid local router request\"}}");1u8},
+        CliError.Unavailable=>{std.sys.Stdio.eprintln("{\"error\":{\"code\":\"unavailable\",\"message\":\"Local fixed endpoint unavailable\"}}");1u8},
+    }
+}
+pub fn main()->u8 {
+    provide {Input,std.os.Libc,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemEnv} {start(false)}
+}
+/// Call only from the dedicated differential package entry, never from the
+/// ordinary native coordinator executable.
+pub fn stock_fixture() -> u8 needs {Input,std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Env} {start(true)}

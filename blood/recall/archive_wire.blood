@@ -1,0 +1,68 @@
+namespace sess.recall
+
+fn datetime(ms:i64)->Option<str> {
+    if ms<0i64||ms>std.i64.MAX/1000000i64 {return .None}
+    let t=std.time.Timestamp {ns:ms*1000000i64}
+    let text=std.time.format_civil(std.time.utc(t),"%Y-%m-%dT%H:%M:%S")
+    let fraction=ms%1000i64
+    let zero=if fraction<10i64 {"00"} else if fraction<100i64 {"0"}else{""}
+    .Some("$text.${zero}${fraction}Z")
+}
+
+/// Native server adapter only after the caller supplies authenticated archive
+/// authority. The index digest is a different fact than disk hash success
+/// and carries no assumption from the native local corpus.
+pub fn verify_guarded_archive(root:std.os.Fd,ledger_path:str,query:sess.archive.VerifyInput,max_bytes:u64)
+    ->Reply needs {sess.archive.ArchiveGuard,std.os.Libc,sess.storage.Sqlite} {
+    if !sess.archive.valid_host(query.host)||!sess.archive.valid_rel(query.logical_path)||!sess.archive.valid_digest(query.sha256){
+        return verify_failed("invalid_request")
+    }
+    if !sess.archive.ArchiveGuard.admit(root){return verify_failed("nas_guard_failed")}
+    let looked=try sess.storage.archived_fingerprints(ledger_path,sess.storage.LedgerQuery{host:query.host.clone(),logical_path:query.logical_path.clone(),sha256:query.sha256.clone()})
+    let .Ok(rows)=looked else {return verify_failed("archive_unavailable")}
+    let claims:Vec<sess.archive.ArchiveClaim>=[]
+    for r in rows {
+        let class=match r.raw_class {"raw_live"=>sess.archive.StorageClass.Live,
+            "raw_versioned"=>sess.archive.StorageClass.Version,_=>{continue}}
+        claims.push(sess.archive.ArchiveClaim {host:query.host.clone(),logical_path:query.logical_path.clone(),
+            physical_rel:r.relative.clone(),class,sha256:query.sha256.clone(),first_verified_at:datetime(r.first_at_ms)})
+    }
+    encode_verify(sess.archive.verify_archive(root,query,claims,false,max_bytes))
+}
+fn verify_failed(reason:str)->Reply {
+    encode_verify(sess.archive.VerifyOutcome{verified:false,location:.None,first_verified_at:.None,
+        indexed_digest_match:false,reason:.Some(reason.clone())})
+}
+fn encode_verify(result:sess.archive.VerifyOutcome)->Reply {
+    let w=std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema","sess-verify.v1")
+    w.field_str("corpus","central")
+    w.field_bool("verified",result.verified)
+    let location:Option<str>=match result.location {.Some(.Live)=>.Some("live"),.Some(.Version)=>.Some("versions"),.None=>.None}
+    w.field("location",location)
+    w.field("firstVerifiedAt",result.first_verified_at)
+    w.field_bool("indexedDigestMatch",result.indexed_digest_match)
+    w.field("reason",result.reason)
+    w.end_object()
+    Reply{code:if result.verified{0u8}else{1u8},body:w.finish()}
+}
+
+/// Host-wide archive digest attestations are optional and separate from read
+/// access to a project-specific detached corpus; that scope cannot prove a
+/// logical archive path is eligible. Never grant Verify on a project grant.
+pub fn serve_archive_rpc(input:[u8],wall_ms:i64,root:std.os.Fd,ledger:str,max_bytes:u64)->Reply
+    needs {SnapshotAuthority,sess.archive.ArchiveGuard,std.os.Libc,sess.storage.Sqlite,std.sys.Clock} {
+    let decoded:Option<Request>=try decode_rpc(input,wall_ms)
+    let request=decoded ?? {return failed(.Invalid)}
+    let .Verify(query)=request else{return failed(.Unsupported)}
+    let g=SnapshotAuthority.grant() ?? {return failed(.Unavailable)}
+    if !g.completed||g.revision.is_empty()||g.project_path.is_some()||g.host!=query.host||
+        g.redaction_policy!=sess.redaction.VERSION||!sess.archive.valid_digest(g.expected_sha256)||
+        std.sys.Clock.now()/1000000u64>=g.expires_ms||
+        !SnapshotAuthority.still_authorized(g.revision,g.expected_sha256){return failed(.Unavailable)}
+    let proof=verify_guarded_archive(root,ledger,query,max_bytes)
+    if std.sys.Clock.now()/1000000u64>=g.expires_ms||
+        !SnapshotAuthority.still_authorized(g.revision,g.expected_sha256){return failed(.Unavailable)}
+    move proof
+}

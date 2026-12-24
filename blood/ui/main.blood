@@ -1,0 +1,111 @@
+namespace sess.ui
+// Preserve JSON values while never emitting literal terminal C0/C1 controls.
+fn terminal_json(s:str)->str {
+    let raw=std.json.encode(s)
+    let out=std.bytes.Bytes.new()
+    let hex=b"0123456789abcdef"
+    let i:u64=0
+    while i<raw.len() {
+        let c=raw.byte(i)
+        if c==194u8 && i+1u64<raw.len() && raw.byte(i+1u64)>=128u8 && raw.byte(i+1u64)<=159u8 {
+            let b=raw.byte(i+1u64)
+            out.push_str("\\u00")
+            out.push_byte(hex[(b>>4).to_u64()])
+            out.push_byte(hex[(b&15u8).to_u64()])
+            i+=2u64
+        } else {out.push_byte(c);i+=1u64}
+    }
+    out.into_str_lossy()
+}
+fn out(s:str) needs {std.sys.Stdio} fails {std.sys.IoError} {std.sys.Stdio.write_out(std.bytes.of_str(s))?}
+fn line()->Option<str> needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let raw=std.bytes.Bytes.new()
+    let byte=std.bytes.Bytes.new()
+    while raw.len()<4096u64 {
+        byte.clear()
+        if std.sys.Stdio.read_in_max(mut byte,1u64)?==0u64 {return .None}
+        let c=byte.view_of()[0u64]
+        if c==10u8 {return .Some(raw.into_str_lossy())}
+        if c!=13u8 {raw.push_byte(c)}
+    }
+    .None
+}
+fn browser(db:sess.storage.Db,scope:Option<str>)->u8 needs {std.sys.Stdio,sess.storage.Sqlite} fails {std.sys.IoError,sess.storage.DbError} {
+    let needle=""
+    let offset:i64=0
+    let active:i64=0
+    let msg_offset:i64=0
+    let ids:Vec<i64>=[]
+    out("Sess read-only: /query, next, prev, open NUMBER, more, export, q\n")?
+    loop {
+        out("sess> ")?
+        let .Some(raw)=line()? else {return 0u8}
+        let cmd=raw.trim()
+        if cmd=="q" {return 0u8}
+        if cmd.starts_with("/") || cmd=="next" || cmd=="prev" {
+            if cmd.starts_with("/") {needle=cmd[1..cmd.len()].trim().clone();offset=0i64}
+            else if cmd=="next" && offset<999980i64 {offset+=10i64}
+            else if cmd=="prev" && offset>=10i64 {offset-=10i64}
+            if needle=="" {continue}
+            let f=sess.storage.Filter{query:needle.clone(),host:.None,agent:.None,workspace:scope.clone(),since:0i64,until:std.i64.MAX,offset,limit:10i64,relevance:true}
+            let r=try sess.storage.query(db,f)
+            let .Ok(found)=r else {out("Search refused\n")?;continue}
+            ids.clear()
+            active=0i64
+            for h in found.hits {
+                ids.push(h.id)
+                let i=ids.len();let t=terminal_json(h.title);let s=terminal_json(h.snippet)
+                out("  $i. $t | $s\n")?
+            }
+            let n=found.total
+            out("$n matching sessions\n")?
+            continue
+        }
+        if cmd.starts_with("open ") {
+            let n=cmd[5..cmd.len()].trim().parse_u64() ?? 0u64
+            if n==0 || n>ids.len(){out("Choose a number on this result page.\n")?;continue}
+            active=ids[n-1];msg_offset=0i64
+        }else if cmd=="more" && active>0i64 && msg_offset<999980i64 {msg_offset+=10i64}
+        else if cmd!="export" || active<=0i64 {out("Use /query, next, prev, open NUMBER, more, export, q\n")?;continue}
+        if sess.storage.recall_page(db,active,scope.clone(),msg_offset,10i64,12000u64)? is .Some(p) {
+            let title=terminal_json(p.title)
+            let total=p.total
+            let clipped=if p.payload_clipped {"true"}else{"false"}
+            if cmd=="export" {out("{\"title\":$title,\"total\":$total,\"offset\":$msg_offset,\"clipped\":$clipped,\"messages\":[")?}
+            else {out("$title ($total messages)\n")?}
+            let i:u64=0
+            for m in p.messages {
+                let role=terminal_json(m.role)
+                let body=terminal_json(m.content)
+                let seq=m.index
+                if cmd=="export" {
+                    if i>0u64 {out(",")?}
+                    out("{\"index\":$seq,\"role\":$role,\"content\":$body}")?
+                }else {out("  $seq [$role] $body\n")?}
+                i+=1u64
+            }
+            if cmd=="export" {out("]}\n")?}
+        }
+    }
+}
+pub fn run_args(a:[str])->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,sess.discovery.ProjectPaths} fails {std.sys.IoError,sess.storage.DbError} {
+    if a.len()==1u64 && a[0]=="--help" {out("Usage: sess-ui --data-dir PRIVATE_DIRECTORY\n")?;return 0u8}
+    if a.len()<2u64 || a.len()>3u64 || a[0]!="--data-dir" || !a[1].starts_with("/") {return 2u8}
+    let all=a.len()==3u64
+    if all && a[2]!="--all"{return 2u8}
+    run_scoped(a[1],sess.discovery.current_project(all))?
+}
+pub fn run_scoped(dir:str,project:Option<sess.discovery.ProjectScope>)->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,sess.storage.Sqlite,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,sess.discovery.ProjectPaths} fails {std.sys.IoError,sess.storage.DbError} {
+    for c in dir.split("/") {if c=="." || c==".." {return 2u8}}
+    let info=std.sys.Fs.stat(dir)?
+    if info.kind!=.Dir || (info.mode&0x1ff)!=0x1c0 {return 2u8}
+    let db=sess.storage.recall_open(std.path.join(dir,"sess-blood.sqlite3"))?
+    defer sess.storage.db_close(move db)
+    let scope:Option<str>=if project is .Some(p){.Some(sess.discovery.project_workspace_set(p,sess.storage.project_workspace_values(db)?,false))}else{.None}
+    screen(db,scope)?
+}
+pub fn main()->u8 {
+    provide {std.sys.Host,sess.storage.Sqlite,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,sess.discovery.ProjectPaths} {
+        try {run_args(std.os.args())?} catch {_=>{std.sys.Stdio.eprintln("Read-only browser unavailable");1u8}}
+    }
+}

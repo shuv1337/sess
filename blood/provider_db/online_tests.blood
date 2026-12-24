@@ -1,0 +1,87 @@
+namespace sess.provider_db;
+extern service SnapshotFiles {
+    fn symlink(@ptr source:[u8],@ptr target:[u8])->i32="symlink";
+    fn chmod(@ptr path:[u8],mode:u16)->i32="chmod";
+}
+fn fixture_digest(path:str)->[u8;32] needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=std.sys.Fs.read_regular_bounded(path,4194304)?
+    let state=std.hash.Blake3.new()
+    state.update(data.view_of())
+    state.finish()
+}
+
+test "online provider backup reads committed WAL without reading uncommitted updates" {
+    provide {ProviderSqlite,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-online-wal")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("provider.db")?
+        let writer=open_v2(path,0x01010006)?
+        defer close(move writer)
+        fixed_sql(writer,"PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;CREATE TABLE sessions(id,started_at,parent_session_id,input_tokens,output_tokens);CREATE TABLE messages(id,session_id,role,content,timestamp);INSERT INTO sessions VALUES('safe',1,'parent',3,7);INSERT INTO messages VALUES(1,'safe','user','committed',2);BEGIN IMMEDIATE;UPDATE messages SET content='uncommitted';")?
+        assert existing_regular("${path}-wal")?
+        assert existing_regular("${path}-shm")?
+        assert (try {let _=read_snapshot_details("hermes",path,3)?;false} catch {SourceDbError.MutableSnapshot=>true,_=>false})
+        let db_bytes=fixture_digest(path)?
+        let wal_bytes=fixture_digest("${path}-wal")?
+        let result=read_consistent_details("hermes",path,3)?
+        assert db_bytes==fixture_digest(path)?
+        assert wal_bytes==fixture_digest("${path}-wal")?
+        assert result.len()==1
+        assert result[0].conversation.messages[0].content=="committed"
+        assert result[0].metadata.parent_source_id==.Some("parent")
+        assert result[0].metadata.usage[0].total==10
+        fixed_sql(writer,"COMMIT")?
+        let newer=read_consistent_details("hermes",path,3)?
+        assert newer[0].conversation.messages[0].content=="uncommitted"
+        assert newer[0].metadata.fingerprint!=result[0].metadata.fingerprint
+    }
+}
+
+test "online provider refuses incomplete WAL coordination and cannot create arbitrary files" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-online-reject")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("provider.db")?
+        assert (try {let _=read_consistent_details("hermes",path,3)?;false} catch {SourceDbError.Path=>true,_=>false})
+        assert !existing_regular(path)?
+        setup(path,"CREATE TABLE sessions(id,started_at);")?
+        setup("${path}-wal","CREATE TABLE marker(x);")?
+        assert (try {let _=read_consistent_details("hermes",path,3)?;false} catch {SourceDbError.MutableSnapshot=>true,_=>false})
+        assert !existing_regular("${path}-shm")?
+    }
+}
+
+test "online provider backup fails closed against a concurrently excluded reader" {
+    provide {ProviderSqlite,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-online-locked")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("provider.db")?
+        let writer=open_v2(path,0x01010006)?
+        defer close(move writer)
+        fixed_sql(writer,"CREATE TABLE sessions(id,started_at);CREATE TABLE messages(id,session_id,role,content,timestamp);BEGIN EXCLUSIVE;INSERT INTO sessions VALUES('uncommitted',1)")?
+        assert (try {let _=read_consistent_details("hermes",path,3)?;false} catch {SourceDbError.Busy=>true,_=>false})
+        fixed_sql(writer,"ROLLBACK;")?
+        assert (read_consistent_details("hermes",path,3)?).len()==0
+        assert !existing_regular("${path}-wal")?
+        assert !existing_regular("${path}-shm")?
+    }
+}
+
+test "online provider bypasses neither source permissions nor symlink validation" {
+    provide {ProviderSqlite,Fixtures,SnapshotFiles,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-online-link")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("source.db")?
+        let alias=t.join("alias.db")?
+        setup(path,"CREATE TABLE sessions(id,started_at);CREATE TABLE messages(id,session_id,role,content,timestamp);")?
+        let source=z(path)
+        let target=z(alias)
+        assert SnapshotFiles.symlink(source.view_of(),target.view_of())==0
+        assert (try {let _=read_consistent_details("hermes",alias,3)?;false} catch {SourceDbError.Path=>true,_=>false})
+        assert SnapshotFiles.chmod(source.view_of(),256u16)==0
+        assert (read_consistent_details("hermes",path,3)?).len()==0
+        assert (read_snapshot_details("hermes",path,3)?).len()==0
+        assert !existing_regular("${path}-wal")?
+        assert !existing_regular("${path}-shm")?
+    }
+}

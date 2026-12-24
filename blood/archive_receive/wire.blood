@@ -1,0 +1,70 @@
+namespace sess.archive_receive
+
+pub enum ReceiveHeader { Push(ReceiveInput), Recover(str) }
+
+fn wire_text(obj:std.json.DocNode,k:str)->str fails {PromotionError} {
+    let value=obj.get(k) ?? {fail .Invalid}
+    value.as_str() ?? {fail .Invalid}
+}
+fn wire_keys(obj:std.json.DocNode,known:[str])->() fails {PromotionError} {
+    if !obj.is_object() || obj.len()!=known.len{fail .Invalid}
+    let cursor=obj.fields()
+    let fields:Vec<str>=[]
+    while cursor.next(obj) is .Some(n) {
+        let key=n.key_str()
+        let ok=for permitted in known {if permitted==key{break true}}else{false}
+        if !ok||fields.contains(key){fail .Invalid}
+        fields.push(key.clone())
+    }
+}
+fn frame_size(data:[u8])->u64 fails {PromotionError} {
+    if data.len<4{fail .Invalid}
+    let reader=std.bytes.Reader.new(data)
+    let n=(reader.u32_be() ?? {fail .Invalid}).to_u64()
+    if n==0||n>4096||n>data.len-4{fail .Invalid}
+    n
+}
+/// The transport pins the authenticated host out of band. The payload is a
+/// single 4-byte big-endian JSON length, a strict header and exactly one body.
+pub fn receive_header(data:[u8],bound_host:str)->ReceiveHeader fails {PromotionError} {
+    if !sess.archive.valid_host(bound_host){fail .Refused}
+    let n=frame_size(data)?
+    let parsed:Option<std.json.Doc>=try std.json.Doc.parse_bytes_with(data[4..4+n],std.json.ParseOptions{max_depth:6,surrogates:.Reject})
+    let doc=parsed ?? {fail .Invalid}
+    let h=doc.root()
+    if !h.is_object()||wire_text(h,"schema")?!="sess-native-receive.v1"{fail .Invalid}
+    let key=wire_text(h,"tx")?
+    if !sess.archive.valid_version(key){fail .Invalid}
+    let actual=wire_text(h,"host")?
+    if actual!=bound_host{fail .Refused}
+    match wire_text(h,"op")? {
+        "receive"=>{
+            wire_keys(h,["schema","host","tx","op","logicalPath","sha256","size","receivedAt"])?
+            let rel=wire_text(h,"logicalPath")?
+            let sha=wire_text(h,"sha256")?
+            let at=(h.get("receivedAt") ?? {fail .Invalid}).as_i64() ?? {fail .Invalid}
+            let size=(h.get("size") ?? {fail .Invalid}).as_u64() ?? {fail .Invalid}
+            if size!=data.len-n-4||size>MAX_BODY||at<0||!facts_valid(TransferNames{host:actual.clone(),logical:rel.clone(),tx:key.clone(),sha:sha.clone()}){fail .Invalid}
+            .Push(ReceiveInput{host:move actual,tx:move key,logical_path:move rel,sha256:move sha,received_at:at})
+        },
+        "recover"=>{
+            wire_keys(h,["schema","host","tx","op"])?
+            if data.len!=4+n {fail .Invalid}
+            .Recover(move key)
+        },
+        _=>fail .Invalid,
+    }
+}
+pub fn receive_packet(root:std.os.Fd,state:std.os.Fd,bound_host:str,data:[u8])->PromotionReceipt
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,std.sys.Clock,sess.archive.ArchiveGuard,PromotionControl,PosixArchive} fails {PromotionError} {
+    let h=receive_header(data,bound_host)?
+    match h {
+        .Push(r)=>{
+            let n=frame_size(data)?
+            let wall=std.sys.Clock.wall().ns/1000000i64
+            let incoming=ReceiveInput{tx:r.tx.clone(),host:r.host.clone(),logical_path:r.logical_path.clone(),sha256:r.sha256.clone(),received_at:wall}
+            receive_blob(root,state,incoming,data[4+n..])?
+        },
+        .Recover(tx)=>recover_blob(root,state,bound_host,tx)?,
+    }
+}

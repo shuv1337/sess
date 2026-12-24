@@ -1,0 +1,437 @@
+namespace sess.discovery
+
+@derive(Copy)
+pub enum DiscoveryError { Invalid, Io, Limit, Changed }
+@derive(std.Json)
+pub struct Source {pub provider:str,pub relative:str,pub kind:str}
+struct Layout {provider:str,root:str,rule:str,depth:u64}
+pub const VERSION:str="sess.source-inventory.v1"
+
+fn layouts()->Vec<Layout> {
+    [
+        Layout{provider:"codex",root:".codex/sessions",rule:"codex",depth:7},
+        Layout{provider:"codex",root:".codex/archived_sessions",rule:"codex",depth:7},
+        Layout{provider:"claude_code",root:".claude/projects",rule:"claude",depth:7},
+        Layout{provider:"cursor",root:".cursor/projects",rule:"cursor",depth:8},
+        Layout{provider:"cursor",root:".cursor/chats",rule:"cursor-chats",depth:2},
+        Layout{provider:"pi_agent",root:".pi/agent",rule:"pi",depth:7},
+        Layout{provider:"pi_agent",root:".shuvpi/agent",rule:"pi",depth:7},
+        Layout{provider:"pi_agent",root:".shuvhelm/pi-agent",rule:"pi",depth:7},
+        Layout{provider:"pi_agent",root:".shuvhelm/mate",rule:"pi",depth:7},
+        Layout{provider:"factory",root:".factory",rule:"pi",depth:7},
+        Layout{provider:"oh_my_pi",root:".omp/agent",rule:"pi",depth:7},
+        Layout{provider:"prime_agent",root:".prime/agent",rule:"pi",depth:7},
+        Layout{provider:"shuvlr",root:".shuvlr",rule:"pi",depth:7},
+        Layout{provider:"opencode",root:".local/share/opencode",rule:"opencode",depth:0},
+        Layout{provider:"opencode",root:".local/share/shuvcode",rule:"opencode",depth:0},
+        Layout{provider:"hermes",root:".hermes",rule:"hermes",depth:0},
+        Layout{provider:"antigravity",root:".gemini/antigravity",rule:"antigravity",depth:8},
+        Layout{provider:"antigravity",root:".gemini/antigravity-cli",rule:"antigravity",depth:8},
+        Layout{provider:"antigravity",root:".gemini/antigravity-ide",rule:"antigravity",depth:8},
+        Layout{provider:"s2code",root:".s2code/userdata/transcripts",rule:"s2",depth:0},
+        Layout{provider:"s2code",root:".s2code/transcripts",rule:"s2",depth:0},
+    ]
+}
+fn segment(s:str)->bool {
+    if s.is_empty() || s=="." || s==".." || s.len()>255 {return false}
+    for b in std.bytes.of_str(s).view_of() {
+        if b<32u8 || b==47u8 || b==92u8 || b==127u8 {return false}
+    }
+    true
+}
+pub fn open_root(path:str)->std.os.DirFd needs {std.os.Libc} fails {DiscoveryError} {
+    if !path.starts_with("/") || path=="/" || path.ends_with("/") || path.len()>2048 {fail .Invalid}
+    let root=std.os.DirFd.open_dir_nofollow_bytes(b"/") catch {_=>fail .Io}
+    errdefer std.os.DirFd.close_quiet(move root)
+    let tail=path[1..path.len()].clone()
+    for piece in tail.split("/") {
+        if !segment(piece) {fail .Invalid}
+        let next=root.borrow_dir().open_dir_at_nofollow(piece) catch {_=>fail .Io}
+        std.os.DirFd.close_quiet(move root)
+        root=move next
+    }
+    move root
+}
+fn optional_dirs(d:std.os.BorrowedDirFd, parts:[str], at:u64)->Option<std.os.DirFd>
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if at>=parts.len || at>=32 || !segment(parts[at]) {fail .Invalid}
+    let current:Option<std.os.DirFd>=try {.Some(d.open_dir_at_nofollow(parts[at])?)} catch {
+        std.os.Errno{code}=>{
+            if code==std.os.ENOENT || code==std.os.ENOTDIR || code==std.os.ELOOP {.None}
+            else {fail .Io}
+        },
+    }
+    let .Some(child)=move current else {return .None}
+    if at+1==parts.len {return .Some(move child)}
+    defer std.os.DirFd.close_quiet(move child)
+    optional_dirs(child.borrow_dir(),parts,at+1)?
+}
+fn kind(rule:str, sub:str, name:str)->Option<str> {
+    if name.starts_with(".") {return .None}
+    match rule {
+        "codex"=>{if name.starts_with("rollout-") && (name.ends_with(".jsonl")||name.ends_with(".jsonl.zst")) {.Some("file")} else {.None}},
+        "claude"=>{if name.ends_with(".jsonl") && !sub.is_empty() {.Some("file")} else {.None}},
+        "cursor"=>{
+            if !(sub.contains("/agent-transcripts/") || sub.ends_with("/agent-transcripts")) {.None}
+            else if name.ends_with(".jsonl") && !sub.ends_with("/compaction") {.Some("cursor-compound")}
+            else if sub.ends_with("/compaction") && name.starts_with("segment_") && name.ends_with(".md") {.Some("companion")}
+            else {.None}
+        },
+        "cursor-chats"=>{
+            if sub.split("/").len()!=2 {.None}
+            else if name=="meta.json" {.Some("companion")}
+            else if name=="store.db" {.Some("archive-only")}
+            else {.None}
+        },
+        "legacy-json"=>{
+           if (sub=="session"||sub.starts_with("session/")) && name.ends_with(".json") {.Some("opencode-legacy")}
+           else if (sub.starts_with("message/")||sub.starts_with("part/")) && sub.split("/").len()==2 && name.ends_with(".json") {.Some("companion")}
+           else {.None}
+        },
+        "pi"=>{if (sub.starts_with("sessions/") || sub=="sessions" || (sub.starts_with("agents/") && (sub.contains("/sessions/") || sub.ends_with("/sessions")))) && name.ends_with(".jsonl") {.Some("file")} else {.None}},
+        "opencode"=>{if sub.is_empty() && (name=="opencode.db" || name=="shuvcode.db") {.Some("sqlite")} else {.None}},
+        "hermes"=>{if sub.is_empty() && name=="state.db" {.Some("sqlite")} else {.None}},
+        "antigravity"=>{if sub.is_empty() && name=="conversation_summaries.db" {.Some("sqlite")} else if sub.starts_with("brain/") && sub.ends_with("/.system_generated/logs") && name=="transcript.jsonl" {.Some("file")} else {.None}},
+        "explicit-jsonl"=>{if name.ends_with(".jsonl") {.Some("file")} else {.None}},
+        "s2"=>{if sub.is_empty() && name.ends_with(".jsonl.zst") {.Some("file")} else {.None}},
+        _=>.None,
+    }
+}
+fn descend(rule:str,sub:str,leaf:str)->bool {
+    if (leaf=="compaction"&&rule!="cursor") || leaf=="mcps" || leaf=="node_modules" {return false}
+    if leaf.starts_with(".") && !(rule=="antigravity" && leaf==".system_generated") {return false}
+    if rule=="legacy-json" && sub.is_empty() {return leaf=="session"||leaf=="message"||leaf=="part"}
+    if rule=="legacy-json" && (sub.starts_with("message/")||sub.starts_with("part/")) {return false}
+    if rule=="pi" && sub.is_empty() {return leaf=="agents" || leaf=="sessions"}
+    if rule=="antigravity" && sub.is_empty() {return leaf=="brain"}
+    true
+}
+struct Item {name:str,dtype:u8}
+fn safe_entries(d:std.os.DirFd)->Vec<Item> needs {std.os.Libc} fails {DiscoveryError} {
+    let listed=Vec.new<Item>()
+    let bytes=std.bytes.Bytes.new()
+    let cursor=std.os.DirCursor.new()
+    let scanned:u64=0
+    loop {
+        let step=cursor.next(d,mut bytes,16384u64) catch {_=>fail .Io}
+        let .Some(raw)=step else {break}
+        scanned+=1
+        if scanned>20000 {fail .Limit}
+        if raw.name_len==0 || raw.name_len>255 {continue}
+        let text=std.bytes.Bytes.new()
+        text.push_bytes(bytes.view_of()[raw.name_off..raw.name_off+raw.name_len])
+        let name=text.to_str() catch {_=>continue}
+        if !segment(name) {continue}
+        let dtype=raw.dtype
+        if dtype==0u8 {
+            let st=d.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Changed}
+            let m=std.sys.stat_mode(st)&61440u16
+            dtype=if m==16384u16 {4u8} else if m==32768u16 {8u8} else {10u8}
+        }
+        listed.push(Item{name:name.clone(),dtype})
+    }
+    listed.sort_by_key(|row| row.name.clone())
+    move listed
+}
+struct Budget {entries:u64,results:u64}
+fn walk(d:std.os.DirFd,l:Layout,sub:str,depth:u64,mut seen:Budget,mut out:Vec<Source>)
+    needs {std.os.Libc} fails {DiscoveryError} {
+    let entries=safe_entries(d)?
+    for e in entries {
+        seen.entries+=1
+        if seen.entries>200000 {fail .Limit}
+        if !segment(e.name) {continue}
+        let within=if sub.is_empty() {e.name.clone()} else {"$sub/${e.name}"}
+        let rel="${l.root}/$within"
+        if rel.len()>2048 {fail .Limit}
+        if e.dtype==4u8 && depth<l.depth && descend(l.rule,sub,e.name) {
+            let child=d.borrow_dir().open_dir_at_nofollow(e.name) catch {_=>fail .Changed}
+            {
+                defer std.os.DirFd.close_quiet(move child)
+                walk(child,l,within,depth+1,mut seen,mut out)?
+            }
+        } else if e.dtype==8u8 {
+            if kind(l.rule,sub,e.name) is .Some(t) {
+                seen.results+=1
+                if seen.results>20000 {fail .Limit}
+                out.push(Source{provider:l.provider.clone(),relative:rel,kind:t.clone()})
+            }
+        }
+    }
+}
+pub fn inventory(root:std.os.DirFd)->Vec<Source> needs {std.os.Libc} fails {DiscoveryError} {
+    let sources=Vec.new<Source>()
+    let seen=Budget{entries:0,results:0}
+    for l in layouts() {
+        let maybe=optional_dirs(root.borrow_dir(),l.root.split("/"),0)?
+        if move maybe is .Some(child) {
+            defer std.os.DirFd.close_quiet(move child)
+            walk(child,l,"",0,mut seen,mut sources)?
+        }
+    }
+    for base in [".local/share/opencode",".local/share/shuvcode"] {
+        legacy_inventory(root,base,mut seen,mut sources)?
+    }
+    let root_dirs=safe_entries(root)?
+    for row in root_dirs {
+        if row.dtype==4u8 && (row.name==".t3" || row.name.starts_with(".shuv2code")) && segment(row.name) {
+            let remote="${row.name}/userdata/transcripts"
+            let l=Layout{provider:"s2code",root:remote.clone(),rule:"s2",depth:0}
+            let item=optional_dirs(root.borrow_dir(),remote.split("/"),0)?
+            if move item is .Some(sub) {
+                defer std.os.DirFd.close_quiet(move sub)
+                walk(sub,l,"",0,mut seen,mut sources)?
+            }
+        }
+    }
+    sources
+}
+fn open_file(d:std.os.BorrowedDirFd,p:[str],at:u64)->std.os.Fd
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if at>=p.len || at>=32 || !segment(p[at]) {fail .Invalid}
+    if at+1==p.len {
+        return d.open_at_bytes(std.bytes.of_str(p[at]).view_of(),std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) catch {_=>fail .Io}
+    }
+    let sub=d.open_dir_at_nofollow(p[at]) catch {_=>fail .Io}
+    defer std.os.DirFd.close_quiet(move sub)
+    open_file(sub.borrow_dir(),p,at+1)?
+}
+// Do not let case-folded or normalization aliases create a receipt identity
+// that ordinary directory inventory would never emit. A fresh DirFd avoids
+// disturbing another enumeration; compare raw dirent bytes, not decoded aliases.
+fn exact_child(d:std.os.BorrowedDirFd,name:str)->bool needs {std.os.Libc} fails {DiscoveryError} {
+    let scan=d.open_dir_at_nofollow(".") catch {_=>fail .Io}
+    defer std.os.DirFd.close_quiet(move scan)
+    let buf=std.bytes.Bytes.new()
+    let cursor=std.os.DirCursor.new()
+    let expected=std.bytes.of_str(name)
+    let seen:u64=0
+    loop {
+        let record=cursor.next(scan,mut buf,16384u64) catch {_=>fail .Io}
+        let .Some(row)=record else{return false}
+        seen+=1
+        if seen>20000u64{fail .Limit}
+        if row.name_len!=expected.len(){continue}
+        let equal=true
+        for i in 0u64..row.name_len {
+            if buf.view_of()[row.name_off+i]!=expected.view_of()[i]{equal=false;break}
+        }
+        if equal{return true}
+    }
+}
+fn open_exact_file(d:std.os.BorrowedDirFd,p:[str],at:u64)->std.os.Fd
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if at>=p.len||at>=32||!segment(p[at])||!exact_child(d,p[at])?{fail .Invalid}
+    if at+1==p.len{
+        let file=d.open_at_bytes(std.bytes.of_str(p[at]).view_of(),std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) catch {_=>fail .Io}
+        errdefer std.os.close_quiet(move file)
+        if !exact_child(d,p[at])?{fail .Changed}
+        return move file
+    }
+    let sub=d.open_dir_at_nofollow(p[at]) catch {_=>fail .Io}
+    defer std.os.DirFd.close_quiet(move sub)
+    if !exact_child(d,p[at])?{fail .Changed}
+    open_exact_file(sub.borrow_dir(),p,at+1)?
+}
+pub fn read_source_exact(root:std.os.DirFd,path:str,max:u64)->std.bytes.Bytes
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    if path.len()>2048||max==0||max>67108864{fail .Limit}
+    let fd=open_exact_file(root.borrow_dir(),path.split("/"),0)?
+    defer std.os.close_quiet(move fd)
+    let v=read_timed_fd(fd,max,false)?
+    move v.bytes
+}
+// Dense frozen pages reuse one bounded directory-name snapshot. This is
+// point-in-time identity evidence like ordinary inventory, not an archive scan:
+// only parents of selected claims are enumerated and no file bytes are cached.
+pub struct ExactNameView {priv seen:Map<str,str>,priv names:Map<str,bool>,priv entries:u64}
+pub fn exact_name_view()->ExactNameView {ExactNameView{seen:Map.new<str,str>(),names:Map.new<str,bool>(),entries:0}}
+fn exact_dir_stamp(d:std.os.BorrowedDirFd)->str needs {std.os.Libc} fails {DiscoveryError} {
+    let st=d.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Io}
+    let mt=std.sys.stat_mtime(st);let ct=std.sys.stat_ctime(st)
+    "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}:${mt.sec}:${mt.nsec}:${ct.sec}:${ct.nsec}"
+}
+fn exact_from_view(d:std.os.BorrowedDirFd,parent:str,name:str,mut view:ExactNameView)->bool
+    needs {std.os.Libc} fails {DiscoveryError} {
+    let stamp=exact_dir_stamp(d)?
+    let cached:Option<str>=try view.seen.get(parent)
+    if cached.is_some()&&cached!=.Some(stamp.clone()){fail .Changed}
+    if cached.is_none(){
+        let scan=d.open_dir_at_nofollow(".") catch {_=>fail .Io}
+        defer std.os.DirFd.close_quiet(move scan)
+        let cursor=std.os.DirCursor.new()
+        let buf=std.bytes.Bytes.new()
+        loop {
+            let record=cursor.next(scan,mut buf,16384u64) catch {_=>fail .Io}
+            let .Some(row)=record else{break}
+            view.entries+=1
+            if view.entries>200000u64{fail .Limit}
+            if row.name_len==0u64||row.name_len>255u64{continue}
+            let bytes=std.bytes.Bytes.new()
+            bytes.push_bytes(buf.view_of()[row.name_off..row.name_off+row.name_len])
+            let item=bytes.to_str() catch {_=>continue}
+            if segment(item){view.names.insert("$parent/$item",true)}
+        }
+        if exact_dir_stamp(d)?!=stamp{fail .Changed}
+        view.seen.insert(parent.clone(),stamp)
+    }
+    let exists:Option<bool>=try view.names.get("$parent/$name")
+    exists.is_some()
+}
+fn open_view_file(d:std.os.BorrowedDirFd,p:[str],at:u64,parent:str,mut view:ExactNameView)->std.os.Fd
+    needs {std.os.Libc} fails {DiscoveryError} {
+    if at>=p.len||at>=32||!segment(p[at])||!exact_from_view(d,parent,p[at],mut view)?{fail .Invalid}
+    if at+1==p.len{
+        let file=d.open_at_bytes(std.bytes.of_str(p[at]).view_of(),std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) catch {_=>fail .Io}
+        errdefer std.os.close_quiet(move file)
+        if !exact_from_view(d,parent,p[at],mut view)?{fail .Changed}
+        return move file
+    }
+    let name=p[at]
+    let sub=d.open_dir_at_nofollow(name) catch {_=>fail .Io}
+    defer std.os.DirFd.close_quiet(move sub)
+    if !exact_from_view(d,parent,name,mut view)?{fail .Changed}
+    open_view_file(sub.borrow_dir(),p,at+1,"$parent/$name",mut view)?
+}
+pub fn read_source_exact_view(root:std.os.DirFd,path:str,max:u64,mut view:ExactNameView)->std.bytes.Bytes
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    if path.len()>2048||max==0||max>67108864{fail .Limit}
+    let fd=open_view_file(root.borrow_dir(),path.split("/"),0,"",mut view)?
+    defer std.os.close_quiet(move fd)
+    let v=read_timed_fd(fd,max,false)?
+    move v.bytes
+}
+// Reopen every directory observed by a frozen page after its final read.
+// This catches a changed last-used parent even if no subsequent claim reused
+// the cache. Root is still anchored by the caller, not a pathname traversal.
+pub fn validate_exact_name_view(root:std.os.DirFd,view:ExactNameView)->()
+    needs {std.os.Libc} fails {DiscoveryError} {
+    for (parent,stamp) in view.seen.entries() {
+        if parent.is_empty(){
+            if exact_dir_stamp(root.borrow_dir())?!=stamp{fail .Changed}
+        }else{
+            if !parent.starts_with("/")||parent.len()>2048u64{fail .Invalid}
+            let q=optional_dirs(root.borrow_dir(),parent[1..parent.len()].clone().split("/"),0)?
+            let .Some(dir)=move q else{fail .Changed}
+            defer std.os.DirFd.close_quiet(move dir)
+            if exact_dir_stamp(dir.borrow_dir())?!=stamp{fail .Changed}
+        }
+    }
+}
+// A held directory descriptor remains valid after the visible pathname is
+// replaced. Reject that substitution before committing receipt identity.
+pub fn validate_held_root(root:std.os.DirFd,path:str)->()
+    needs {std.os.Libc} fails {DiscoveryError} {
+    let held=root.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Io}
+    let current=open_root(path)?
+    defer std.os.DirFd.close_quiet(move current)
+    let observed=current.fstatat(".",std.os.AT_SYMLINK_NOFOLLOW) catch {_=>fail .Io}
+    if std.sys.stat_dev(held)!=std.sys.stat_dev(observed)||std.sys.stat_ino(held)!=std.sys.stat_ino(observed){fail .Changed}
+}
+fn same_time(a:std.os.Timespec,b:std.os.Timespec)->bool {a.sec==b.sec&&a.nsec==b.nsec}
+struct Timed {bytes:std.bytes.Bytes,mtime:i64}
+pub fn read_source(root:std.os.DirFd,path:str,max:u64)->std.bytes.Bytes
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let v=read_timed(root,path,max,false)?
+    move v.bytes
+}
+fn read_timed(root:std.os.DirFd,path:str,max:u64,empty:bool)->Timed
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    if path.len()>2048 || max==0 || max>67108864 {fail .Limit}
+    let fd=open_file(root.borrow_dir(),path.split("/"),0)?
+    defer std.os.close_quiet(move fd)
+    read_timed_fd(fd,max,empty)?
+}
+fn read_timed_fd(fd:std.os.Fd,max:u64,empty:bool)->Timed
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let before=fd.fstat() catch {_=>fail .Io}
+    let n=std.sys.stat_size(before)
+    if (std.sys.stat_mode(before)&61440u16)!=32768u16 || n<0 || (!empty&&n==0) || n.to_u64()>max {fail .Limit}
+    // Read the entire verified initial size. The subsequent fstat still
+    // rejects size, mtime or ctime changes before the bytes are hashed.
+    // Avoid reserving 64 KiB and issuing a second EOF read on tiny files.
+    let size=n.to_u64()
+    let body=std.bytes.Bytes.with_capacity(std.num.min(size,65536u64))
+    while body.len()<size {
+        let remaining=size-body.len()
+        let part=std.sys.Fs.read_some_max(fd,mut body,std.num.min(remaining,65536u64)) catch {_=>fail .Io}
+        if part==0 || body.len()>size {fail .Changed}
+    }
+    let post=fd.fstat() catch {_=>fail .Io}
+    if body.len()!=n.to_u64() || std.sys.stat_size(post)!=n ||
+        !same_time(std.sys.stat_mtime(before),std.sys.stat_mtime(post)) ||
+        !same_time(std.sys.stat_ctime(before),std.sys.stat_ctime(post)) {fail .Changed}
+    let stamp=std.sys.stat_mtime(before)
+    if stamp.sec<0 || stamp.sec>9223372036854775i64 {fail .Limit}
+    Timed{bytes:body,mtime:stamp.sec*1000i64+stamp.nsec/1000000i64}
+}
+
+/// For detached imports, refuse WAL, journal and coordination files even
+/// when the base database appears stable. A dangling/symlink sidecar
+/// is a refusal too, not permission to silently ignore uncheckpointed state.
+pub fn read_snapshot(root:std.os.DirFd,relative:str)->std.bytes.Bytes
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    check_no_sidecars(root,relative)?
+    let data=read_source(root,relative,67108864u64)?
+    check_no_sidecars(root,relative)?
+    data
+}
+fn check_no_sidecars(root:std.os.DirFd,relative:str)->() needs {std.os.Libc} fails {DiscoveryError} {
+    let split=std.text.rsplit_once(relative,"/") ?? {fail .Invalid}
+    let selection=optional_dirs(root.borrow_dir(),split.before.split("/"),0)?
+    let .Some(dir)=move selection else {fail .Io}
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries=safe_entries(dir)?
+    for e in entries {
+        if e.name=="${split.after}-wal" || e.name=="${split.after}-shm" || e.name=="${split.after}-journal" {fail .Changed}
+    }
+}
+
+@derive(std.Json)
+struct LegacyExtra {id:str,agent:str,sender_path:str,view_rel:str,origin:Option<str>}
+@derive(std.Json)
+struct LegacyRoots {schema:str,host:str,sender_home:Option<str>,extra_roots:Vec<LegacyExtra>}
+fn extra_rule(p:str)->Option<str> {
+    match p {
+        "codex"=>.Some("codex"),
+        "s2code"=>.Some("s2"),
+        "claude_code"|"cursor"|"factory"|"pi_agent"|"oh_my_pi"|"prime_agent"|"shuvlr"=>.Some("explicit-jsonl"),
+        "opencode"|"hermes"|"antigravity"=>.Some(p.clone()),
+        _=>.None,
+    }
+}
+/// Compatibility for a *materialized* legacy archive view. Metadata is
+/// declarative: it can name an exact ext/<id> beneath the already-authorized
+/// root; it cannot widen that root, follow links or select an outside path.
+pub fn archive_inventory(root:std.os.DirFd,host:str)->Vec<Source>
+    needs {std.os.Libc,std.sys.Fs} fails {DiscoveryError} {
+    let doc=read_source(root,".sess-meta/roots.json",1048576u64)?
+    let text=doc.to_str() catch {_=>fail .Invalid}
+    let meta=std.json.decode<LegacyRoots>(text) catch {_=>fail .Invalid}
+    if meta.schema!="sess-roots.v1" || meta.host!=host || meta.extra_roots.len()>128 {fail .Invalid}
+    let h=open_file_dir(root.borrow_dir(),"home")?
+    defer std.os.DirFd.close_quiet(move h)
+    let base=inventory(h)?
+    let output=Vec.new<Source>()
+    for e in base {output.push(Source{provider:e.provider.clone(),relative:"home/${e.relative}",kind:e.kind.clone()})}
+    let ids=Map.new<str,bool>()
+    let budget=Budget{entries:0,results:output.len()}
+    for r in meta.extra_roots {
+        if !segment(r.id) || r.id.len()>128 || r.id.starts_with(".") || r.view_rel!="ext/${r.id}" {fail .Invalid}
+        let known:Option<bool>=try ids.get(r.id)
+        if known.is_some() {fail .Invalid}
+        ids.insert(r.id.clone(),true)
+        let k=extra_rule(r.agent) ?? {fail .Invalid}
+        let q=optional_dirs(root.borrow_dir(),r.view_rel.split("/"),0)?
+        let .Some(d)=move q else {fail .Io}
+        defer std.os.DirFd.close_quiet(move d)
+        let depth=if k=="s2" || k=="hermes" || k=="opencode" {0u64}else{8u64}
+        let l=Layout{provider:r.agent.clone(),root:r.view_rel.clone(),rule:k,depth}
+        walk(d,l,"",0,mut budget,mut output)?
+        if r.agent=="opencode" {legacy_inventory(root,r.view_rel,mut budget,mut output)?}
+    }
+    output
+}
+fn open_file_dir(d:std.os.BorrowedDirFd,name:str)->std.os.DirFd needs {std.os.Libc} fails {DiscoveryError} {
+    d.open_dir_at_nofollow(name) catch {_=>fail .Io}
+}

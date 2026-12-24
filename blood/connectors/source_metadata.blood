@@ -1,0 +1,210 @@
+namespace sess.connectors;
+
+pub struct UsageEvent {
+    pub id:str, pub timestamp:i64, pub provider:Option<str>, pub model:Option<str>, pub semantics:str,
+    pub input:u64, pub output:u64, pub cache_read:u64, pub cache_write:u64, pub reasoning:u64, pub total:u64,
+    pub reported_total:Option<u64>, pub cost_usd:Option<f64>,
+    pub estimated_usd:Option<f64>=.None, pub cost_kind:str="unknown",
+    pub cost_source:Option<str>=.None, pub billing_base_url:Option<str>=.None,
+    pub billing_mode:Option<str>=.None, pub variant:Option<str>=.None, pub task:Option<str>=.None,
+    pub api_calls:Option<u64>=.None,pub attempts:Option<u64>=.None,
+    pub interval_start:Option<i64>=.None,pub interval_end:Option<i64>=.None,
+}
+pub struct ProviderLink { pub agent:str, pub source_id:str }
+pub struct SourceMetadata {
+    pub fingerprint:str, pub parent_source_id:Option<str>, pub logical_source_id:Option<str>,
+    pub links:Vec<ProviderLink>, pub usage:Vec<UsageEvent>,
+}
+fn digest(p:str,b:[u8])->str {
+    let h=std.hash.Blake3.new()
+    let prefix=std.bytes.of_str("${PARSER_REVISION}${p}")
+    h.update(prefix.view_of())
+    h.update([0u8])
+    h.update(b)
+    let hash=h.finish()
+    "${PARSER_REVISION}:${p}:${std.enc.hex_32(hash)}"
+}
+fn opt_count(n:std.json.DocNode,a:str,b:str)->Option<u64> {
+    if n.get(a) is .Some(v) && v.as_u64() is .Some(k) {return .Some(k)}
+    if b!="" && n.get(b) is .Some(v) {return v.as_u64()}
+    .None
+}
+fn count(n:std.json.DocNode,a:str,b:str)->u64 {opt_count(n,a,b)??0}
+fn aggregate(input:u64,output:u64,read:u64,write:u64)->u64 {
+    std.u64.saturating_add(std.u64.saturating_add(input,output),std.u64.saturating_add(read,write))
+}
+fn remove_cached(input:u64,cache:u64)->u64 {if cache>input {0} else {input-cache}}
+fn measured(u:UsageEvent)->bool {u.total!=0 || u.reasoning!=0 || u.cost_usd.is_some() || u.estimated_usd.is_some() || (u.attempts??0)>0}
+fn take_cost(n:std.json.DocNode)->Option<f64> {
+    let opt:Option<f64>=if n.get("cost") is .Some(cost) {if cost.get("total") is .Some(total) {total.as_f64()} else {cost.as_f64()}}
+      else if n.get("cost_usd") is .Some(cost) {cost.as_f64()}
+      else if n.get("costUsd") is .Some(cost) {cost.as_f64()}
+      else {.None}
+    if opt is .Some(cost) && cost.is_finite() && cost>=0.0f64 { .Some(cost) } else {.None}
+}
+fn put_usage(mut events:Vec<UsageEvent>,mut by_id:Map<str,u64>,move row:UsageEvent) fails {ParseError} {
+    if !measured(row) {return}
+    let seen:Option<u64>=try {.Some(by_id.get(row.id)?)} catch {_=>.None}
+    if seen is .Some(i) {
+        let old=events[i]
+        if row.total>old.total || (row.total==old.total && row.timestamp>old.timestamp) {events[i]=move row}
+        return
+    }
+    if events.len()>=MAX_TURNS {fail .TurnLimit}
+    by_id.insert(row.id.clone(),events.len())
+    events.push(move row)
+}
+fn usage_line(p:str, n:std.json.DocNode, i:u64, mut meta:SourceMetadata,
+    mut by_id:Map<str,u64>,mut suppress:bool,mut provider:Option<str>,mut model:Option<str>) fails {ParseError} {
+    let typ=field(n,"type")
+    if p=="claude_code" {
+        let .Some(m)=n.get("message") else {return}
+        if choose(field(m,"role"),typ)!="assistant" {return}
+        if meta.logical_source_id is .None {meta.logical_source_id=nonempty(field(n,"sessionId"))}
+        let .Some(raw)=m.get("usage") else {return}
+        let model_id=field(m,"model")
+        if model_id!="" {model=nonempty(model_id)}
+        let input=count(raw,"input_tokens","")
+        let output=count(raw,"output_tokens","")
+        let cache_read=count(raw,"cache_read_input_tokens","")
+        let cache_write=count(raw,"cache_creation_input_tokens","")
+        let total=aggregate(input,output,cache_read,cache_write)
+        let id=choose(field(m,"id"),choose(field(n,"requestId"),"line:${i}"))
+        put_usage(mut meta.usage,mut by_id,UsageEvent{id,timestamp:time_field(n,"timestamp"),provider:nonempty(field(m,"provider")),
+            model:model.clone(),semantics:"claude-message-v1",input,output,cache_read,cache_write,reasoning:count(raw,"reasoning_tokens",""),
+            total,reported_total:.Some(total),cost_usd:.None,api_calls:.Some(1),attempts:.Some(1)})?
+        return
+    }
+    if p=="codex" {
+        let .Some(payload)=n.get("payload") else {return}
+        if typ=="session_meta" {
+            provider=nonempty(field(payload,"model_provider"))
+            meta.logical_source_id=nonempty(choose(field(payload,"session_id"),field(payload,"id")))
+            meta.parent_source_id=nonempty(field(payload,"parent_thread_id"))
+            if payload.get("source") is .Some(s) && s.get("subagent") is .Some(a) && a.get("thread_spawn") is .Some(spawn) {
+                if meta.parent_source_id is .None {meta.parent_source_id=nonempty(field(spawn,"parent_thread_id"))}
+                if std.text.starts_with(field(spawn,"agent_role"),"pi-") {
+                    suppress=true
+                    meta.usage=[]
+                }
+            }
+        } else if typ=="turn_context" {
+            model=nonempty(field(payload,"model"))
+        } else if typ=="event_msg" && field(payload,"type")=="token_count" && !suppress {
+            let .Some(info)=payload.get("info") else {return}
+            let .Some(raw)=info.get("last_token_usage") else {return}
+            let cache_read=count(raw,"cached_input_tokens","")
+            let input=remove_cached(count(raw,"input_tokens",""),cache_read)
+            let output=count(raw,"output_tokens","")
+            let reported=opt_count(raw,"total_tokens","")
+            let total=if (reported??0)>0 {reported??0} else {aggregate(input,output,cache_read,0)}
+            let id=if info.get("total_token_usage") is .Some(s) {
+                let signature=count(s,"total_tokens","")
+                "cumulative:${signature}:${count(s,"input_tokens","")}:${count(s,"output_tokens","")}:${count(s,"cached_input_tokens","")}:${cache_read}:${input}:${output}:${count(raw,"reasoning_output_tokens","")}"
+            } else {"line:${i}"}
+            let outer=time_field(n,"timestamp")
+            put_usage(mut meta.usage,mut by_id,UsageEvent{id,timestamp:if outer!=0i64 {outer} else {time_field(payload,"timestamp")},
+              provider:provider.clone(),model:model.clone(),semantics:"codex-last-token-usage-v1",input,output,cache_read,cache_write:0,
+              reasoning:count(raw,"reasoning_output_tokens",""),total,reported_total:reported,cost_usd:.None,api_calls:.Some(1),attempts:.Some(1)})?
+        }
+        return
+    }
+    if p=="s2code" {
+        if field(n,"recordType")!="header" {return}
+        if i!=1 || field(n,"schemaVersion")!="s2code-thread-export.v1" {fail .Header}
+        if n.get("lineage") is .Some(l) {
+            meta.parent_source_id=nonempty(field(l,"parentThreadId"))
+            meta.logical_source_id=nonempty(field(l,"rootThreadId"))
+        }
+        if n.get("providerThreads") is .Some(a) && a.kind()==.Array {
+            for j in 0..a.len() {
+                if a.at(j) is .Some(r) && normalize_provider(field(r,"driver")) is .Some(agent) {
+                    let source_id=field(r,"nativeId")
+                    if source_id!="" {meta.links.push(ProviderLink{agent,source_id})}
+                }
+            }
+        }
+        return
+    }
+    if p=="antigravity" && typ=="PLANNER_RESPONSE" {
+        let .Some(step)=opt_count(n,"step_index","") else {return}
+        let i=count(n,"input_tokens","")
+        let o=count(n,"output_tokens","")
+        let r=count(n,"cache_read_tokens","")
+        let w=count(n,"cache_write_tokens","")
+        put_usage(mut meta.usage,mut by_id,UsageEvent{id:"planner:${step}",timestamp:time_field(n,"created_at"),
+            provider:.Some("antigravity"),model:nonempty(field(n,"model")),semantics:"antigravity-planner",
+            input:i,output:o,cache_read:r,cache_write:w,total:aggregate(i,o,r,w),reasoning:0,reported_total:.None,cost_usd:.None})?
+        return
+    }
+    if p=="cursor" || p=="hermes" || p=="opencode" || p=="antigravity" {return}
+    if typ=="session" || typ=="session_start" || typ=="model_change" {
+        if typ!="model_change" {
+            meta.logical_source_id=nonempty(field(n,"id"))
+            meta.parent_source_id=nonempty(field(n,"parentSession"))
+        }
+        let new_model=field(n,"modelId")
+        let new_provider=field(n,"provider")
+        if new_model!="" {model=nonempty(new_model)}
+        if new_provider!="" {provider=nonempty(new_provider)}
+    } else if typ=="message" && n.get("message") is .Some(m) && field(m,"role")=="assistant" && m.get("usage") is .Some(raw) {
+        let carrier=choose(field(m,"provider"),provider??"")
+        let name=choose(field(m,"model"),choose(field(m,"modelId"),model??""))
+        let api=field(m,"api")
+        let cache_read=count(raw,"cacheRead","cache_read_tokens")
+        let cache_write=count(raw,"cacheWrite","cache_write_tokens")
+        let raw_input=count(raw,"input","inputTokens")
+        let output=count(raw,"output","outputTokens")
+        let is_google=(std.text.eq_ignore_ascii_case(carrier,"google")||std.text.eq_ignore_ascii_case(api,"google-generative-ai")) && cache_read<=raw_input
+        let is_cursor=std.text.eq_ignore_ascii_case(carrier,"cursor")||std.text.eq_ignore_ascii_case(api,"cursor-sdk")
+        let input=if is_google {remove_cached(raw_input,cache_read)} else {raw_input}
+        let reported=opt_count(raw,"totalTokens","total_tokens")
+        let total=if is_cursor || (reported??0)==0 {aggregate(input,output,cache_read,cache_write)} else {reported??0}
+        let outer=time_field(n,"timestamp")
+        let timestamp=if outer==0i64 {time_field(m,"timestamp")} else {outer}
+        let id=choose(field(n,"id"),choose(field(m,"id"),choose(field(m,"responseId"),"line:${i}")))
+        let semantics=if is_cursor {"pi-cursor-component-event"} else if is_google {"pi-google-input-inclusive"} else {"pi-standard"}
+        let estimated=take_cost(raw)
+        put_usage(mut meta.usage,mut by_id,UsageEvent{id:"${id}:${timestamp}",timestamp,provider:nonempty(carrier),model:nonempty(name),
+          semantics,input,output,cache_read,cache_write,reasoning:count(raw,"reasoning","reasoningTokens"),total,reported_total:reported,cost_usd:estimated.clone(),estimated_usd:estimated.clone(),
+          cost_kind:if estimated==.Some(0.0f64) {"source_reported_zero"}else if estimated.is_some(){"source_estimated"}else{"unknown"},
+          cost_source:if estimated.is_some(){.Some("pi_usage.cost.total")}else{.None},api_calls:.Some(1),attempts:.Some(1)})?
+    }
+}
+fn inspect_lines(p:str,bytes:[u8],fingerprint:str)->SourceMetadata fails {ParseError} {
+    let result=SourceMetadata{fingerprint:fingerprint.clone(),parent_source_id:.None,logical_source_id:.None,links:[],usage:[]}
+    let lookup=Map.new<str,u64>()
+    let suppressed=false
+    let provider:Option<str>=.None
+    let model:Option<str>=.None
+    let from:u64=0
+    let i:u64=0
+    while from<bytes.len {
+        let end=from
+        while end<bytes.len && bytes[end]!=10u8 {
+            if end-from>=MAX_LINE {fail .LineLimit}
+            end+=1
+        }
+        let b=trim_bytes(bytes[from..end]); from=end+1; i+=1
+        if b.len==0 {continue}
+        let parsed:Option<std.json.Doc>=try {.Some(std.json.Doc.parse_bytes_with(b,std.json.ParseOptions{max_depth:48})?)}catch{_=>.None}
+        if parsed is .Some(doc) {usage_line(p,doc.root(),i,mut result,mut lookup,mut suppressed,mut provider,mut model)?}
+        else if p!="codex" && p!="antigravity" {fail .Malformed}
+    }
+    if p=="antigravity" {result.usage.sort_by_key(|e| (e.timestamp,e.id.clone()))}
+    result
+}
+/// Bounded, separate source metadata/telemetry extraction. Does not read files
+/// or log transcript, and works for usage-only Antigravity planner streams.
+pub fn inspect_source(provider:str,bytes:[u8])->SourceMetadata fails {ParseError} {
+    let .Some(p)=normalize_provider(provider) else {fail .UnknownProvider}
+    if bytes.len>MAX_SOURCE {fail .SourceLimit}
+    let fingerprint=digest(p,bytes)
+    if bytes.len>=4 && bytes[0]==40u8 && bytes[1]==181u8 && bytes[2]==47u8 && bytes[3]==253u8 {
+        if p!="s2code" && p!="codex" {fail .Archive}
+        let b=try {std.compress.zstd.decompress(bytes,MAX_SOURCE)?} catch {_=>fail ParseError.Archive}
+        inspect_lines(p,b,fingerprint)?
+    } else {
+        inspect_lines(p,bytes,fingerprint)?
+    }
+}

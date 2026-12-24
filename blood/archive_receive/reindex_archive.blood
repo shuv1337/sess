@@ -1,0 +1,145 @@
+namespace sess.archive_receive
+
+pub struct ReindexSpec {pub host:str,pub archive_path:str,pub state_path:str,pub ledger_path:str,pub at_ms:i64}
+struct ReindexEntry {physical:str,logical:str,class:str,sha:str,size:u64}
+
+fn reindex_class(path:str,replica:bool)->Option<(str,str)> fails {PromotionError} {
+    if replica {
+        if !path.ends_with(".db"){return .None}
+        if !sess.archive.valid_rel(path){fail .Invalid}
+        return .Some((path.clone(),"sqlite_replica"))
+    }
+    if path.starts_with("versions/") {
+        let p=path.split("/")
+        if p.len()<4{fail .Invalid}
+        let v=p[1]
+        if v.starts_with("recovered-") {
+            if !sess.archive.valid_archive_id(v[10..]){fail .Invalid}
+        }else if !sess.archive.valid_version(v){fail .Invalid}
+        let logical=path[10+v.len()..].clone()
+        if !sess.archive.valid_rel(logical){fail .Invalid}
+        return .Some((move logical,"raw_versioned"))
+    }
+    if !sess.archive.valid_rel(path){fail .Invalid}
+    .Some((path.clone(),"raw_live"))
+}
+
+fn scan_archive_dir(base:std.os.Fd,dir:std.os.Fd,display:str,prefix:str,replica:bool,depth:u64,
+    mut entries:Vec<ReindexEntry>,mut seen:u64)->()
+    needs {std.os.Libc,std.sys.Fs} fails {PromotionError} {
+    if depth>64||seen>100000{fail .Invalid}
+    // The production Linux path pins enumeration to the open directory.
+    // Darwin's disposable fixture uses a verified absolute synthetic path.
+    let kernel_path=if std.os.linux(){"/proc/self/fd/${raw(dir)}"}else{display.clone()}
+    let found:Option<Vec<std.sys.DirEntry>>=try std.sys.Fs.list(kernel_path)
+    let list=found ?? {fail .Read}
+    for item in list {
+        seen+=1
+        if seen>100000{fail .Invalid}
+        if item.name.starts_with(".sess-stage-")||item.name.starts_with(".sess-xfer-")||
+            item.name.starts_with(".sess-tmp-")||item.name.starts_with(".sess-import-")||item.name==".sess-meta"{continue}
+        let _=name(item.name)?
+        let rel=if prefix.is_empty(){item.name.clone()}else{"$prefix/${item.name}"}
+        if item.kind==.Dir {
+            let fd:Option<std.os.Fd>=try std.os.openat(dir,item.name,std.os.O_RDONLY|std.os.O_NONBLOCK|
+                std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)
+            let .Some(next)=move fd else{fail .Refused}
+            defer std.os.close_quiet(move next)
+            if filetype(next)?!=DIR{fail .Refused}
+            scan_archive_dir(base,next,"$display/${item.name}",rel,replica,depth+1,mut entries,mut seen)?
+        }else if item.kind==.File {
+            if reindex_class(rel,replica)? is .Some((logical,class)){
+                let prior:Option<u64>=try sess.archive.size_at(base,rel)
+                let size=prior ?? {fail .Read}
+                let parsed:Option<str>=try sess.archive.digest_at(base,rel,1073741824)
+                let sha=parsed ?? {fail .Read}
+                let after:Option<u64>=try sess.archive.size_at(base,rel)
+                if after!=.Some(size){fail .Conflict}
+                entries.push(ReindexEntry{physical:move rel,logical:move logical,class:move class,sha:move sha,size})
+            }
+        }
+    }
+}
+
+fn existing_directory(parent:std.os.Fd,p:[str],at:u64)->Option<std.os.Fd> needs {std.os.Libc} fails {PromotionError} {
+    if at>=p.len||at>65{fail .Invalid}
+    let _=name(p[at])?
+    let opened=try std.os.openat(parent,p[at],std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)
+    match move opened {
+        .Err(e)=>{if e.code!=2i32{fail .Refused};.None},
+        .Ok(d)=>{
+            errdefer std.os.close_quiet(move d)
+            if filetype(d)?!=DIR{fail .Refused}
+            if at+1==p.len{return .Some(move d)}
+            let down=existing_directory(d,p,at+1)?
+            std.os.close_quiet(move d)
+            move down
+        },
+    }
+}
+
+fn reindex_replica_link(state:std.os.Fd,q:ReindexSpec,path:str)->()
+    needs {std.os.Libc,std.sys.Random,PosixArchive} fails {PromotionError} {
+    let p=path.split("/")
+    let ds:Vec<str>=["view",q.host.clone()]
+    for i in 0u64..p.len()-1 {ds.push(p[i].clone())}
+    let dir=make_parent(state,ds,0)?
+    defer std.os.close_quiet(move dir)
+    let id=stable_name()?
+    let tmp=".link-$id"
+    let target="${q.state_path}/replica/${q.host}/$path"
+    let linked:Option<i32>=try PosixArchive.symlink_at(nbytes(target)?,raw(dir),name(tmp)?)
+    if linked!=.Some(0i32){fail .Write}
+    let installed:Option<i32>=try PosixArchive.rename_at(raw(dir),name(tmp)?,raw(dir),name(p[p.len()-1])?)
+    if installed!=.Some(0i32){
+        let removed:Option<i32>=try PosixArchive.unlink_at(raw(dir),name(tmp)?,0u32)
+        if removed.is_none(){fail .Write}
+        fail .Conflict
+    }
+    sync(dir)?
+}
+
+pub fn reindex_archive(root:std.os.Fd,state:std.os.Fd,q:ReindexSpec)->u64
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,PosixArchive,sess.archive.ArchiveGuard,sess.storage.Sqlite}
+    fails {PromotionError} {
+    if !sess.archive.valid_host(q.host)||!q.archive_path.starts_with("/")||!q.state_path.starts_with("/")||q.at_ms<0 {fail .Invalid}
+    checked(root)?
+    let lock=lock_host(state,q.host)?
+    defer std.os.close_quiet(move lock)
+    let rows:Vec<ReindexEntry>=[]
+    let seen:u64=0
+    let raw_dir=existing_directory(root,["raw",q.host.clone()],0)?
+    if move raw_dir is .Some(dir){
+        defer std.os.close_quiet(move dir)
+        scan_archive_dir(dir,dir,"${q.archive_path}/raw/${q.host}","",false,0,mut rows,mut seen)?
+    }
+    let replica_dir=existing_directory(state,["replica",q.host.clone()],0)?
+    if move replica_dir is .Some(dir){
+        defer std.os.close_quiet(move dir)
+        scan_archive_dir(dir,dir,"${q.state_path}/replica/${q.host}","",true,0,mut rows,mut seen)?
+    }
+    let metadata=existing_directory(root,["raw",q.host.clone(),".sess-meta"],0)?
+    if move metadata is .Some(meta){
+        defer std.os.close_quiet(move meta)
+        let body=fragment(meta,"roots.json",65536)?
+        if body is .Some(b){
+            if !stock_roots_valid(b.view_of(),q.host){fail .Refused}
+            publish_roots_locked(root,state,q.host,b.view_of())?
+        }
+    }
+    for item in rows {
+        checked(root)?
+        let written:Option<()>=try sess.storage.record_archive_transaction(q.ledger_path,sess.storage.LedgerTransaction{
+            host:q.host.clone(),logical:item.logical.clone(),at:q.at_ms,members:[sess.storage.LedgerWrite{
+             relative:item.physical.clone(),raw_class:item.class.clone(),sha256:item.sha.clone(),size:item.size.to_i64()}]})
+        if written.is_none(){fail .Write}
+        if item.class=="raw_versioned"{continue}
+        append_compat_receipt(state,LegacyReceipt{schema:"sess-receipt.v1",host:q.host.clone(),logical_path:item.logical.clone(),
+            physical_rel:item.physical.clone(),storage_class:item.class.clone(),size_bytes:item.size,sha256:item.sha.clone(),
+            received_at:q.at_ms,source:"reconcile"})?
+        if item.class=="sqlite_replica"{reindex_replica_link(state,q,item.logical)?}
+        else{publish_view_locked(root,state,q.archive_path,q.host,item.logical)?}
+    }
+    checked(root)?
+    rows.len()
+}

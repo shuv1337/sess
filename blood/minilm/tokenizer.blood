@@ -1,0 +1,147 @@
+namespace sess.minilm
+
+@derive(Copy)
+pub enum ModelError { Tokenizer, Model, Bounds, Inference }
+pub const HUB_REVISION:str="d13954661f83248295ba75c1ed411eef3b7b936e"
+pub const MODEL_SHA256:str="bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5"
+pub const VOCAB_SHA256:str="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+pub const MAX_TOKENS:u64=256
+pub struct Tokenizer {priv vocab:Map<str,i64>}
+pub struct TensorInput {pub input_ids:Vec<i64>,pub attention_mask:Vec<i64>,pub token_type_ids:Vec<i64>}
+pub fn parse_vocab(raw:str)->Tokenizer fails {ModelError} {
+    if raw.len()>1048576 || raw.is_empty() {fail .Bounds}
+    let vocab=Map.new<str,i64>()
+    let n:u64=0
+    for row in raw.split("\n") {
+        if row.is_empty() {continue}
+        if row.len()>256 || n>=30522 {fail .Tokenizer}
+        let duplicate:Option<i64>=try vocab.get(row)
+        if duplicate.is_some() {fail .Tokenizer}
+        vocab.insert(row.clone(),n.to_i64())
+        n+=1
+    }
+    if n!=30522 {fail .Tokenizer}
+    let p:Option<i64>=try vocab.get("[PAD]")
+    let unk:Option<i64>=try vocab.get("[UNK]")
+    let cls:Option<i64>=try vocab.get("[CLS]")
+    let sep:Option<i64>=try vocab.get("[SEP]")
+    let mask:Option<i64>=try vocab.get("[MASK]")
+    if p!=.Some(0i64) || unk!=.Some(100i64) || cls!=.Some(101i64) || sep!=.Some(102i64) || mask!=.Some(103i64) {fail .Tokenizer}
+    Tokenizer{vocab:move vocab}
+}
+fn classify(c:u32)->u32 {
+    let lo:u64=0;let hi:u64=CLASSES.len()
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let (a,b,k)=CLASSES[mid]
+        if c<a {hi=mid} else if c>b {lo=mid+1} else {return k}
+    }
+    0u32
+}
+fn decompose(c:u32,mut result:std.bytes.Bytes) {
+    if c>=44032u32 && c<=55203u32 {
+        let k=c-44032u32
+        let _=result.push_scalar(4352u32+k/588u32)
+        let _=result.push_scalar(4449u32+(k%588u32)/28u32)
+        let t=k%28u32
+        if t>0 {let _=result.push_scalar(4519u32+t)}
+        return
+    }
+    let lo:u64=0;let hi:u64=ACCENTS.len()
+    while lo<hi {
+        let m=(lo+hi)/2
+        let (id,s)=ACCENTS[m]
+        if c<id {hi=m} else if c>id {lo=m+1} else {result.push_str(s);return}
+    }
+    if classify(c)!=2u32 {let _=result.push_scalar(c)}
+}
+fn chinese(c:u32)->bool {
+   (c>=19968u32&&c<=40959u32)||(c>=13312u32&&c<=19903u32)||(c>=131072u32&&c<=173791u32)||
+   (c>=173824u32&&c<=177983u32)||(c>=177984u32&&c<=178207u32)||(c>=178208u32&&c<=183983u32)||
+   (c>=63744u32&&c<=64255u32)||(c>=194560u32&&c<=195103u32)
+}
+fn ascii_punct(c:u32)->bool {(c>=33u32&&c<=47u32)||(c>=58u32&&c<=64u32)||(c>=91u32&&c<=96u32)||(c>=123u32&&c<=126u32)}
+fn normalize(input:str)->str {
+    let lowered=std.text.lower(input)
+    let clean=std.bytes.Bytes.new()
+    let at:u64=0
+    while at<lowered.len() {
+        let x=std.text.decode_char(lowered,at)
+        at+=x.len
+        let c=x.c
+        let t=classify(c)
+        if c==65533u32 || c==0u32 {continue}
+        if c==32u32 || c==9u32 || c==10u32 || c==13u32 || t==4u32 {clean.push_byte(32u8);continue}
+        if t==3u32 || t==2u32 {continue}
+        if chinese(c) || t==1u32 || ascii_punct(c) {
+            clean.push_byte(32u8);decompose(c,mut clean);clean.push_byte(32u8)
+        } else {decompose(c,mut clean)}
+    }
+    clean.into_str_lossy()
+}
+fn wordpiece(tok:Tokenizer,w:str)->Vec<i64> {
+    let parts=Vec.new<i64>()
+    let bounds=Vec.new<u64>()
+    let b:u64=0
+    while b<w.len() {
+        bounds.push(b)
+        b+=std.text.decode_char(w,b).len
+        if bounds.len()>100 {return [100i64]}
+    }
+    bounds.push(w.len())
+    let at:u64=0
+    while at+1<bounds.len() {
+        let end:u64=bounds.len()-1
+        let match_id:Option<i64>=.None
+        while end>at {
+            let piece=w[bounds[at]..bounds[end]].clone()
+            let sought=if at==0 {piece.clone()}else{"##$piece"}
+            let result:Option<i64>=try tok.vocab.get(sought)
+            if result.is_some() {match_id=result;break}
+            end-=1
+        }
+        let .Some(id)=match_id else {return [100i64]}
+        parts.push(id)
+        at=end
+    }
+    parts
+}
+fn pieces(tok:Tokenizer,text:str,mut ids:Vec<i64>)->() {
+    let t=normalize(text)
+    for word in t.split(" ") {
+        if word.is_empty() {continue}
+        for id in wordpiece(tok,word) {
+            if ids.len()>=MAX_TOKENS-1 {return}
+            ids.push(id)
+        }
+    }
+}
+fn special_id(s:str,at:u64)->Option<(i64,u64)> {
+    let rest=s[at..s.len()].clone()
+    for pair in [("[PAD]",0i64),("[UNK]",100i64),("[CLS]",101i64),("[SEP]",102i64),("[MASK]",103i64)] {
+        let (name,id)=pair
+        if rest.starts_with(name) {return .Some((id,name.len()))}
+    }
+    .None
+}
+pub fn encode(tok:Tokenizer,s:str)->TensorInput {
+    let lim=std.num.min(s.len(),1000u64)
+    while lim<s.len() && !s.is_char_boundary(lim) {lim-=1}
+    let clipped=s[..lim].clone()
+    let ids=Vec.new<i64>()
+    ids.push(101i64)
+    let start:u64=0;let cur:u64=0
+    while cur<clipped.len() && ids.len()<MAX_TOKENS-1 {
+        if special_id(clipped,cur) is .Some(pos) {
+            pieces(tok,clipped[start..cur],mut ids)
+            if ids.len()<MAX_TOKENS-1 {ids.push(pos.0)}
+            cur+=pos.1
+            start=cur
+        } else {cur+=std.text.decode_char(clipped,cur).len}
+    }
+    if ids.len()<MAX_TOKENS-1 {pieces(tok,clipped[start..clipped.len()],mut ids)}
+    ids.push(102i64)
+    let mask=Vec.new<i64>();let types=Vec.new<i64>()
+    for _ in ids {mask.push(1i64);types.push(0i64)}
+    TensorInput{input_ids:move ids,attention_mask:move mask,token_type_ids:move types}
+}

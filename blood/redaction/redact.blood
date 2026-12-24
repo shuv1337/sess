@@ -1,0 +1,214 @@
+namespace sess.redaction
+
+// Defensive only: bound parsing and refuse persistence on any pattern or
+// resource error. No credentials are validated, decoded, or contacted.
+pub const VERSION:str="native-conservative-v2"
+const ITEM_LIMIT:u64=1048576
+const MATCH_LIMIT:u64=4096
+
+pub extern service Pcre {
+    fn compile(@ptr pattern:[u8],length:u64,options:u32,@ptr mut status:[i32],@ptr mut offset:[u64],ctx:u64)->u64 = "pcre2_compile_8";
+    fn release(code:u64) = "pcre2_code_free_8";
+    fn match_data(code:u64,ctx:u64)->u64 = "pcre2_match_data_create_from_pattern_8";
+    fn free_data(data:u64) = "pcre2_match_data_free_8";
+    fn settings(ctx:u64)->u64 = "pcre2_match_context_create_8";
+    fn free_settings(ctx:u64) = "pcre2_match_context_free_8";
+    fn limit(ctx:u64,n:u32)->i32 = "pcre2_set_match_limit_8";
+    fn depth(ctx:u64,n:u32)->i32 = "pcre2_set_depth_limit_8";
+    fn heap(ctx:u64,n:u32)->i32 = "pcre2_set_heap_limit_8";
+    fn find(code:u64,@ptr data:[u8],size:u64,start:u64,options:u32,match_data:u64,ctx:u64)->i32 = "pcre2_match_8";
+    fn locations(data:u64)->u64 = "pcre2_get_ovector_pointer_8";
+    fn copy(@ptr mut output:[u64],src:u64,size:u64)->u64 = "memcpy";
+}
+@derive(Copy,Eq)
+pub enum RedactError { Bounds, Engine }
+
+struct Rule {kind:str,pattern:str,group:u64}
+pub linear struct Redactor {priv rules:Vec<Compiled>,priv settings:u64}
+struct Compiled {kind:str,code:u64,data:u64,group:u64}
+pub struct Clean {pub text:str,pub count:u64}
+
+fn rules()->Vec<Rule> {
+    // Capture only the confidential part of an assignment or header when
+    // possible; broad malformed/truncated PEM is deliberately fail-closed.
+    [
+        Rule{kind:"private_key",pattern:"(?is)-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:.*?-----END (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|[^\\r\\n]*(?:(?:\\r?\\n|\\\\n)[A-Za-z0-9+/=]{16,80})*)",group:0},
+        Rule{kind:"bearer_token",pattern:"(?i)Authorization\\\\?[\"']?[ \\t]*:[ \\t]*\\\\?[\"']?Bearer[ \\t]+([A-Za-z0-9._~+/=-]{8,})",group:1},
+        Rule{kind:"basic_auth",pattern:"(?i)Authorization\\\\?[\"']?[ \\t]*:[ \\t]*\\\\?[\"']?Basic[ \\t]+([A-Za-z0-9+/=]{8,})",group:1},
+        Rule{kind:"anthropic_api_key",pattern:"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}",group:0},
+        Rule{kind:"stripe_key",pattern:"(?<![A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9]{16,}",group:0},
+        Rule{kind:"slack_token",pattern:"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}",group:0},
+        Rule{kind:"google_api_key",pattern:"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}",group:0},
+        Rule{kind:"npm_token",pattern:"(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}",group:0},
+        Rule{kind:"gitlab_token",pattern:"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}",group:0},
+        Rule{kind:"openai_api_key",pattern:"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{15,}[A-Za-z0-9]",group:0},
+        Rule{kind:"github_token",pattern:"(?<![A-Za-z0-9_-])(?:gh[opusr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",group:0},
+        Rule{kind:"aws_secret_access_key",pattern:"(?im)(?:^|[^A-Z0-9_.-])aws_secret_access_key[ \\t]*[:=][ \\t]*([^\\r\\n]+)",group:1},
+        Rule{kind:"aws_access_key_id",pattern:"\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b",group:0},
+        Rule{kind:"jwt",pattern:"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]*)?",group:0},
+        Rule{kind:"url_password",pattern:"(?i)\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:([^@\\s/]+)@",group:1},
+        Rule{kind:"credential",pattern:"(?im)(?:^|[^A-Z0-9_.-])(?:export[ \\t]+|--)?[\\\\\"']?[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_.-]*[\\\\\"']?[ \\t]*(?:[:=](?!=)|(?<=-)[ \\t]+)[ \\t]*([^\\r\\n]+)",group:1},
+        Rule{kind:"credential",pattern:"(?i)--[A-Z0-9-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API-?KEY|PRIVATE-?KEY|CREDENTIAL)[A-Z0-9-]*[ \\t]+([^\\r\\n]+)",group:1},
+        Rule{kind:"credential",pattern:"\\*\\*\\*REDACTED:[A-Za-z0-9_-]+\\*\\*\\*[\"'\x60]?[ \\t]*(?:\\|\\||\\?\\?)[ \\t]*([\"'\x60][^\\r\\n]*)",group:1},
+    ]
+}
+
+fn open_rule(r:Rule)->Compiled needs {Pcre} fails {RedactError} {
+    let src=std.bytes.of_str(r.pattern)
+    let status:[i32;1]=[0i32]
+    let offset:[u64;1]=[0u64]
+    let code=Pcre.compile(src.view_of(),src.len(),0,mut status,mut offset,0)
+    if code==0 {fail .Engine}
+    let buf=Pcre.match_data(code,0)
+    if buf==0 {Pcre.release(code);fail .Engine}
+    Compiled {kind:r.kind.clone(),code,data:buf,group:r.group}
+}
+fn free_rules(list:[Compiled]) needs {Pcre} {
+    for r in list {Pcre.free_data(r.data);Pcre.release(r.code)}
+}
+pub fn make()->Redactor needs {Pcre} fails {RedactError} {
+    make_with_extra("")?
+}
+pub fn make_with_extra(contents:str)->Redactor needs {Pcre} fails {RedactError} {
+    if contents.len()>65536 {fail .Bounds}
+    let state=Pcre.settings(0)
+    if state==0 {fail .Engine}
+    errdefer Pcre.free_settings(state)
+    if Pcre.limit(state,150000)!=0 || Pcre.depth(state,256)!=0 || Pcre.heap(state,4096)!=0 {fail .Engine}
+    let compiled=Vec.new<Compiled>()
+    errdefer free_rules(compiled)
+    for r in rules() {compiled.push(open_rule(r)?)}
+    let n:u64=0
+    for raw in contents.split("\n") {
+        let line=if raw.ends_with("\r") {raw[..raw.len()-1u64].clone()} else {raw.clone()}
+        if line.trim().is_empty() || line.trim().starts_with("#") {continue}
+        n+=1
+        if n>128 {fail .Bounds}
+        let kv=std.text.split_once(line,"\t") ?? {fail .Engine}
+        let kind=kv.before.clone()
+        let pattern=kv.after.clone()
+        if kind.is_empty() || kind.len()>64 || pattern.is_empty() || pattern.len()>4096 {fail .Bounds}
+        for c in std.bytes.of_str(kind).view_of() {
+            if !((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c==45||c==95) {fail .Engine}
+        }
+        let entry=open_rule(Rule{kind,pattern,group:0})?
+        let empty=Pcre.find(entry.code,b"",0,0,0,entry.data,state)
+        compiled.push(entry)
+        if empty != -1 {fail .Engine}
+    }
+    Redactor {rules:move compiled,settings:state}
+}
+fn exact_marker(raw:[u8])->bool {
+    if raw.len<16 || std.bytes.cmp(raw[..12u64],b"***REDACTED:")!=.Equal ||
+        std.bytes.cmp(raw[raw.len-3..],b"***")!=.Equal {return false}
+    for x in raw[12..raw.len-3] {
+        if !((x>=48 && x<=57)||(x>=65 && x<=90)||(x>=97 && x<=122)||x==45||x==95) {return false}
+    }
+    true
+}
+fn apply(r:Compiled,settings:u64,text:str)->Clean needs {Pcre} fails {RedactError} {
+    let raw=std.bytes.of_str(text)
+    let cursor:u64=0
+    let last:u64=0
+    let hits:u64=0
+    let result=std.bytes.Bytes.new()
+    let marker="***REDACTED:${r.kind}***"
+    while cursor<raw.len() {
+        let v=Pcre.find(r.code,raw.view_of(),raw.len(),cursor,0,r.data,settings)
+        if v== -1 {break}
+        if v<=0 || v.to_u64()<=r.group {fail .Engine}
+        let src=Pcre.locations(r.data)
+        if src==0 || r.group>1 {fail .Engine}
+        let offsets:[u64;4]=[0u64;4]
+        let _=Pcre.copy(mut offsets,src,(r.group+1)*16)
+        let a=offsets[r.group*2]
+        let b=offsets[r.group*2+1]
+        if offsets[0]<cursor || a<offsets[0] || b<=a || b>offsets[1] || offsets[1]>raw.len() {fail .Engine}
+        cursor=offsets[1]
+        if exact_marker(raw.view_of()[a..b]) {continue}
+        if hits>=MATCH_LIMIT {fail .Bounds}
+        result.push_bytes(raw.view_of()[last..a])
+        result.push_str(marker)
+        if result.len()>ITEM_LIMIT {fail .Bounds}
+        last=b
+        hits+=1
+    }
+    if hits==0 {return Clean{text:text.clone(),count:0}}
+    result.push_bytes(raw.view_of()[last..])
+    if result.len()>ITEM_LIMIT {fail .Bounds}
+    let safe=result.to_str() catch {_=>fail .Engine}
+    Clean{text:move safe,count:hits}
+}
+pub fn scrub(redactor:Redactor,text:str)->Clean needs {Pcre} fails {RedactError} {
+    if text.len()>ITEM_LIMIT {fail .Bounds}
+    let v=text.clone()
+    let n:u64=0
+    for rule in redactor.rules {
+        let matched=apply(rule,redactor.settings,v)?
+        if matched.count!=0 {v=matched.text.clone();n+=matched.count}
+    }
+    Clean{text:move v,count:n}
+}
+
+test "defensive redaction strips synthetic credential assignments and bearer shape" {
+    provide {Pcre} {
+        let r=make()?
+        defer close(move r)
+        let original="before\nAuthorization: Bearer inventedTokenABC123\npassword=generatedOnly\nSee https://test:synthetic@example.invalid"
+        let marked=scrub(r,original)?
+        assert !marked.text.contains("inventedTokenABC123")
+        assert !marked.text.contains("generatedOnly")
+        assert !marked.text.contains(":synthetic@")
+        assert marked.text.contains("before")
+        assert scrub(r,marked.text)?.text==marked.text
+    }
+}
+pub fn close(move r:Redactor) needs {Pcre} {
+    let Redactor {rules,settings}=move r
+    free_rules(rules)
+    Pcre.free_settings(settings)
+}
+
+
+fn invalid_extra(pattern:str)->bool needs {Pcre} {
+    try {let good=make_with_extra(pattern)?;close(move good);false} catch {_=>true}
+}
+
+test "Extra redaction accepts exact typed rules and rejects invalid or empty matches" {
+    provide {Pcre} {
+        let r=make_with_extra("# native fixture\ncustom_ref\tCASE-[0-9]{4}\n")?
+        defer close(move r)
+        let got=scrub(r,"Use CASE-1234 here")?
+        assert got.text=="Use ***REDACTED:custom_ref*** here"
+        assert invalid_extra("kind\tx*")
+        assert invalid_extra("illegal kind\tx+")
+    }
+}
+
+test "AWS assignment preserves the vendor-specific marker and is idempotent" {
+    provide {Pcre} {
+        let r=make()?
+        defer close(move r)
+        let one=scrub(r,"aws_secret_access_key=fake_fixture_seed")?
+        assert one.text=="aws_secret_access_key=***REDACTED:aws_secret_access_key***"
+        let two=scrub(r,one.text)?
+        assert two.text==one.text
+    }
+}
+
+@derive(std.Json)
+pub struct CountedRule {pub kind:str,pub count:u64}
+pub struct CountedClean {pub text:str,pub kinds:Vec<CountedRule>}
+pub fn scrub_counted(redactor:Redactor,text:str)->CountedClean needs {Pcre} fails {RedactError} {
+    if text.len()>ITEM_LIMIT {fail .Bounds}
+    let v=text.clone()
+    let facts=Vec.new<CountedRule>()
+    for rule in redactor.rules{
+        let matched=apply(rule,redactor.settings,v)?
+        if matched.count!=0 {
+            v=matched.text.clone()
+            facts.push(CountedRule{kind:rule.kind.clone(),count:matched.count})
+        }
+    }
+    CountedClean{text:move v,kinds:move facts}
+}

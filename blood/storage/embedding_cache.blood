@@ -1,0 +1,73 @@
+namespace sess.storage
+
+const CACHE_TABLE:str="CREATE TABLE IF NOT EXISTS minilm_embeddings(conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, model TEXT NOT NULL, source_fingerprint TEXT NOT NULL, vector TEXT NOT NULL, PRIMARY KEY(conversation,model));"
+pub struct VectorInput {pub id:i64,pub fingerprint:str}
+pub fn ensure_embeddings(db:Db)->() needs {Sqlite} fails {DbError} {exec(db,CACHE_TABLE)?}
+pub fn embedding_todo(db:Db,host:str,model:str,limit:i64)->Vec<VectorInput> needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(host)||model.len()==0||model.len()>128||limit<1||limit>512 {fail .Shape}
+    let rows=Vec.new<VectorInput>()
+    let s=prepare(db,"SELECT c.id,c.fingerprint FROM conversations c LEFT JOIN minilm_embeddings m ON m.conversation=c.id AND m.model=?2 AND m.source_fingerprint=c.fingerprint WHERE c.host=?1 AND m.conversation IS NULL ORDER BY c.id LIMIT ?3")?
+    defer finalize(move s)
+    bind(s,1,host)?;bind(s,2,model)?;num(s,3,limit)?
+    loop {
+        let rc=Sqlite.step(s.raw)
+        if rc==101 {break}
+        if rc!=100 {fail .Read}
+        rows.push(VectorInput{id:Sqlite.read_int(s.raw,0),fingerprint:text(s,1)?})
+    }
+    rows
+}
+pub fn embedding_text(db:Db,id:i64)->str needs {Sqlite} fails {DbError} {
+    if id<=0 {fail .Shape}
+    // Each "[role] " contributes at least 3 bytes, so bounded 334 rows
+    // suffice for the stock 1,000-byte full_text prefix.
+    let msg=prepare(db,"SELECT role,substr(content,1,1000) FROM messages WHERE conversation=?1 ORDER BY seq LIMIT 334")?
+    defer finalize(move msg)
+    num(msg,1,id)?
+    let buf=std.bytes.Bytes.new()
+    let first=true
+    loop {
+        let rc=Sqlite.step(msg.raw)
+        if rc==101 {break}
+        if rc!=100 {fail .Read}
+        let role=text(msg,0)?
+        let body=text(msg,1)?
+        if !first {buf.push_str("\n\n")}
+        first=false
+        buf.push_str("[$role] $body")
+        if buf.len()>=1000 {break}
+    }
+    let full=buf.into_str_lossy()
+    let end=std.num.min(1000u64,full.len())
+    while end<full.len() && !full.is_char_boundary(end) {end-=1}
+    full[..end].clone()
+}
+pub fn store_embedding(db:Db,id:i64,model:str,fp:str,v:[f64])->() needs {Sqlite} fails {DbError} {
+    if id<=0 || model.is_empty() || model.len()>128 || fp.is_empty() || fp.len()>512 || v.len!=384 {fail .Shape}
+    let encoded=Vec.new<f64>()
+    for f in v {if !f.is_finite() || f>1.0f64 || f< -1.0f64 {fail .Shape};encoded.push(f)}
+    let body=std.json.encode(encoded)
+    let w=prepare(db,"INSERT INTO minilm_embeddings(conversation,model,source_fingerprint,vector) SELECT id,?2,?3,?4 FROM conversations WHERE id=?1 AND fingerprint=?3 ON CONFLICT(conversation,model) DO UPDATE SET source_fingerprint=excluded.source_fingerprint,vector=excluded.vector RETURNING conversation")?
+    defer finalize(move w)
+    num(w,1,id)?;bind(w,2,model)?;bind(w,3,fp)?;bind(w,4,body)?
+    if Sqlite.step(w.raw)!=100 || Sqlite.read_int(w.raw,0)!=id {fail .Write}
+    done(w)?
+}
+pub fn cached_embeddings(db:Db,f:Filter,model:str)->Vec<EmbeddingRow> needs {Sqlite} fails {DbError} {
+    let .Some(h)=f.host else {fail .Shape}
+    if !sess.model.valid_host(h) || model.is_empty() || model.len()>128 {fail .Shape}
+    let rd=prepare(db,"SELECT c.id,m.vector FROM conversations c JOIN minilm_embeddings m ON m.conversation=c.id AND m.source_fingerprint=c.fingerprint WHERE c.host=?1 AND m.model=?2 AND (?3 IS NULL OR c.agent=?3) AND ${workspace_sql("c.workspace","?4",false)} AND c.started BETWEEN ?5 AND ?6 ORDER BY c.id LIMIT 8193")?
+    defer finalize(move rd)
+    bind(rd,1,h)?;bind(rd,2,model)?;bind_opt(rd,3,f.agent)?;bind_opt(rd,4,f.workspace)?;num(rd,5,f.since)?;num(rd,6,f.until)?
+    let out=Vec.new<EmbeddingRow>()
+    loop {
+        let rc=Sqlite.step(rd.raw)
+        if rc==101 {break}
+        if rc!=100 || out.len()>=8192 {fail .Read}
+        let encoded=text(rd,1)?
+        let v=std.json.decode<Vec<f64>>(encoded) catch {_=>fail .Read}
+        if v.len()!=384 {fail .Read}
+        out.push(EmbeddingRow{id:Sqlite.read_int(rd.raw,0),vector:move v})
+    }
+    out
+}

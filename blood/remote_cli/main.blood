@@ -1,0 +1,130 @@
+namespace sess.remote_cli
+
+shareable extern service Input {
+    fn poll(@ptr mut item:[u32],count:u32,milliseconds:i32)->i32 = "poll";
+    fn read(fd:i32,@ptr mut dest:[u8],size:u64)->i64 = "read";
+}
+@derive(Copy)
+enum RemoteCliError { Invalid, Unavailable, Output }
+const FAIL:str="{\"error\":{\"code\":\"unavailable\",\"message\":\"Remote detached corpus unavailable\"}}"
+const BAD:str="{\"error\":{\"code\":\"invalid_request\",\"message\":\"Invalid or incomplete remote recall request\"}}"
+
+fn out(line:str)->() needs {std.sys.Stdio} fails {RemoteCliError} {
+    let ok:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+    if ok.is_none(){fail .Output}
+}
+fn read_request()->std.bytes.Bytes needs {std.sys.Clock,Input} fails {RemoteCliError} {
+    let end=std.sys.Clock.now()+10000000000u64
+    let data=std.bytes.Bytes.new()
+    let buf:[u8;4096]=[0u8;4096]
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=end {fail .Invalid}
+        let ms=((end-now+999999u64)/1000000u64).to_i32()
+        let p:[u32;2]=[0u32,1u32] // POSIX pollfd on stdin; read/hangup only.
+        if Input.poll(mut p,1u32,ms)!=1i32 || ((p[1]>>16)&17u32)==0u32 {fail .Invalid}
+        let room=sess.recall.MAX_INPUT+1u64-data.len()
+        let received=Input.read(0i32,mut buf,std.num.min(room,4096u64))
+        if received==0 {break}
+        if received<0 {fail .Invalid}
+        let n=received.to_u64()
+        if n>room||data.len()+n>sess.recall.MAX_INPUT {fail .Invalid}
+        data.push_bytes(buf[..n])
+    }
+    move data
+}
+fn binding(args:[str],is_ssh:bool,original:Option<str>)->(u64,Option<sess.recall.SnapshotScope>) fails {RemoteCliError} {
+    if original is .Some(value){if !value.is_empty(){fail .Invalid}}
+    let base:u64=if args.len>0&&args[0]=="--serve-stdin"{1}else{0}
+    if args.len<base+2||args[base]!="--snapshot-root"{fail .Invalid}
+    if args.len>=base+5&&args[base+2]=="--scope-host" {
+        let host=args[base+3]
+        if !sess.model.valid_host(host){fail .Invalid}
+        if args[base+4]=="--host-wide"{
+            return (base+5,.Some(sess.recall.SnapshotScope{host:host.clone(),project:.None}))
+        }
+        if args[base+4]=="--scope-project"&&args.len>=base+6&&sess.recall.valid_snapshot_scope(args[base+5]) {
+            return (base+6,.Some(sess.recall.SnapshotScope{host:host.clone(),project:.Some(args[base+5].clone())}))
+        }
+        fail .Invalid
+    }
+    if is_ssh||base!=0 {fail .Invalid}
+    (base+2,.None)
+}
+fn serve(tail:[str],wire:[u8],wall:i64,verify:bool)->sess.recall.Reply
+    needs {sess.recall.SnapshotAuthority,std.sys.Clock,std.sys.Fs,std.os.Libc,sess.storage.Sqlite,
+        sess.storage.SnapshotSqlite,sess.redaction.Pcre} fails {RemoteCliError} {
+    if verify&&tail.len==12{archive_rpc(tail,wire,wall)?}
+    else{sess.recall.serve_detached_rpc(wire,wall)}
+}
+fn configured(args:[str])->u8 needs {std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Env,Input,std.os.Libc,sess.storage.Sqlite,
+    sess.storage.SnapshotSqlite,sess.redaction.Pcre} fails {RemoteCliError} {
+    let original=std.sys.Env.var("SSH_ORIGINAL_COMMAND")
+    let is_ssh=original.is_some()||std.sys.Env.var("SSH_CONNECTION").is_some()||std.sys.Env.var("SSH_CLIENT").is_some()
+    let (offset,scope)=binding(args,is_ssh,original)?
+    let tail=args[offset..]
+    if tail.len!=0&&tail.len!=12{fail .Invalid}
+    let base:u64=if args[0]=="--serve-stdin" {1}else{0}
+    // The provisioned directory is local trusted argv. Request data never
+    // supplies a path or alternates the expected authorized key scope.
+    let opened:Option<std.os.Fd>=try sess.archive_receive.private_snapshot_dir(args[base+1])
+    let .Some(root)=move opened else{fail .Unavailable}
+    defer std.os.close_quiet(move root)
+    let request=read_request()?
+    let wall=std.sys.Clock.wall().ns/1000000i64
+    let decoded:Option<sess.recall.Request>=try sess.recall.decode_rpc(request.view_of(),wall)
+    let selection=decoded ?? {fail .Invalid}
+    let verify=selection is .Verify(_)
+    let response=if scope is .Some(bound){
+        provide {sess.recall.BoundSnapshotFiles(root,bound.clone())} {serve(tail,request.view_of(),wall,verify)?}
+    }else{
+        provide {sess.recall.PinnedSnapshotFiles(root)} {serve(tail,request.view_of(),wall,verify)?}
+    }
+    out(response.body)?
+    response.code
+}
+fn archive_rpc(args:[str],wire:[u8],wall:i64)->sess.recall.Reply
+    needs {std.os.Libc,std.sys.Fs,std.sys.Clock,sess.recall.SnapshotAuthority,sess.storage.Sqlite}
+    fails {RemoteCliError} {
+    if !std.os.linux()||args.len!=12||args[0]!="--archive-root"||args[2]!="--nas-mount"||
+        args[4]!="--nas-source"||args[6]!="--nas-fstype"||args[8]!="--nas-marker"||args[10]!="--ledger" {fail .Invalid}
+    let archive=args[1];let mount=args[3];let source=args[5];let fstype=args[7];let marker=args[9];let ledger=args[11]
+    if !archive.starts_with("$mount/")||!ledger.starts_with("/")||!mount.starts_with("/")||
+        source.is_empty()||(fstype!="nfs"&&fstype!="nfs4")||marker.is_empty()||marker.len()>255 {fail .Invalid}
+    let found:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(archive)
+    let .Some(root)=move found else{fail .Unavailable}
+    defer std.os.close_quiet(move root)
+    let result:Option<std.sys.CStat>=try root.fstat()
+    let state=result ?? {fail .Unavailable}
+    let pin=sess.archive_receive.KernelMountPin{mount:sess.archive_receive.MountExpectation{
+        mountpoint:mount.clone(),source:source.clone(),filesystem:fstype.clone()},
+        device:std.sys.stat_dev(state),inode:std.sys.stat_ino(state),
+        marker_sha:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(marker).view_of())),
+        marker_lf_sha:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$marker\n").view_of()))}
+    provide {sess.archive_receive.KernelMountGuard(move pin)} {
+        sess.recall.serve_archive_rpc(wire,wall,root,ledger,1073741824)
+    }
+}
+fn diagnostic(text:str)->u8 needs {std.sys.Stdio} {
+    let sent:Option<()>=try out(text)
+    if sent.is_some(){1u8}else{2u8}
+}
+pub fn main()->u8 {
+    provide {std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemEnv,std.sys.SystemFs,std.os.Libc,Input,
+        sess.storage.Sqlite,sess.storage.SnapshotSqlite,sess.redaction.Pcre} {
+        try {configured(std.os.args())?} catch {
+            RemoteCliError.Invalid=>diagnostic(BAD),
+            RemoteCliError.Unavailable=>diagnostic(FAIL),
+            RemoteCliError.Output=>2u8,
+        }
+    }
+}
+
+test "SSH forced argv requires a fixed project or an explicit host-wide grant and declines client commands" {
+    assert (try binding(["--snapshot-root","/private/d"],true,.None)) is .Err(.Invalid)
+    assert (try binding(["--serve-stdin","--snapshot-root","/private/d"],false,.None)) is .Err(.Invalid)
+    assert (try binding(["--snapshot-root","/private/d","--scope-host","lab","--host-wide"],true,.Some("anything"))) is .Err(.Invalid)
+    let (n,chosen)=binding(["--serve-stdin","--snapshot-root","/private/d","--scope-host","lab","--scope-project","/lab/project"],true,.Some(""))?
+    assert n==7u64&&chosen.is_some()
+    assert (try binding(["--snapshot-root","/private/d","--scope-host","lab","--scope-project","/lab/../other"],true,.None)) is .Err(.Invalid)
+}

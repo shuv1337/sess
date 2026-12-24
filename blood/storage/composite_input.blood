@@ -1,0 +1,41 @@
+namespace sess.storage
+
+/// Reject competing independently imported shapes until a true
+/// reconciler can contract the same provider identity across them.
+pub fn competing_composite(db:Db,host:str,provider:str,source:str,new_path:str)->bool
+    needs {Sqlite} fails {DbError} {
+    if provider!="opencode"&&provider!="cursor" {return false}
+    let row=prepare(db,"SELECT path,fingerprint FROM conversations WHERE host=?1 AND agent=?2 AND source=?3")?
+    defer finalize(move row)
+    bind(row,1,host)?;bind(row,2,provider)?;bind(row,3,source)?
+    let status=Sqlite.step(row.raw)
+    if status==101 {return false}
+    if status!=100 {fail .Read}
+    let old_path=text(row,0)?;let old_fp=text(row,1)?
+    if old_path==new_path {return false}
+    old_fp.starts_with("home-composite-v1:") || provider=="opencode" || old_fp.starts_with("home-db-v1:")
+}
+pub fn upsert_composite(db:Db,host:str,row:DetailedInput,proof:[MigrationFileReceipt])->i64
+    needs {Sqlite} fails {DbError} {
+    upsert_composite_authorized_transition(db,host,row,proof,.None)?
+}
+pub fn upsert_composite_authorized_transition(db:Db,host:str,row:DetailedInput,proof:[MigrationFileReceipt],merged_sqlite:Option<str>)->i64
+    needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    guard_composite_transition(db,host,row.conversation.agent,row.conversation.source_id,row.conversation.source_path,merged_sqlite)?
+    let changed=upsert_inner(db,host,row.fingerprint,row.conversation)?
+    if changed.changed {put_details(db,changed.id,row.details)?}
+    if proof.len>0 {record_migration_receipts_inner(db,host,row.conversation.agent,row.conversation.source_id,row.fingerprint,proof)?}
+    exec(db,"COMMIT")?
+    if changed.changed {1}else{0}
+}
+fn guard_composite_transition(db:Db,host:str,agent:str,source:str,path:str,merged_sqlite:Option<str>)->() needs {Sqlite} fails {DbError} {
+    if competing_composite(db,host,agent,source,path)? {
+        let anchor=merged_sqlite??{fail .Shape}
+        let st=prepare(db,"SELECT path FROM conversations WHERE host=?1 AND agent='opencode' AND source=?2")?
+        defer finalize(move st)
+        bind(st,1,host)?;bind(st,2,source)?
+        if Sqlite.step(st.raw)!=100 || text(st,0)?!="$anchor#opencode:$source" {fail .Shape}
+    }
+}

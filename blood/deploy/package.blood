@@ -1,0 +1,9 @@
+Package {
+    name:"sess.deploy"
+    caps:[.Fs,.Stdio,.Env,.Random,.Clock,.Process]
+    deps:[Dep{name:"sess.archive",allow_ffi:true},
+          Dep{name:"sess.archive_receive",caps:[.Fs,.Random,.Clock,.Process],allow_ffi:true},
+          Dep{name:"sess.recall",caps:[.Clock],allow_ffi:true},Dep{name:"sess.model"}]
+    ffi:.Some{value:Ffi{symbols:["linkat","unlinkat"]}}
+    entry:"sess.deploy.main"
+}

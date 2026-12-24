@@ -1,0 +1,7 @@
+Package {
+    name:"sess.archive_fixture"
+    caps:[.Fs,.Random,.Clock,.Env,.Process]
+    deps:[Dep{name:"sess.archive",allow_ffi:true},Dep{name:"sess.archive_receive",caps:[.Fs,.Random,.Clock,.Process],allow_ffi:true}]
+    ffi:.Some{value:Ffi{symbols:[]}}
+    entry:"sess.archive_fixture.main"
+}

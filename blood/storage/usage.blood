@@ -1,0 +1,160 @@
+namespace sess.storage
+
+const SIDE_TABLES:str="CREATE TABLE usage_events (conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, event TEXT NOT NULL, at_ms INTEGER NOT NULL, provider TEXT, model TEXT, grain TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, reasoning INTEGER NOT NULL, total INTEGER NOT NULL, reported_total INTEGER, cost_micros INTEGER, PRIMARY KEY(conversation,event)); CREATE INDEX usage_time_by_provider ON usage_events(at_ms,provider,model); CREATE TABLE source_lineage (conversation INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, parent TEXT, logical TEXT); CREATE TABLE provider_links (conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, provider TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY(conversation,provider,source_id));"
+
+const USAGE_FACTS:str="CREATE TABLE IF NOT EXISTS usage_facts(conversation INTEGER NOT NULL,event TEXT NOT NULL,cost_status TEXT NOT NULL,cost_source TEXT,actual_usd REAL,estimated_usd REAL,cost_currency TEXT,billing_base_url TEXT,billing_mode TEXT,variant TEXT,task TEXT,api_calls INTEGER,attempts INTEGER,interval_start INTEGER,interval_end INTEGER,PRIMARY KEY(conversation,event),FOREIGN KEY(conversation,event) REFERENCES usage_events(conversation,event) ON DELETE CASCADE);"
+pub struct UsageFacts {
+    pub cost_status:str,pub cost_source:Option<str>,pub actual_usd:Option<f64>,pub estimated_usd:Option<f64>,
+    pub currency:Option<str>,pub billing_base_url:Option<str>,pub billing_mode:Option<str>,pub variant:Option<str>,
+    pub task:Option<str>,pub api_calls:Option<u64>,pub attempts:Option<u64>,pub interval_start:Option<i64>,pub interval_end:Option<i64>,
+}
+pub struct UsageEvent {
+    pub event:str
+    pub timestamp:i64
+    pub provider:Option<str>
+    pub model:Option<str>
+    pub grain:str
+    pub input:u64
+    pub output:u64
+    pub cache_read:u64
+    pub cache_write:u64
+    pub reasoning:u64
+    pub total:u64
+    pub reported_total:Option<u64>
+    pub cost_micros:Option<i64>
+    pub facts:Option<UsageFacts>=.None
+}
+pub struct ProviderLink {pub agent:str,pub source_id:str}
+pub struct Details {pub parent:Option<str>,pub logical:Option<str>,pub usage:Vec<UsageEvent>,pub links:Vec<ProviderLink>}
+
+fn clear_details(db:Db,id:i64) needs {Sqlite} fails {DbError} {
+    for sql in ["DELETE FROM usage_events WHERE conversation=?1","DELETE FROM provider_links WHERE conversation=?1","DELETE FROM source_lineage WHERE conversation=?1"] {
+        let stmt=prepare(db,sql)?
+        defer finalize(move stmt)
+        num(stmt,1,id)?;done(stmt)?
+    }
+}
+
+fn count_limit(n:u64)->i64 fails {DbError} {
+    if n>100000000000u64 {fail .Shape}
+    n.to_i64()
+}
+fn nullable_num(s:Stmt,i:i32,v:Option<i64>) needs {Sqlite} fails {DbError} {
+    if v is .Some(n) {num(s,i,n)?}
+    else if Sqlite.bind_null(s.raw,i)!=0 {fail .Statement}
+}
+fn nullable_usd(s:Stmt,i:i32,v:Option<f64>) needs {Sqlite} fails {DbError} {
+    if v is .Some(n) {
+        if !n.is_finite() || n<0.0f64 || n>1000000000.0f64 {fail .Shape}
+        if Sqlite.bind_money(s.raw,i,n)!=0 {fail .Statement}
+    } else if Sqlite.bind_null(s.raw,i)!=0 {fail .Statement}
+}
+fn attach_usage_facts(s:Stmt,id:i64,event:str,f:UsageFacts) needs {Sqlite} fails {DbError} {
+    if f.cost_status.len()>128 || f.cost_status.is_empty() {fail .Shape}
+    if f.interval_start.is_some() && f.interval_end.is_some() && (f.interval_start??0)>(f.interval_end??0) {fail .Shape}
+    num(s,1,id)?;bind(s,2,event)?;bind(s,3,f.cost_status)?;bind_opt(s,4,f.cost_source)?
+    nullable_usd(s,5,f.actual_usd)?;nullable_usd(s,6,f.estimated_usd)?;bind_opt(s,7,f.currency)?
+    bind_opt(s,8,f.billing_base_url)?;bind_opt(s,9,f.billing_mode)?;bind_opt(s,10,f.variant)?;bind_opt(s,11,f.task)?
+    let calls:Option<i64>=if f.api_calls is .Some(n){.Some(count_limit(n)?)}else{.None}
+    let tries:Option<i64>=if f.attempts is .Some(n){.Some(count_limit(n)?)}else{.None}
+    nullable_num(s,12,calls)?;nullable_num(s,13,tries)?;nullable_num(s,14,f.interval_start)?;nullable_num(s,15,f.interval_end)?
+    done(s)?
+    if Sqlite.reset(s.raw)!=0 || Sqlite.clear(s.raw)!=0 {fail .Write}
+}
+fn put_details(db:Db,id:i64,more:Details) needs {Sqlite} fails {DbError} {
+    if more.links.len()>512 || more.usage.len()>100000 {fail .Shape}
+    if more.parent.is_some() || more.logical.is_some() {
+        let stmt=prepare(db,"INSERT INTO source_lineage(conversation,parent,logical) VALUES(?1,?2,?3)")?
+        defer finalize(move stmt)
+        num(stmt,1,id)?;bind_opt(stmt,2,more.parent)?;bind_opt(stmt,3,more.logical)?;done(stmt)?
+    }
+    if more.links.len()>0 {
+        let link=prepare(db,"INSERT OR IGNORE INTO provider_links(conversation,provider,source_id) VALUES(?1,?2,?3)")?
+        defer finalize(move link)
+        for row in more.links {
+            if !sess.model.known_agent(row.agent) || row.source_id.is_empty() || row.source_id.len()>512 {fail .Shape}
+            num(link,1,id)?;bind(link,2,row.agent)?;bind(link,3,row.source_id)?;done(link)?
+            if Sqlite.reset(link.raw)!=0 || Sqlite.clear(link.raw)!=0 {fail .Write}
+        }
+    }
+    if more.usage.len()==0 {return}
+    exec(db,USAGE_FACTS)?
+    let fact=prepare(db,"INSERT INTO usage_facts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)")?
+    defer finalize(move fact)
+    let u=prepare(db,"INSERT INTO usage_events(conversation,event,at_ms,provider,model,grain,input_tokens,output_tokens,cache_read,cache_write,reasoning,total,reported_total,cost_micros) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?
+    defer finalize(move u)
+    for row in more.usage {
+        if row.event.is_empty() || row.event.len()>1024 || row.grain.is_empty() || row.grain.len()>128 {fail .Shape}
+        num(u,1,id)?;bind(u,2,row.event)?;num(u,3,row.timestamp)?;bind_opt(u,4,row.provider)?;bind_opt(u,5,row.model)?;bind(u,6,row.grain)?
+        num(u,7,count_limit(row.input)?)?;num(u,8,count_limit(row.output)?)?;num(u,9,count_limit(row.cache_read)?)?
+        num(u,10,count_limit(row.cache_write)?)?;num(u,11,count_limit(row.reasoning)?)?;num(u,12,count_limit(row.total)?)?
+        if row.reported_total is .Some(n) {num(u,13,count_limit(n)?)?}
+        else if Sqlite.bind_null(u.raw,13)!=0 {fail .Statement}
+        if row.cost_micros is .Some(n) {
+            if n<0 || n>1000000000000000i64 {fail .Shape}
+            num(u,14,n)?
+        } else if Sqlite.bind_null(u.raw,14)!=0 {fail .Statement}
+        done(u)?
+        if row.facts is .Some(meta) {attach_usage_facts(fact,id,row.event,meta)?}
+        if Sqlite.reset(u.raw)!=0 || Sqlite.clear(u.raw)!=0 {fail .Write}
+    }
+}
+pub struct DetailedInput {pub fingerprint:str,pub conversation:sess.model.Conversation,pub details:Details}
+pub fn upsert_detailed(db:Db,host:str,rows:[DetailedInput])->i64 needs {Sqlite} fails {DbError} {
+    if rows.len()>256 {fail .Shape}
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let n:i64=0
+    for row in rows {
+        let changed=upsert_inner(db,host,row.fingerprint,row.conversation)?
+        if changed.changed {put_details(db,changed.id,row.details)?;n+=1}
+    }
+    exec(db,"COMMIT")?
+    n
+}
+
+pub struct UsageFilter {pub host:Option<str>,pub agent:Option<str>,pub provider:Option<str>,pub model:Option<str>,pub since:i64,pub until:i64}
+@derive(std.Json)
+pub struct UsageGroup {
+    pub agent:str,pub provider:str,pub model:str,pub semantics:str,pub events:i64,pub distinct_conversations:i64,
+    pub input:i64,pub output:i64,pub cache_read:i64,pub cache_write:i64,pub reasoning:i64,pub total:i64,
+    pub reported_cost_events:i64,pub reported_cost_micros:i64,
+}
+pub fn usage(db:Db,filter:UsageFilter)->Vec<UsageGroup> needs {Sqlite} fails {DbError} {
+    if filter.since>filter.until {fail .Query}
+    let has=table_known(db,"usage_facts")?
+    let amounts=if has {"count(CASE WHEN fact.cost_currency='USD' THEN fact.actual_usd END),coalesce(CAST(round(sum(CASE WHEN fact.cost_currency='USD' THEN fact.actual_usd END)*1000000) AS INTEGER),0)"}else{"0,0"}
+    let join=if has {" LEFT JOIN usage_facts fact ON fact.conversation=u.conversation AND fact.event=u.event"}else{""}
+    let st=prepare(db,"SELECT c.agent,coalesce(u.provider,''),coalesce(u.model,''),u.grain,count(*),count(DISTINCT u.conversation),sum(u.input_tokens),sum(u.output_tokens),sum(u.cache_read),sum(u.cache_write),sum(u.reasoning),sum(u.total),$amounts FROM usage_events u$join JOIN conversations c ON c.id=u.conversation WHERE (?1 IS NULL OR c.host=?1) AND (?2 IS NULL OR c.agent=?2) AND (?3 IS NULL OR u.provider=?3) AND (?4 IS NULL OR u.model=?4) AND u.at_ms BETWEEN ?5 AND ?6 GROUP BY c.agent,u.provider,u.model,u.grain ORDER BY sum(u.total) DESC,c.agent,u.provider,u.model,u.grain LIMIT 4097")?
+    defer finalize(move st)
+    bind_opt(st,1,filter.host)?;bind_opt(st,2,filter.agent)?;bind_opt(st,3,filter.provider)?;bind_opt(st,4,filter.model)?
+    num(st,5,filter.since)?;num(st,6,filter.until)?
+    let rows=Vec.new<UsageGroup>()
+    loop {
+        let state=Sqlite.step(st.raw)
+        if state==101 {break}
+        if state!=100 || rows.len()>=4096 {fail .Read}
+        rows.push(UsageGroup {agent:text(st,0)?,provider:text(st,1)?,model:text(st,2)?,semantics:text(st,3)?,
+            events:Sqlite.read_int(st.raw,4),distinct_conversations:Sqlite.read_int(st.raw,5),
+            input:Sqlite.read_int(st.raw,6),output:Sqlite.read_int(st.raw,7),cache_read:Sqlite.read_int(st.raw,8),
+            cache_write:Sqlite.read_int(st.raw,9),reasoning:Sqlite.read_int(st.raw,10),total:Sqlite.read_int(st.raw,11),
+            reported_cost_events:Sqlite.read_int(st.raw,12),reported_cost_micros:Sqlite.read_int(st.raw,13)})
+    }
+    move rows
+}
+test "native usage and lineage are replaced transactionally and unknown costs stay unknown" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let row=DetailedInput {fingerprint:"v1",conversation:fixture("zebrafish"),details:Details{parent:.Some("p"),logical:.None,
+            links:[ProviderLink{agent:"codex",source_id:"x2"}],usage:[UsageEvent{event:"test",timestamp:3,provider:.Some("mock"),
+            model:.Some("fake"),grain:"event",input:3,output:4,cache_read:5,cache_write:7,reasoning:6,total:19,
+            reported_total:.None,cost_micros:.None}]}}
+        assert upsert_detailed(db,"fixture",[move row])?==1
+        let f=UsageFilter{host:.Some("fixture"),agent:.None,provider:.None,model:.None,since:0,until:15}
+        let v=usage(db,f)?
+        assert v.len()==1 && v[0].total==19 && v[0].reasoning==6 && v[0].reported_cost_events==0
+        assert upsert(db,"fixture","v2",fixture("new"))?.changed
+        assert usage(db,f)?.len()==0
+    }
+}

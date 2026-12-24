@@ -1,0 +1,142 @@
+namespace sess.storage
+
+@derive(std.Json)
+pub struct MessageModel {
+    pub original_model:Option<str>,pub original_timestamp:Option<i64>,
+}
+pub fn legacy_message_model(db:Db,conversation:i64,index:i64)->Option<MessageModel> needs {Sqlite} fails {DbError} {
+    if !table_known(db,"legacy_v7_messages")?{return .None}
+    let rows=prepare(db,"SELECT s.model,s.timestamp FROM legacy_v7_messages s JOIN messages m ON m.id=s.id
+        WHERE m.conversation=?1 AND m.seq=?2 AND s.conversation_id=m.conversation AND s.idx=m.seq")?
+    defer finalize(move rows)
+    num(rows,1,conversation)?;num(rows,2,index)?
+    if !next(rows)?{return .None}
+    .Some(MessageModel{original_model:maybe_text(rows,0)?,original_timestamp:maybe_int(rows,1)})
+}
+
+pub struct LegacyUsageSelection {
+    pub host:Option<str>,pub agent:Option<str>,pub workspace:Option<str>,
+    pub provider:Option<str>,pub model:Option<str>,pub family:Option<str>,pub model_family:Option<str>,
+    pub token_semantics:Option<str>,pub since:i64,pub until:i64,pub limit:i64,pub offset:i64,
+}
+@derive(std.Json)
+pub struct LegacyUsagePresentation {
+    pub id:i64,pub conversation_id:i64,pub idx:i64,pub timestamp:Option<i64>,
+    pub host:str,pub agent:str,pub provider:Option<str>,pub model:Option<str>,pub source_event_id:Option<str>,
+    pub api_calls:i64,pub input_tokens:i64,pub output_tokens:i64,pub cache_read_tokens:i64,pub cache_write_tokens:i64,
+    pub reasoning_tokens:i64,pub total_tokens:i64,pub actual_cost_usd:Option<f64>,pub estimated_cost_usd:Option<f64>,
+    pub interval_start:Option<i64>,pub interval_end:Option<i64>,pub usage_grain:str,pub provider_family:Option<str>,
+    pub provider_inference_source:Option<str>,pub provider_inference_confidence:Option<str>,pub model_family:Option<str>,
+    pub model_variant:Option<str>,pub task:Option<str>,pub billing_base_url:Option<str>,pub billing_mode:Option<str>,
+    pub request_attempts:i64,pub reported_total_tokens:Option<i64>,pub component_total_tokens:Option<i64>,
+    pub token_semantics:Option<str>,pub cost_status:Option<str>,pub cost_source:Option<str>,pub cost_currency:Option<str>,
+    pub pricing_version:Option<str>,
+}
+pub fn legacy_usage_presentation(db:Db,q:LegacyUsageSelection)->Vec<LegacyUsagePresentation>
+    needs {Sqlite} fails {DbError} {
+    if q.limit<1||q.limit>1000||q.offset<0||q.offset>1000000||q.since>q.until{fail .Shape}
+    let found=Vec.new<LegacyUsagePresentation>()
+    if !table_known(db,"legacy_v7_usage")?{return move found}
+    let scope=workspace_sql("c.workspace","?3",true)
+    let rows=prepare(db,"SELECT e.*,c.host,c.agent FROM legacy_v7_usage e JOIN conversations c ON c.id=e.conversation_id
+        WHERE (?1 IS NULL OR c.host=?1) AND (?2 IS NULL OR c.agent=?2) AND $scope
+        AND (?4 IS NULL OR e.provider=?4) AND (?5 IS NULL OR e.model=?5)
+        AND (?6 IS NULL OR e.provider_family=?6) AND (?7 IS NULL OR e.model_family=?7)
+        AND (?8 IS NULL OR e.token_semantics=?8) AND coalesce(e.timestamp,0) BETWEEN ?9 AND ?10
+        ORDER BY e.timestamp,e.conversation_id,e.idx,e.id LIMIT ?11 OFFSET ?12")?
+    defer finalize(move rows)
+    bind_opt(rows,1,q.host)?;bind_opt(rows,2,q.agent)?;bind_opt(rows,3,q.workspace)?
+    bind_opt(rows,4,q.provider)?;bind_opt(rows,5,q.model)?;bind_opt(rows,6,q.family)?
+    bind_opt(rows,7,q.model_family)?;bind_opt(rows,8,q.token_semantics)?
+    num(rows,9,q.since)?;num(rows,10,q.until)?;num(rows,11,q.limit)?;num(rows,12,q.offset)?
+    while next(rows)? {
+        found.push(LegacyUsagePresentation{
+          id:Sqlite.read_int(rows.raw,0),conversation_id:Sqlite.read_int(rows.raw,1),idx:Sqlite.read_int(rows.raw,2),
+          timestamp:maybe_int(rows,3),host:text(rows,35)?,agent:text(rows,36)?,provider:maybe_text(rows,4)?,model:maybe_text(rows,5)?,
+          source_event_id:maybe_text(rows,6)?,api_calls:Sqlite.read_int(rows.raw,7),input_tokens:Sqlite.read_int(rows.raw,8),
+          output_tokens:Sqlite.read_int(rows.raw,9),cache_read_tokens:Sqlite.read_int(rows.raw,10),
+          cache_write_tokens:Sqlite.read_int(rows.raw,11),reasoning_tokens:Sqlite.read_int(rows.raw,12),total_tokens:Sqlite.read_int(rows.raw,13),
+          actual_cost_usd:maybe_real(rows,14)?,estimated_cost_usd:maybe_real(rows,15)?,interval_start:maybe_int(rows,16),
+          interval_end:maybe_int(rows,17),usage_grain:text(rows,18)?,provider_family:maybe_text(rows,19)?,
+          provider_inference_source:maybe_text(rows,20)?,provider_inference_confidence:maybe_text(rows,21)?,model_family:maybe_text(rows,22)?,
+          model_variant:maybe_text(rows,23)?,task:maybe_text(rows,24)?,billing_base_url:maybe_text(rows,25)?,billing_mode:maybe_text(rows,26)?,
+          request_attempts:Sqlite.read_int(rows.raw,27),reported_total_tokens:maybe_int(rows,28),component_total_tokens:maybe_int(rows,29),
+          token_semantics:maybe_text(rows,30)?,cost_status:maybe_text(rows,31)?,cost_source:maybe_text(rows,32)?,
+          cost_currency:maybe_text(rows,33)?,pricing_version:maybe_text(rows,34)?})
+    }
+    move found
+}
+
+pub struct LegacyClaim {
+    pub conversation:i64,pub source_id:str,pub agent:str,pub fingerprint:str,pub relative:str,pub sha256:str,
+}
+pub struct LegacyClaims {pub rows:Vec<LegacyClaim>,pub missing:i64,pub conversations:i64}
+pub fn legacy_archive_claims(db:Db,host:str)->LegacyClaims needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(host)||!table_known(db,"legacy_v7_conversations")?{fail .Shape}
+    let st=prepare(db,"SELECT l.id,c.source,c.agent,c.fingerprint,d.logical_path,d.sha256,
+               c.host,c.agent=l.agent,c.fingerprint=l.source_fingerprint
+        FROM legacy_v7_conversations l LEFT JOIN conversations c ON c.id=l.id
+        LEFT JOIN legacy_v7_digests d ON d.conversation_id=l.id AND d.host=l.host
+        WHERE l.host=?1 ORDER BY l.id,d.logical_path")?
+    defer finalize(move st)
+    bind(st,1,host)?
+    let out=Vec.new<LegacyClaim>()
+    let previous=0i64;let count=0i64;let missing=0i64
+    while next(st)? {
+        let id=Sqlite.read_int(st.raw,0)
+        if id<=0||out.len()>=100000u64||text(st,6)?!=host||Sqlite.read_int(st.raw,7)!=1i64||Sqlite.read_int(st.raw,8)!=1i64{fail .Shape}
+        if previous!=id {count+=1;previous=id}
+        if Sqlite.col_type(st.raw,4)==5 {missing+=1;continue}
+        let sha=text(st,5)?
+        if !lower_digest(sha){fail .Shape}
+        out.push(LegacyClaim{conversation:id,source_id:text(st,1)?,agent:text(st,2)?,fingerprint:text(st,3)?,
+            relative:text(st,4)?,sha256:sha})
+    }
+    LegacyClaims{rows:move out,missing,conversations:count}
+}
+pub struct LegacyVerifiedGroup {
+    pub conversation:i64,pub source_id:str,pub agent:str,pub fingerprint:str,pub files:Vec<MigrationFileReceipt>,
+}
+const LEGACY_PROOF_TABLE:str="CREATE TABLE IF NOT EXISTS legacy_v7_claim_proof(host TEXT PRIMARY KEY,roots_sha256 TEXT NOT NULL,verified_rows INTEGER NOT NULL,conversations INTEGER NOT NULL)";
+pub fn stamp_legacy_archive_claims(db:Db,host:str,roots_sha:str,groups:[LegacyVerifiedGroup])->()
+    needs {Sqlite} fails {DbError} {
+    if !lower_digest(roots_sha)||groups.len==0{fail .Shape}
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let expected=legacy_archive_claims(db,host)?
+    if expected.missing!=0i64||expected.conversations!=groups.len.to_i64(){fail .Shape}
+    let offset=0u64
+    for group in groups {
+        for file in group.files {
+            if offset>=expected.rows.len(){fail .Shape}
+            let claim=expected.rows[offset]
+            if claim.conversation!=group.conversation||claim.source_id!=group.source_id||claim.agent!=group.agent||
+                claim.fingerprint!=group.fingerprint||claim.relative!=file.logical_path||claim.sha256!=file.sha256{fail .Shape}
+            offset+=1u64
+        }
+        record_migration_receipts_inner(db,host,group.agent,group.source_id,group.fingerprint,group.files)?
+    }
+    if offset!=expected.rows.len(){fail .Shape}
+    exec(db,LEGACY_PROOF_TABLE)?
+    let mark=prepare(db,"INSERT INTO legacy_v7_claim_proof VALUES(?1,?2,?3,?4)
+        ON CONFLICT(host) DO UPDATE SET roots_sha256=excluded.roots_sha256,verified_rows=excluded.verified_rows,conversations=excluded.conversations")?
+    defer finalize(move mark)
+    bind(mark,1,host)?;bind(mark,2,roots_sha)?;num(mark,3,offset.to_i64())?;num(mark,4,expected.conversations)?;done(mark)?
+    exec(db,"COMMIT")?
+}
+
+pub fn legacy_ambiguity(db:Db,id:i64)->bool needs {Sqlite} fails {DbError} {
+    if !table_known(db,"legacy_v7_conversations")?{return false}
+    let q=prepare(db,"SELECT 1 FROM legacy_v7_conversations c JOIN legacy_v7_conversations peer
+      ON c.host=peer.host AND c.agent=peer.agent AND c.external_id=peer.external_id
+      WHERE c.id=?1 AND c.id<>peer.id AND c.external_id<>'' LIMIT 1")?
+    defer finalize(move q)
+    num(q,1,id)?;next(q)?
+}
+pub fn legacy_host_retained(db:Db,host:str)->bool needs {Sqlite} fails {DbError} {
+    if !table_known(db,"legacy_v7_conversations")?{return false}
+    let archived=prepare(db,"SELECT 1 FROM legacy_v7_conversations WHERE host=?1 LIMIT 1")?
+    defer finalize(move archived)
+    bind(archived,1,host)?
+    next(archived)?
+}

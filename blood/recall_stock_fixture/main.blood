@@ -1,0 +1,7 @@
+namespace sess.recall_stock_fixture
+// Test-only entry for pinned, local upstream differential comparison.
+pub fn main()->u8 {
+    provide {sess.recall_route_cli.Input,std.os.Libc,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemEnv} {
+        sess.recall_route_cli.stock_fixture()
+    }
+}

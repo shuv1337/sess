@@ -1,0 +1,116 @@
+namespace sess.provider_db;
+
+fn existing_regular(path:str)->bool needs {std.sys.Fs} fails {SourceDbError} {
+    try {
+        let info=std.sys.Fs.lstat(path)?
+        if info.kind!=.File {fail SourceDbError.Path}
+        true
+    } catch {
+        std.sys.IoError{kind:.NotFound,..}=>false,
+        _=>fail SourceDbError.Path,
+    }
+}
+fn valid_online_source(path:str) needs {std.sys.Fs} fails {SourceDbError} {
+    if !std.text.starts_with(path,"/") || path.len()>4096 || std.text.starts_with(path,"//") {fail .Path}
+    for i in 0..path.len() {
+        let c=path.byte(i)
+        if c==0u8 || c=='%' || c=='?' || c=='#' || c<32u8 {fail .Path}
+    }
+    if !existing_regular(path)? {fail .Path}
+    let wal=existing_regular("${path}-wal")?
+    let shm=existing_regular("${path}-shm")?
+    // Never ask SQLite to create coordination sidecars. The existing WAL
+    // and SHM pair is needed for a normal read-only WAL connection.
+    if wal!=shm {fail .MutableSnapshot}
+    let _=existing_regular("${path}-journal")?
+}
+fn open_v2(name:str,flags:i32)->Db needs {ProviderSqlite} fails {SourceDbError} {
+    let out:[u64;1]=[0u64]
+    let text=z(name)
+    let rc=ProviderSqlite.open(text.view_of(),mut out,flags,0)
+    if rc!=0 || out[0]==0 {
+        if out[0]!=0 {let _=ProviderSqlite.close(out[0])}
+        if rc==5 || rc==6 {fail .Busy}
+        fail .Open
+    }
+    Db{raw:out[0]}
+}
+fn pragma_i64(d:Db,sql:str)->i64 needs {ProviderSqlite} fails {SourceDbError} {
+    let result:[u64;1]=[0u64]
+    let raw=z(sql)
+    let prepare_rc=ProviderSqlite.prepare(d.raw,raw.view_of(),sql.len().to_i32(),mut result,0)
+    if prepare_rc!=0 || result[0]==0 || ProviderSqlite.read_only(result[0])!=1 {
+        if result[0]!=0 {let _=ProviderSqlite.finalize(result[0])}
+        if (prepare_rc&255)==5 || (prepare_rc&255)==6 {fail .Busy}
+        fail .Schema
+    }
+    let stmt=Stmt{raw:result[0]}
+    defer finish(move stmt)
+    let rc=ProviderSqlite.step(stmt.raw)
+    if rc==5 || rc==6 {fail .Busy}
+    if rc!=100 {fail .Sql}
+    ProviderSqlite.number(stmt.raw,0)
+}
+fn fixed_sql(d:Db,command:str) needs {ProviderSqlite} fails {SourceDbError} {
+    let sql=z(command)
+    let rc=ProviderSqlite.exec(d.raw,sql.view_of(),0,0,0)
+    if rc==5 || rc==6 {fail .Busy}
+    if rc!=0 {fail .Sql}
+}
+fn backup_consistent(source:Db,dest:Db) needs {ProviderSqlite} fails {SourceDbError} {
+    fixed_sql(source,"PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;PRAGMA query_only=ON;BEGIN")?
+    // Read the header inside this transaction before backup to establish
+    // one source snapshot. The memory budget is checked against that view,
+    // including pages present only in the committed WAL.
+    let page_count=pragma_i64(source,"PRAGMA page_count")?
+    let page_size=pragma_i64(source,"PRAGMA page_size")?
+    if page_size<512 || page_size>65536 || page_count<1 || page_count>268435456i64/page_size {fail .Limit}
+    let main=z("main")
+    let job=ProviderSqlite.backup_init(dest.raw,main.view_of(),source.raw,main.view_of())
+    if job==0 {fail .Open}
+    let result=ProviderSqlite.backup_step(job,-1)
+    let final_rc=ProviderSqlite.backup_finish(job)
+    if result==5 || result==6 || final_rc==5 || final_rc==6 {fail .Busy}
+    if result!=101 || final_rc!=0 {fail .Sql}
+    fixed_sql(source,"ROLLBACK")?
+}
+
+/// Back up one explicitly selected provider database into private process
+/// memory. Includes committed WAL and excludes uncommitted edits. No
+/// checkpoint, write, shutdown, export-file creation, or mutable index open.
+/// Existing SQLite shared-memory read marks are coordination, not DB writes.
+pub fn read_consistent_details(provider:str,path:str,limit:u64)->Vec<ProviderRecord>
+    needs {ProviderSqlite,std.sys.Fs} fails {SourceDbError} {
+    if limit==0 || limit>10000 {fail .Limit}
+    if provider!="opencode" && provider!="hermes" && provider!="antigravity" {fail .Provider}
+    valid_online_source(path)?
+    let dst=open_v2(":memory:",0x00010006)?
+    defer close(move dst)
+    {
+        let src=open_v2("file:${path}?mode=ro",0x01010041)?
+        defer close(move src)
+        let _=ProviderSqlite.timeout(src.raw,250)
+        backup_consistent(src,dst)?
+    }
+    fixed_sql(dst,"PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;PRAGMA query_only=ON")?
+    snapshot_details(dst,provider,path,limit)?
+}
+
+
+/// Import already-confined detached source bytes. The SQLite engine never
+/// receives the source pathname and cannot follow a replaced path or WAL.
+pub fn read_image_details(provider:str,label:str,raw:[u8],limit:u64)->Vec<ProviderRecord>
+    needs {ProviderSqlite} fails {SourceDbError} {
+    if raw.len<100 || raw.len>67108864 || limit==0 || limit>10000 ||
+       std.bytes.cmp(raw[..16],b"SQLite format 3\0")!=.Equal {fail .Content}
+    if raw[18]!=1u8 || raw[19]!=1u8 {fail .MutableSnapshot}
+    if provider!="opencode" && provider!="hermes" && provider!="antigravity" {fail .Provider}
+    let d=open_v2(":memory:",0x00010006)?
+    defer close(move d)
+    let p=ProviderSqlite.allocate(raw.len)
+    if p==0 {fail .Open}
+    let _=ProviderSqlite.copy_into(p,raw,raw.len)
+    if ProviderSqlite.deserialize(d.raw,z("main").view_of(),p,raw.len.to_i64(),raw.len.to_i64(),5u32)!=0 {fail .Open}
+    fixed_sql(d,"PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;PRAGMA query_only=ON")?
+    snapshot_details(d,provider,label,limit)?
+}

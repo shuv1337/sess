@@ -1,0 +1,28 @@
+namespace sess.storage
+
+pub fn prepare_replica_base(path:str)->() needs {Sqlite} fails {DbError} {
+    if path.is_empty()||path.len()>4096{fail .Shape}
+    let raw:[u64;1]=[0u64]
+    if Sqlite.open(bytes_0(path),mut raw,0x01010006,0)!=0||raw[0]==0{
+        if raw[0]!=0{let _=Sqlite.close(raw[0])}
+        fail .Open
+    }
+    let db=Db{raw:raw[0]}
+    defer db_close(move db)
+    exec(db,"PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL;")?
+}
+
+pub fn validate_replica_base(path:str)->() needs {Sqlite} fails {DbError} {
+    if path.is_empty()||path.len()>4096{fail .Shape}
+    let raw:[u64;1]=[0u64]
+    if Sqlite.open(bytes_0(path),mut raw,0x01010001,0)!=0||raw[0]==0{
+        if raw[0]!=0{let _=Sqlite.close(raw[0])}
+        fail .Open
+    }
+    let db=Db{raw:raw[0]}
+    defer db_close(move db)
+    exec(db,"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?
+    let stmt=prepare(db,"PRAGMA quick_check(1)")?
+    defer finalize(move stmt)
+    if Sqlite.step(stmt.raw)!=100||text(stmt,0)?!="ok"||Sqlite.step(stmt.raw)!=101{fail .Read}
+}

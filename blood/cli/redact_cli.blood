@@ -1,0 +1,192 @@
+namespace sess.cli
+
+extern service RedactionFiles {
+    fn link_at(parent:i32,@ptr old:[u8],other:i32,@ptr new:[u8],flags:u32)->i32 fails {std.os.Errno} = "linkat";
+    fn remove_at(parent:i32,@ptr name:[u8],flags:u32)->i32 fails {std.os.Errno} = "unlinkat";
+}
+fn name_bytes(s:str)->Vec<u8> {
+    let b=Vec.new<u8>()
+    for v in std.bytes.of_str(s).view_of(){b.push(v)}
+    b.push(0u8)
+    b
+}
+fn redaction_print(r:sess.storage.StoredRedactionReport,dry:bool,json:bool)->() needs {std.sys.Stdio} fails {CliError} {
+    if json {out(std.json.encode(r))?;return}
+    if dry{
+        out("Scanned ${r.scanned} conversations; ${r.changed} conversations, ${r.titles} titles, and ${r.messages} messages would change")?
+    }else{
+        out("Migrated ${r.scanned} conversations; changed ${r.changed} conversations, ${r.titles} titles, and ${r.messages} messages")?
+    }
+    out("Redactions by type:")?
+    if r.counts.len()==0u64 {out("  none: 0")?}
+    let keys=Vec.new<str>()
+    for (key,count) in r.counts.entries(){keys.push(key.clone())}
+    keys.sort()
+    for key in keys{let count=r.counts.get(key) ?? 0u64;out("  $key: $count")?}
+    if dry{out("Dry run: no SQLite, Tantivy, embedding, or migration-state writes.")?}
+    else {out("Wrote a detached redacted index; original untouched. Rebuilt FTS and lexical postings; regenerate embeddings.")?}
+}
+fn open_detached_dir(destination:str)->std.os.Fd needs {std.sys.Fs,std.os.Libc} fails {CliError} {
+    private_dir(destination)?
+    let guard=sess.discovery.open_root(destination) catch {_=>fail .Private}
+    defer std.os.DirFd.close_quiet(move guard)
+    // A separate owned directory fd anchors final publication.
+    let held=std.os.open(destination,std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_CLOEXEC,0u32) catch {_=>fail .Private}
+    errdefer std.os.close_quiet(move held)
+    let info=held.fstat() catch {_=>fail .Private}
+    let uid=std.os.current_euid() ?? {fail .Private}
+    if std.sys.stat_uid(info)!=uid||std.sys.stat_mode(info)!=16832u16{fail .Private}
+    move held
+}
+fn redact_index(directory:str,destination:str,dry:bool,json:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Random,std.os.Libc,sess.storage.Sqlite,sess.redaction.Pcre,RedactionFiles} fails {CliError} {
+    private_dir(directory)?
+    let source="$directory/sess-blood.sqlite3"
+    detached_snapshot(source)?
+    let db=sess.storage.export_reader(source) catch {_=>fail .Storage}
+    defer sess.storage.db_close(move db)
+    let detector=sess.redaction.make() catch {_=>fail .Input}
+    defer sess.redaction.close(move detector)
+    if dry {
+        if !destination.is_empty(){fail .Args}
+        let report=sess.storage.redaction_audit(db,detector) catch {_=>fail .Storage}
+        detached_snapshot(source)?
+        redaction_print(report,true,json)?
+        return 0u8
+    }
+    if destination.is_empty()||destination==directory {fail .Args}
+    commit_private_copy(db,detector,source,destination,json,false)?
+}
+fn import_legacy_command(args:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Random,std.os.Libc,sess.storage.Sqlite,sess.redaction.Pcre,RedactionFiles}
+    fails {CliError} {
+    if args.len!=3u64{fail .Args}
+    let source=args[1]
+    let destination=args[2]
+    detached_snapshot(source)?
+    let detector=sess.redaction.make() catch {_=>fail .Input}
+    defer sess.redaction.close(move detector)
+    let placeholder=sess.storage.db_open(":memory:") catch {_=>fail .Storage}
+    defer sess.storage.db_close(move placeholder)
+    commit_private_copy(placeholder,detector,source,destination,true,true)?
+}
+fn commit_private_copy(db:sess.storage.Db,detector:sess.redaction.Redactor,source:str,destination:str,json:bool,legacy:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Random,std.os.Libc,sess.storage.Sqlite,sess.redaction.Pcre,RedactionFiles}
+    fails {CliError} {
+    let held=std.os.open(source,std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) catch {_=>fail .Input}
+    defer std.os.close_quiet(move held)
+    let old=held.fstat() catch {_=>fail .Input}
+    let dest=open_detached_dir(destination)?
+    defer std.os.close_quiet(move dest)
+    let uuid=std.Uuid.v4() catch {_=>fail .Output}
+    let partial=".sess-redacted-${uuid.text()}"
+    let work="$destination/$partial"
+    let final_leaf="sess-blood.sqlite3"
+    let scratch=std.os.openat(dest,partial,std.os.O_RDWR|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow()|std.os.O_CLOEXEC,384u32) catch {_=>fail .Output}
+    defer std.os.close_quiet(move scratch)
+    let dirfd=dest.borrow().raw_fd()
+    defer {let _:Option<i32>=try RedactionFiles.remove_at(dirfd,name_bytes(partial),0u32)}
+    let start=scratch.fstat() catch {_=>fail .Output}
+    let report:Option<str>={
+        let target=sess.storage.db_open(work) catch {_=>fail .Storage}
+        defer sess.storage.db_close(move target)
+        if legacy {
+            let got=sess.storage.legacy_v7_detached(source,target,detector) catch {_=>fail .Storage}
+            .Some(std.json.encode(got))
+        } else {
+            let got=sess.storage.redaction_stream_detached(db,detector,target) catch {
+                e=>{
+                    let stage=match e {.Open=>"open",.Shape=>"shape",.Statement=>"statement",.Read=>"read",.Write=>"write",.Query=>"query",.Version=>"version"}
+                    std.sys.Stdio.eprintln("Detached redaction refused ($stage).")
+                    fail .Storage
+                },
+            }
+            .Some(std.json.encode(got))
+        }
+    }
+    detached_snapshot(source)?
+    let source_check=std.os.open(source,std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32) catch {_=>fail .Input}
+    defer std.os.close_quiet(move source_check)
+    let observed=source_check.fstat() catch {_=>fail .Input}
+    if std.sys.stat_dev(old)!=std.sys.stat_dev(observed)||std.sys.stat_ino(old)!=std.sys.stat_ino(observed)||
+        std.sys.stat_size(old)!=std.sys.stat_size(observed)||!same_snapshot_time(std.sys.stat_mtime(old),std.sys.stat_mtime(observed))||
+        !same_snapshot_time(std.sys.stat_ctime(old),std.sys.stat_ctime(observed)){fail .Input}
+    detached_snapshot(work)?
+    let leaf_check=std.os.openat(dest,partial,std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32) catch {_=>fail .Output}
+    defer std.os.close_quiet(move leaf_check)
+    let end=leaf_check.fstat() catch {_=>fail .Output}
+    if std.sys.stat_dev(start)!=std.sys.stat_dev(end)||std.sys.stat_ino(start)!=std.sys.stat_ino(end){fail .Output}
+    let f=scratch.borrow().raw_fd()
+    if (try std.os.Libc.fsync(f))!=.Ok(0i32){fail .Output}
+    let status:Option<i32>=try RedactionFiles.link_at(dirfd,name_bytes(partial),dirfd,name_bytes(final_leaf),0u32)
+    if status!=.Some(0i32){fail .Output}
+    errdefer {let _:Option<i32>=try RedactionFiles.remove_at(dirfd,name_bytes(final_leaf),0u32)}
+    if (try std.os.Libc.fsync(dirfd))!=.Ok(0i32){fail .Output}
+    let encoded=report ?? {fail .Storage}
+    if legacy||json {out(encoded)?}
+    else {
+        let got=std.json.decode<sess.storage.StoredRedactionReport>(encoded) catch {_=>fail .Output}
+        redaction_print(got,false,false)?
+    }
+    0u8
+}
+
+fn same_snapshot_time(a:std.os.Timespec,b:std.os.Timespec)->bool {a.sec==b.sec&&a.nsec==b.nsec}
+
+struct ArchiveFileProof {sha:str,b3:str,kind:str}
+fn legacy_archive_proof_command(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.os.Libc,sess.storage.Sqlite} fails {CliError} {
+    if args.len<3u64||args.len>4u64{fail .Args}
+    let stamp=args.len==4u64
+    if stamp&&args[3]!="--stamp-private"{fail .Args}
+    let path=args[1]
+    detached_snapshot(path)?
+    let parent=std.text.rsplit_once(path,"/") catch {_=>fail .Args}
+    let private=open_detached_dir(parent.before)?
+    defer std.os.close_quiet(move private)
+    let home=source_home(args[2],true)?
+    let root=sess.discovery.open_root(home.path) catch {_=>fail .Input}
+    defer std.os.DirFd.close_quiet(move root)
+    let registry=sess.discovery.receipt_file_routes(root,home.host) catch {_=>fail .Input}
+    let opened:Option<sess.storage.Db>=if stamp{try sess.storage.db_open(path)}else{try sess.storage.db_open_read(path)}
+    let db=move opened ?? {fail .Storage}
+    defer sess.storage.db_close(move db)
+    let claims=sess.storage.legacy_archive_claims(db,home.host) catch {_=>fail .Storage}
+    if claims.conversations==0||claims.missing!=0 {
+        out("{\"claimed_byte_proof\":false,\"conversations\":${claims.conversations},\"missing_claims\":${claims.missing},\"stamped\":false,\"publish_authorized\":false}")?
+        return 1u8
+    }
+    let cached=Map.new<str,ArchiveFileProof>()
+    let budget=0u64
+    let groups=Vec.new<sess.storage.LegacyVerifiedGroup>()
+    for claim in claims.rows {
+        if !logical_path(claim.relative)||!sess.discovery.declared_archive_locator(registry,claim.relative){fail .Input}
+        let prior:Option<ArchiveFileProof>=try cached.get(claim.relative)
+        let proof=if prior is .Some(c) {c} else {
+            let is_db=claim.relative.ends_with(".db")||claim.relative.ends_with(".sqlite")||claim.relative.ends_with(".sqlite3")
+            let bytes=if is_db {
+                sess.discovery.read_snapshot(root,claim.relative) catch {_=>fail .Input}
+            }else {
+                sess.discovery.read_source(root,claim.relative,67108864u64) catch {_=>fail .Input}
+            }
+            budget+=bytes.len()
+            if budget>17179869184u64{fail .Input}
+            let found=ArchiveFileProof{sha:receipt_sha(bytes.view_of()),b3:hash(bytes.view_of()),kind:if is_db {"sqlite"}else{"file"}}
+            cached.insert(claim.relative.clone(),ArchiveFileProof{sha:found.sha.clone(),b3:found.b3.clone(),kind:found.kind.clone()})
+            found
+        }
+        if proof.sha!=claim.sha256{fail .Input}
+        if groups.len()==0u64||groups[groups.len()-1u64].conversation!=claim.conversation{
+            groups.push(sess.storage.LegacyVerifiedGroup{conversation:claim.conversation,agent:claim.agent.clone(),
+                source_id:claim.source_id.clone(),fingerprint:claim.fingerprint.clone(),files:[]})
+        }
+        let index=groups.len()-1u64
+        if groups[index].files.len()>=4096u64{fail .Input}
+        groups[index].files.push(sess.storage.MigrationFileReceipt{logical_path:claim.relative.clone(),sha256:proof.sha.clone(),blake3:proof.b3.clone(),kind:proof.kind.clone()})
+    }
+    let repeat=sess.discovery.receipt_file_routes(root,home.host) catch {_=>fail .Input}
+    if repeat.roots_sha256!=registry.roots_sha256{fail .Input}
+    if stamp{sess.storage.stamp_legacy_archive_claims(db,home.host,registry.roots_sha256,groups) catch {_=>fail .Storage}}
+    let stamped=if stamp {"true"}else{"false"}
+    out("{\"claimed_byte_proof\":true,\"conversations\":${claims.conversations},\"verified_rows\":${claims.rows.len()},\"stamped\":$stamped,\"publish_authorized\":false}")?
+    0u8
+}

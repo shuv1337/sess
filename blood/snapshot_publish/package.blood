@@ -1,0 +1,10 @@
+Package {
+    name:"sess.snapshot_publish"
+    caps:[.Fs,.Env,.Clock,.Random,.Stdio,.Process]
+    deps:[Dep{name:"sess.storage",allow_ffi:true},Dep{name:"sess.archive",allow_ffi:true},
+        Dep{name:"sess.archive_receive",caps:[.Fs,.Random,.Clock,.Process],allow_ffi:true},
+        Dep{name:"sess.recall",caps:[.Clock],allow_ffi:true},Dep{name:"sess.model"},
+        Dep{name:"sess.redaction",allow_ffi:true}]
+    ffi:.Some{value:Ffi{symbols:[]}}
+    entry:"sess.snapshot_publish.main"
+}

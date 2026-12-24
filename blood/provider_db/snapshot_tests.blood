@@ -1,0 +1,118 @@
+namespace sess.provider_db;
+
+extern service Fixtures {
+    fn exec(db:u64,@ptr sql:[u8],cb:u64,arg:u64,err:u64)->i32="sqlite3_exec";
+}
+fn setup(path:str,command:str) needs {ProviderSqlite,Fixtures} fails {SourceDbError} {
+    let out:[u64;1]=[0u64]
+    let name=z(path)
+    if ProviderSqlite.open(name.view_of(),mut out,0x01010006,0)!=0 || out[0]==0 {
+        if out[0]!=0 {let _=ProviderSqlite.close(out[0])}
+        fail .Open
+    }
+    let db=Db{raw:out[0]}
+    defer close(move db)
+    let sql=z(command)
+    if Fixtures.exec(db.raw,sql.view_of(),0,0,0)!=0 {fail .Sql}
+}
+test "native OpenCode uses known SQLite v1 part order and v2 seq order" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let temp=std.r#test.TempDir.new_in("/tmp","sess-native-provider-oc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let old=temp.join("old.db")?
+        setup(old,"CREATE TABLE session(id,directory,title,time_created,time_updated);CREATE TABLE message(id,session_id,time_created,data);CREATE TABLE part(id,message_id,time_created,data);INSERT INTO session VALUES('older','/example','Old',100,200);INSERT INTO message VALUES('m1','older',102,'{\"role\":\"assistant\"}');INSERT INTO part VALUES('p2','m1',104,'{\"type\":\"text\",\"text\":\"later\"}'),('p1','m1',103,'{\"type\":\"tool\",\"tool\":\"example\",\"state\":{\"input\":1,\"output\":2}}');")?
+        let rows=read_snapshot("opencode",old,3)?
+        assert rows.len()==1 && rows[0].source_id=="older" && rows[0].messages.len()==2
+        assert rows[0].messages[1].role=="tool" && rows[0].messages[0].content=="later"
+        let modern=temp.join("new.db")?
+        setup(modern,"CREATE TABLE session(id,directory,title,time_created,time_updated);CREATE TABLE session_message(id,session_id,type,seq,time_created,data);INSERT INTO session VALUES('newer','/example','New',100,200);INSERT INTO session_message VALUES('q2','newer','assistant',2,105,'{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}'),('q1','newer','user',1,104,'{\"text\":\"question\"}');")?
+        let rows=read_snapshot("opencode",modern,3)?
+        assert rows.len()==1 && rows[0].messages[0].content=="question" && rows[0].messages[1].content=="answer"
+    }
+}
+test "native Hermes filters hidden uncompacted messages, orders IDs, converts fractional seconds" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let temp=std.r#test.TempDir.new_in("/tmp","sess-native-provider-h")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("hermes.db")?
+        setup(path,"CREATE TABLE sessions(id,started_at,ended_at,title,cwd);CREATE TABLE messages(id,session_id,role,content,timestamp,active,compacted);INSERT INTO sessions VALUES('h1',1.5,2.0,'Sample','/fixtures');INSERT INTO messages VALUES(3,'h1','assistant','final',1.875,1,0),(1,'h1','user','prompt',1.55,0,1),(2,'h1','assistant','hidden',1.6,0,0);")?
+        let rows=read_snapshot("hermes",path,3)?
+        assert rows.len()==1 && rows[0].started_at==1500i64 && rows[0].ended_at==2000i64
+        assert rows[0].messages.len()==2 && rows[0].messages[0].content=="prompt" && rows[0].messages[1].timestamp==1875i64
+    }
+}
+test "native Antigravity reads stable chunk ordering and keeps preview fallback separate" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let temp=std.r#test.TempDir.new_in("/tmp","sess-native-provider-a")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("summary.db")?
+        setup(path,"CREATE TABLE conversation_summaries(conversation_id,title,preview,workspace_uris,last_user_input_time,last_modified_time);CREATE TABLE conversations_fts(conversation_id,chunk_index,user_body,agent_body);INSERT INTO conversation_summaries VALUES('a1','Sample','ignored','[\"file:///example\"]','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z'),('a2','second','preview','[]','1','2');INSERT INTO conversations_fts VALUES('a1','2','second question','second reply'),('a1','1','first question','first reply'),('a1','-1','hidden','hidden');")?
+        let rows=read_snapshot("antigravity",path,3)?
+        assert rows.len()==2 && rows[0].cwd==.Some("/example") && rows[0].messages[0].content=="first question" && rows[0].messages.len()==4
+        assert rows[1].messages[0].content=="preview"
+    }
+}
+test "snapshot path defenses refuse unknown provider, URI injection, live WAL sidecar and limit overflow" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        assert (try {let _=read_snapshot("mystery","/unused",3)?;false} catch {SourceDbError.Provider=>true,_=>false})
+        assert (try {let _=read_snapshot("hermes","/tmp/a?immutable=0",3)?;false} catch {SourceDbError.Path=>true,_=>false})
+        let temp=std.r#test.TempDir.new_in("/tmp","sess-native-provider-f")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("hermes.db")?
+        setup(path,"CREATE TABLE sessions(id,started_at);CREATE TABLE messages(id,session_id,role,content,timestamp);INSERT INTO sessions VALUES('a',1),('b',2);")?
+        assert (try {let _=read_snapshot("hermes",path,1)?;false} catch {SourceDbError.Limit=>true,_=>false})
+        setup("${path}-wal","CREATE TABLE marker(x);")?
+        assert (try {let _=read_snapshot("hermes",path,3)?;false} catch {SourceDbError.MutableSnapshot=>true,_=>false})
+    }
+}
+
+test "native OpenCode mixed layouts merge and deduplicate a copied same-timestamp turn" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let temp=std.r#test.TempDir.new_in("/tmp","sess-native-provider-mix")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("mix.db")?
+        setup(path,"CREATE TABLE session_v2(id,directory,title,time_created,time_updated);CREATE TABLE message(id,session_id,time_created,data);CREATE TABLE part(id,message_id,time_created,data);CREATE TABLE session_message(id,session_id,type,seq,time_created,data);INSERT INTO session_v2 VALUES('mix','/fixtures','mixed',1,3);INSERT INTO message VALUES('m1','mix',1,'{\"role\":\"user\"}');INSERT INTO part VALUES('p1','m1',1,'{\"type\":\"text\",\"text\":\"unique\"}');INSERT INTO session_message VALUES('q1','mix','user',1,1,'{\"text\":\"unique\"}'),('q2','mix','assistant',2,2,'{\"text\":\"answer\"}');")?
+        let rows=read_snapshot("opencode",path,3)?
+        assert rows.len()==1 && rows[0].messages.len()==2
+        assert rows[0].messages[0].content=="unique" && rows[0].messages[1].content=="answer"
+    }
+}
+
+test "native source snapshot retains Hermes parent and per-model usage instead of double counting aggregate" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-provider-details-h")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("sample.db")?
+        setup(path,"CREATE TABLE sessions(id,started_at,parent_session_id,model,input_tokens,output_tokens); CREATE TABLE messages(id,session_id,role,content,timestamp);CREATE TABLE session_model_usage(session_id,model,billing_provider,input_tokens,output_tokens,actual_cost_usd);INSERT INTO sessions VALUES('x',1,'parent','m0',50,25);INSERT INTO messages VALUES(1,'x','user','foo',2);INSERT INTO session_model_usage VALUES('x','m1','test-provider',50,25,0.25);")?
+        let rows=read_snapshot_details("hermes",path,3)?
+        assert rows.len()==1 && rows[0].metadata.parent_source_id==.Some("parent")
+        assert rows[0].metadata.usage.len()==1 && rows[0].metadata.usage[0].total==75
+        assert rows[0].metadata.usage[0].provider==.Some("test-provider") && rows[0].metadata.usage[0].cost_usd==.Some(0.25f64)
+        let simple=read_snapshot_details("hermes",path,3)?
+        assert rows[0].metadata.fingerprint==simple[0].metadata.fingerprint
+    }
+}
+test "native OpenCode per-message usage is preserved and session fallback stores only residual tokens" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-provider-details-o")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("sample.db")?
+        setup(path,"CREATE TABLE session(id,directory,title,time_created,time_updated,parent_id,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,cost);CREATE TABLE session_message(id,session_id,type,seq,time_created,data);INSERT INTO session VALUES('x','/src','demo',1,2,'parent',20,5,2,7,0,0.25);INSERT INTO session_message VALUES('m','x','assistant',1,2,'{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"tokens\":{\"input\":3,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":4}},\"providerID\":\"test-provider\",\"modelID\":\"test-model\"}');")?
+        let rows=read_snapshot_details("opencode",path,3)?
+        assert rows.len()==1 && rows[0].metadata.parent_source_id==.Some("parent")
+        assert rows[0].metadata.usage.len()==2 && rows[0].metadata.usage[0].total==10
+        assert rows[0].metadata.usage[1].input==17 && rows[0].metadata.usage[1].total==24
+        assert rows[0].metadata.usage[1].cost_usd==.Some(0.25f64)
+    }
+}
+test "native Antigravity read model preserves authoritative parent from the index without inventing planner usage" {
+    provide {ProviderSqlite,Fixtures,std.sys.SystemFs} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-provider-details-a")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path=t.join("sample.db")?
+        setup(path,"CREATE TABLE conversation_summaries(conversation_id,title,preview,workspace_uris,last_user_input_time,last_modified_time,parent_conversation_id);CREATE TABLE conversation_parents(conversation_id,parent_id);INSERT INTO conversation_summaries VALUES('child','one','foo','[]','2026-01-01 00:00:00+00:00','2026-01-02T00:00:00Z',NULL);INSERT INTO conversation_parents VALUES('child','root');")?
+        let records=read_snapshot_details("antigravity",path,3)?
+        assert records.len()==1 && records[0].metadata.parent_source_id==.Some("root")
+        assert records[0].conversation.started_at==1767225600000i64 && records[0].metadata.usage.len()==0
+    }
+}

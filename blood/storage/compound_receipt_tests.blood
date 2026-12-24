@@ -1,0 +1,75 @@
+namespace sess.storage
+
+const DIGEST:str="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+fn ticket(source:str,stamp:str,prior:Option<str>,invalid:bool)->TicketedReceiptInput {
+    let c=fixture("fixture compound session content")
+    c.source_id=source.clone()
+    c.source_path="home/$source.jsonl"
+    let evidence=Vec.new<MigrationFileReceipt>()
+    evidence.push(MigrationFileReceipt{logical_path:"home/$source.jsonl",sha256:DIGEST,blake3:DIGEST,kind:"file"})
+    evidence.push(MigrationFileReceipt{logical_path:if invalid {"home/../outside"}else{"home/$source.meta"},sha256:DIGEST,blake3:DIGEST,kind:"file"})
+    let detail=Details{parent:.None,logical:.None,usage:[],links:[]}
+    TicketedReceiptInput{input:DetailedInput{fingerprint:stamp.clone(),conversation:c,details:detail},evidence,verify_prior:true,prior_fingerprint:prior.clone()}
+}
+test "compound receipt CAS and late proof failure roll back cursor, config, provenance, and posts" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let check=ReceiptCheckpoint{log_path:"/private/log",offset:25,prefix_digest:DIGEST,last_seq:1}
+        let d=commit_receipt_batch(db,"fixture",.None,check,[ticket("first","fp1",.None,false)],false)?
+        assert d==1
+        let saved=receipt_cursor(db,"fixture")?
+        let old=prior_receipt_set(db,"fixture","codex","first")?
+        assert old.fingerprint==.Some("fp1") && old.files.len()==2
+        let bad=ReceiptCheckpoint{log_path:"/private/log",offset:50,prefix_digest:DIGEST,last_seq:3}
+        let refused=try {
+            let _=commit_receipt_batch(db,"fixture",saved,bad,[
+                ticket("first","fp2",.Some("fp1"),false),ticket("second","a",.None,true)
+            ],true)?
+            false
+        } catch {DbError.Shape=>true,_=>false}
+        assert refused && same_cursor(receipt_cursor(db,"fixture")?,saved)
+        assert prior_receipt_set(db,"fixture","codex","first")?.fingerprint==.Some("fp1")
+        assert prior_receipt_set(db,"fixture","codex","second")?.fingerprint.is_none()
+        let stale=try {
+            let _=commit_receipt_batch(db,"fixture",saved,bad,[ticket("first","fp3",.Some("outdated"),false)],true)?
+            false
+        } catch {DbError.Write=>true,_=>false}
+        assert stale && same_cursor(receipt_cursor(db,"fixture")?,saved)
+    }
+}
+
+fn single_file_ticket(identity:str,path:str)->TicketedReceiptInput {
+    let c=fixture("bounded archived session")
+    c.source_id=identity.clone();c.source_path=path.clone()
+    TicketedReceiptInput{input:DetailedInput{fingerprint:"fp-$identity",conversation:c,
+        details:Details{parent:.None,logical:.None,usage:[],links:[]}},
+        evidence:[MigrationFileReceipt{logical_path:path.clone(),sha256:DIGEST,blake3:DIGEST,kind:"file"}]}
+}
+test "frozen independent-file parcels seal with their final transaction and block partial publication" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let first=ReceiptCheckpoint{log_path:"/private/frozen",offset:19,prefix_digest:DIGEST,last_seq:1}
+        assert commit_file_page(db,"fixture",.None,first,[single_file_ticket("one","home/one.jsonl")],false,DIGEST,false)?==1i64
+        let checkpoint=receipt_cursor(db,"fixture")?
+        assert frozen_file_plan_complete(db,"fixture")?==.Some(false)
+        let publish_denied=try {let _=export_sessions(db,"fixture",.None)?;false} catch {DbError.Shape=>true,_=>false}
+        assert publish_denied
+        let last=ReceiptCheckpoint{log_path:"/private/frozen",offset:50,prefix_digest:DIGEST,last_seq:3}
+        let refused=try {
+            let _=commit_file_page(db,"fixture",checkpoint,last,[
+                single_file_ticket("two","home/two.jsonl"),
+                single_file_ticket("three","home/one.jsonl")],false,DIGEST,true)?
+            false
+        } catch {_=>true}
+        assert refused
+        assert frozen_file_plan_complete(db,"fixture")?==.Some(false)
+        assert same_cursor(receipt_cursor(db,"fixture")?,checkpoint)
+        assert conversation_fp(db,"fixture","codex","two")?.is_none()
+        assert commit_file_page(db,"fixture",checkpoint,last,[
+            single_file_ticket("two","home/two.jsonl"),single_file_ticket("three","home/three.jsonl")],false,DIGEST,true)?==2i64
+        assert frozen_file_plan_complete(db,"fixture")?==.Some(true)
+        assert export_sessions(db,"fixture",.None)?.len()==3u64
+    }
+}

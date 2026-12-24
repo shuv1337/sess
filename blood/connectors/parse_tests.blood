@@ -1,0 +1,41 @@
+namespace sess.connectors;
+
+test "Claude preserves real source ID, recursive text block content, roles and epoch millis" {
+    let blob=std.bytes.of_str("{\"type\":\"summary\"}\n{\"type\":\"user\",\"sessionId\":\"s-123\",\"cwd\":\"/tmp/sample\",\"timestamp\":\"2026-01-01T00:00:00.123Z\",\"message\":{\"id\":\"a\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"Result\"}]}]}}\r\n{\"type\":\"assistant\",\"sessionId\":\"s-123\",\"timestamp\":1767225600124,\"message\":{\"id\":\"b\",\"role\":\"assistant\",\"content\":\"Here\"}}")
+    let d=parse("claude-code","/synthetic/marker.jsonl",blob.view_of())
+    let .Some(c)=d else {fail ParseError.Malformed}
+    assert c.agent=="claude_code" && c.source_id=="s-123" && c.source_path=="/synthetic/marker.jsonl"
+    assert c.cwd==.Some("/tmp/sample") && c.started_at==1767225600123i64 && c.ended_at==1767225600124i64
+    assert c.messages.len()==2 && c.messages[0].content=="Hi\nResult" && c.messages[1].role=="assistant"
+}
+
+test "Codex malformed line recovery, context tagging, and TUI fallback on missing canonical records" {
+    let b=std.bytes.of_str("{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"codex-one\",\"cwd\":\"/scratch\"}}\n{BROKEN}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>adsf\"}]}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"id\":\"m1\",\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Question\"}]}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Answer\"}}")
+    let d=parse_checked("codex","/synthetic/codex.jsonl",b.view_of())?
+    let .Some(c)=d else {fail ParseError.Malformed}
+    assert c.source_id=="codex-one" && c.messages.len()==3
+    assert c.messages[0].role=="user" && c.messages[0].content=="Question"
+    assert c.messages[1].role=="system" && c.messages[2].content=="Answer"
+}
+test "Codex legacy integer seconds and normalized OpenCode serialized query rows" {
+    let legacy=std.bytes.of_str("{\"session\":{\"cwd\":\"/p\"},\"items\":[{\"role\":\"human\",\"content\":\"hello\",\"timestamp\":1700000000}]}")
+    let result=parse_checked("codex","/synthetic/codex.json",legacy.view_of())?
+    assert result is .Some(c) && c.messages[0].timestamp==1700000000000i64
+    let current=std.bytes.of_str("{\"info\":{\"id\":\"s-opencode\",\"directory\":\"/p\"},\"messages\":[{\"info\":{\"id\":\"m1\",\"role\":\"user\"},\"parts\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"file\",\"name\":\"private.bin\"}]}]}")
+    let result=parse_checked("opencode","/synthetic/export.json",current.view_of())?
+    assert result is .Some(c) && c.source_id=="s-opencode" && c.messages[0].content=="hi"
+}
+test "Pi variants normalize explicit roles while Cursor v1 keeps source order without invented time" {
+    let b=std.bytes.of_str("{\"type\":\"session\",\"id\":\"pi-one\",\"cwd\":\"/synthetic\"}\n{\"type\":\"message\",\"timestamp\":1,\"id\":\"a\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"tool reply\"}]}}")
+    let result=parse("oh-my-pi","example.jsonl",b.view_of())
+    assert result is .Some(c) && c.agent=="oh_my_pi" && c.messages[0].role=="tool"
+    let b=std.bytes.of_str("{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"pick me\"}]}}")
+    let result=parse("cursor","/synthetic/screen.jsonl",b.view_of())
+    assert result is .Some(c) && c.source_id=="screen" && c.messages[0].timestamp==0i64
+}
+test "unknown providers and strict malformed records can be distinguished without transcript leakage" {
+    assert (try{let _=parse_checked("unregistered","/secret",[])?;false}catch{ParseError.UnknownProvider=>true,_=>false})
+    let b=std.bytes.of_str("{broken}")
+    assert (try{let _=parse_checked("claude_code","/secret",b.view_of())?;false}catch{ParseError.Malformed=>true,_=>false})
+    assert parse("claude_code","/secret",b.view_of()) is .None
+}

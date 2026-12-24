@@ -1,0 +1,7 @@
+Package {
+    name:"sess.provider_db"
+    caps:[.Fs]
+    test_caps:[.Fs]
+    deps:[Dep{name:"sess.model"},Dep{name:"sess.connectors"}]
+    ffi:.Some {value:Ffi{symbols:["sqlite3_*","memcpy","symlink","chmod"],macos:Link{libs:["sqlite3"]},linux:Link{libs:["sqlite3"]}}}
+}

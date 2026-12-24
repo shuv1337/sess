@@ -1,0 +1,74 @@
+namespace sess.deploy
+
+const HELP:str="sess-deploy-plan stage --plan PRIVATE_JSON --release-dir PRIVATE_DIR --output-dir PRIVATE_EMPTY_DIR | readiness --release-dir PRIVATE_DIR --stage-dir PRIVATE_DIR | rollback --from-release PRIVATE_DIR --from-stage PRIVATE_DIR --to-release PRIVATE_DIR --to-stage PRIVATE_DIR"
+fn private_open(value:str)->std.os.Fd needs {std.os.Libc} fails {DeployError} {
+    if !path(value){fail .Invalid}
+    let item:Option<std.os.Fd>=try sess.archive_receive.private_snapshot_dir(value)
+    let .Some(fd)=move item else{fail .Unavailable}
+    move fd
+}
+fn input_plan(value:str)->std.bytes.Bytes needs {std.os.Libc} fails {DeployError} {
+    if !path(value){fail .Invalid}
+    let all=value.split("/")
+    let name=all[all.len()-1]
+    let root=private_open(value[..value.len()-name.len()-1])?
+    defer std.os.close_quiet(move root)
+    let result:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,name,DOC_CAP)
+    let got=result ?? {fail .Unavailable}
+    move got
+}
+fn output(msg:str)->() needs {std.sys.Stdio} fails {DeployError} {
+    let visible:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$msg\n"))
+    if visible.is_none(){fail .Unavailable}
+}
+fn run(args:[str])->u8 needs {std.sys.Stdio,std.sys.Random,std.sys.Env,std.os.Libc,StageFiles} fails {DeployError} {
+    if args.len==1&&(args[0]=="--help"||args[0]=="-h"){output(HELP)?;return 0u8}
+    if args.len==0||std.sys.Env.var("SSH_CONNECTION").is_some()||std.sys.Env.var("SSH_ORIGINAL_COMMAND").is_some(){fail .Invalid}
+    match args[0] {
+        "stage"=>{
+            if args.len!=7||args[1]!="--plan"||args[3]!="--release-dir"||args[5]!="--output-dir"{fail .Invalid}
+            let raw=input_plan(args[2])?
+            let release=private_open(args[4])?
+            defer std.os.close_quiet(move release)
+            let dir=private_open(args[6])?
+            defer std.os.close_quiet(move dir)
+            let done=stage(release,dir,raw.view_of())?
+            output(std.json.encode(done))?
+        },
+        "readiness"=>{
+            if args.len!=5||args[1]!="--release-dir"||args[3]!="--stage-dir"{fail .Invalid}
+            let release=private_open(args[2])?
+            defer std.os.close_quiet(move release)
+            let dir=private_open(args[4])?
+            defer std.os.close_quiet(move dir)
+            let valid=readiness(release,dir)?
+            output(std.json.encode(valid))?
+        },
+        "rollback"=>{
+            if args.len!=9||args[1]!="--from-release"||args[3]!="--from-stage"||
+                args[5]!="--to-release"||args[7]!="--to-stage"{fail .Invalid}
+            let from_release=private_open(args[2])?
+            defer std.os.close_quiet(move from_release)
+            let from_stage=private_open(args[4])?
+            defer std.os.close_quiet(move from_stage)
+            let to_release=private_open(args[6])?
+            defer std.os.close_quiet(move to_release)
+            let to_stage=private_open(args[8])?
+            defer std.os.close_quiet(move to_stage)
+            let source=readiness(from_release,from_stage)?
+            let old=readiness(to_release,to_stage)?
+            let restore=rollback(source,old)?
+            output(std.json.encode(restore))?
+        },
+        _=>fail .Invalid,
+    }
+    0u8
+}
+pub fn main()->u8 {
+    provide {std.sys.SystemEnv,std.sys.SystemStdio,std.sys.Random.Live,std.os.Libc,StageFiles} {
+        try{run(std.os.args())?}catch{
+            DeployError.Invalid=>{std.sys.Stdio.eprintln("Sess deployment plan refused");126u8},
+            DeployError.Unavailable|DeployError.Conflict=>{std.sys.Stdio.eprintln("Sess release or staged readiness failed");1u8},
+        }
+    }
+}

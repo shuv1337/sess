@@ -1,0 +1,146 @@
+namespace sess.ui
+
+fn fit(s:str,width:u64)->str {
+    let b=std.bytes.Bytes.new()
+    for i in 0u64..std.num.min(s.len(),width) {
+        let c=s.byte(i)
+        b.push_byte(if c>=32u8 && c<=126u8 {c}else{63u8})
+    }
+    while b.len()<width {b.push_byte(32u8)}
+    b.into_str_lossy()
+}
+
+fn paint(mut t:terminal.Host,q:str, filter:str, matches:sess.storage.Results,selected:u64,
+    preview:Option<sess.storage.RecallPage>,notice:str)->bool
+    needs {terminal.HostSys,std.os.Libc,std.os.ExitCleanup} {
+    let size=t.size()
+    let width=std.num.min(size.ws_col.to_u64(),160u64)
+    let height=std.num.min(size.ws_row.to_u64(),60u64)
+    let b=std.bytes.Bytes.new()
+    let esc=27u8
+    b.push_byte(esc);b.push_str("[H")
+    let title=fit(" SESS / READ ONLY    Query: $q",width)
+    b.push_str(title)
+    let subtitle=fit("$filter   $notice",width)
+    b.push_str("\r\n");b.push_str(subtitle)
+    let left=width/2u64
+    let right=if width>left+1u64 {width-left-1u64}else{0u64}
+    let total=matches.total
+    b.push_str("\r\n")
+    b.push_str(fit(" Results ($total)",left));b.push_str("|")
+    b.push_str(fit(" Conversation preview",right))
+    if height>4u64 && right>0u64 {
+    for i in 0u64..height-4u64 {
+        let label=if i<matches.hits.len() {
+            let hit=matches.hits[i]
+            let mark=if i==selected {">"}else{" "}
+            "${mark} ${hit.title} [${hit.agent}]"
+        }else{""}
+        let detail=if preview is .Some(p) {
+            if i<p.messages.len() {
+                let m=p.messages[i]
+                let body=terminal_json(m.content)
+                "${m.role}: $body"
+            }else{""}
+        }else if i==0u64 && selected<matches.hits.len(){matches.hits[selected].snippet.clone()}else{""}
+        b.push_str("\r\n");b.push_str(fit(label,left));b.push_str("|");b.push_str(fit(detail,right))
+    }
+    }
+    b.push_str("\r\n");b.push_str(fit("Enter search/refresh  arrows select  Tab preview  PgUp/PgDn  Ctrl+F filter  Ctrl+Y copy  Ctrl+X exit",width))
+    t.write(b.view_of())
+}
+
+fn screen(db:sess.storage.Db,scope:Option<str>)->u8 needs {terminal.HostSys,std.os.Libc,std.os.ExitCleanup,std.sys.Stdio,sess.storage.Sqlite}
+    fails {std.sys.IoError,sess.storage.DbError} {
+    let t=terminal.Host.open_options(terminal.HostOptions{mouse:false,kitty:false,probes:false})
+    if !t.is_tty(){let _=terminal.Host.close(move t);return browser(db,scope.clone())?}
+    defer {let _=terminal.Host.close(move t)}
+    let q=std.bytes.Bytes.new()
+    let f=std.bytes.Bytes.new()
+    let filtered=false
+    let selected=0u64
+    let start=0i64
+    let message=0i64
+    let focus=false
+    let refresh=true
+    let notice=""
+    let results=sess.storage.Results{hits:[],total:0i64}
+    let view:Option<sess.storage.RecallPage>=.None
+    let redraw=true
+    let timer=0u64
+    loop {
+        let now=t.now()
+        if refresh || now>=timer {
+            timer=now+1500000000u64
+            let term=std.bytes.to_str(q.view_of()) ?? ""
+            let key=std.bytes.to_str(f.view_of()) ?? ""
+            let host:Option<str>=if key.starts_with("host:"){.Some(key[5..key.len()].clone())}else{.None}
+            let agent:Option<str>=if key.starts_with("agent:"){.Some(key[6..key.len()].clone())}else{.None}
+            let workspace:Option<str>=if scope.is_none() && key.starts_with("workspace:/"){.Some(key[10..key.len()].clone())}else{scope.clone()}
+            if !term.is_empty() && !filtered {
+                let query=try sess.storage.query(db,sess.storage.Filter{query:term.clone(),host,agent,workspace,
+                    since:0i64,until:std.i64.MAX,offset:start,limit:10i64,relevance:true})
+                if move query is .Ok(r) {
+                    results=move r
+                    if selected>=results.hits.len(){selected=0u64}
+                    view=if selected<results.hits.len() {
+                        sess.storage.recall_page(db,results.hits[selected].id,scope.clone(),message,10i64,12000u64)?
+                    }else{.None}
+                }else{notice="Search unavailable"}
+            }
+            redraw=true
+            refresh=false
+        }
+        if redraw {
+            let term=std.bytes.to_str(q.view_of()) ?? ""
+            let key=std.bytes.to_str(f.view_of()) ?? ""
+            if !paint(mut t,term,if filtered {"Editing filter: $key (host:, agent:, workspace:)"}else{"Filter: $key"},results,selected,view,notice){return 1u8}
+            redraw=false
+        }
+        let input:[u8;8]=[0u8;8]
+        let n=t.read(t.now()+100000000u64,mut input)
+        if n<=0i64 {continue}
+        let c=input[0u64]
+        if c==3u8 || c==24u8 || (c==27u8 && n==1i64) {return 0u8}
+        if c==25u8 {
+            if view is .Some(p) {
+                let lines=std.bytes.Bytes.new()
+                for m in p.messages {
+                    let who=terminal_json(m.role);let body=terminal_json(m.content)
+                    lines.push_str("$who: $body\n")
+                }
+                let clip=terminal.clip_seq(lines.into_str_lossy())
+                if t.write(std.bytes.of_str(clip)) {notice="Clipboard sent (terminal must support OSC 52)"}
+            }
+            redraw=true;continue
+        }
+        if c==6u8 {filtered=!filtered;refresh=true;continue}
+        if c==9u8 {focus=!focus;notice=if focus {"Preview focused"}else{"Results focused"};refresh=true;continue}
+        if c==13u8 || c==10u8 {filtered=false;refresh=true;continue}
+        if c==27u8 && n>=3i64 && input[1u64]==91u8 {
+            let k=input[2u64]
+            if k==65u8 {
+                if focus && message>0i64 {message-=10i64}else if selected>0u64{selected-=1u64;message=0i64}
+            }
+            if k==66u8 {
+                if focus && message<999980i64 {message+=10i64}else if selected+1u64<results.hits.len(){selected+=1u64;message=0i64}
+            }
+            if k==53u8 && start>=10i64 {start-=10i64;selected=0u64;message=0i64}
+            if k==54u8 && start<999980i64 {start+=10i64;selected=0u64;message=0i64}
+            refresh=true;continue
+        }
+        if c==127u8 || c==8u8 {
+            if filtered {f.truncate(if f.len()>0u64 {f.len()-1u64}else{0u64})}else{q.truncate(if q.len()>0u64 {q.len()-1u64}else{0u64})}
+        }else{
+            for i in 0u64..n.to_u64() {
+                let x=input[i]
+                if x>=32u8 && x<=126u8 {
+                    if filtered && f.len()<256u64 {f.push_byte(x)}
+                    if !filtered && q.len()<256u64 {q.push_byte(x)}
+                }
+            }
+        }
+        if !filtered {start=0i64;selected=0u64;message=0i64}
+        refresh=true
+    }
+}

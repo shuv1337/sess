@@ -1,0 +1,40 @@
+namespace sess.storage
+
+pub struct LedgerWrite {
+    pub relative:str,pub raw_class:str,pub sha256:str,pub size:i64,
+}
+pub struct LedgerTransaction {
+    pub host:str,pub logical:str,pub at:i64,pub members:Vec<LedgerWrite>,
+}
+/// Updates the established archive ledger schema atomically. Caller is the
+/// authenticated journal/reconcile path, never wire-supplied SQL.
+pub fn record_archive_transaction(path:str,tx:LedgerTransaction)->() needs {Sqlite} fails {DbError} {
+    if path.len()==0||path.len()>4096||tx.members.len()==0||tx.members.len()>2||tx.at<0{fail .Shape}
+    for b in std.bytes.of_str(path).view_of(){if b==0u8{fail .Shape}}
+    let out:[u64;1]=[0u64]
+    if Sqlite.open(bytes_0(path),mut out,0x01010006,0)!=0 || out[0]==0 {
+        if out[0]!=0{let _=Sqlite.close(out[0])}
+        fail .Open
+    }
+    let db=Db{raw:out[0]}
+    defer db_close(move db)
+    exec(db,"PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL;")?
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    exec(db,"CREATE TABLE IF NOT EXISTS archive_entries(host TEXT NOT NULL,logical_path TEXT NOT NULL,sha256 TEXT NOT NULL,physical_rel TEXT NOT NULL,storage_class TEXT NOT NULL,size_bytes INTEGER NOT NULL,first_verified_at INTEGER NOT NULL,last_verified_at INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(host,logical_path,sha256,physical_rel)); CREATE INDEX IF NOT EXISTS idx_archive_verify ON archive_entries(host,logical_path,sha256); CREATE INDEX IF NOT EXISTS idx_archive_live ON archive_entries(host,logical_path,storage_class);")?
+    let accept=prepare(db,"INSERT INTO archive_entries VALUES(?1,?2,?3,?4,?5,?6,COALESCE((SELECT MIN(first_verified_at) FROM archive_entries WHERE host=?1 AND logical_path=?2 AND sha256=?3),?7),?7,'blood_native') ON CONFLICT(host,logical_path,sha256,physical_rel) DO UPDATE SET first_verified_at=MIN(archive_entries.first_verified_at,excluded.first_verified_at),last_verified_at=MAX(archive_entries.last_verified_at,excluded.last_verified_at),size_bytes=excluded.size_bytes")?
+    defer finalize(move accept)
+    let prune=prepare(db,"DELETE FROM archive_entries WHERE host=?1 AND physical_rel=?2 AND storage_class=?4 AND sha256!=?3")?
+    defer finalize(move prune)
+    for m in tx.members {
+        if m.sha256.len()!=64||m.size<0||(m.raw_class!="raw_live"&&m.raw_class!="raw_versioned"&&m.raw_class!="sqlite_replica"){fail .Shape}
+        bind(accept,1,tx.host)?;bind(accept,2,tx.logical)?;bind(accept,3,m.sha256)?;bind(accept,4,m.relative)?
+        bind(accept,5,m.raw_class)?;num(accept,6,m.size)?;num(accept,7,tx.at)?;done(accept)?
+        if Sqlite.reset(accept.raw)!=0||Sqlite.clear(accept.raw)!=0{fail .Write}
+        if m.raw_class=="raw_live"||m.raw_class=="sqlite_replica" {
+            bind(prune,1,tx.host)?;bind(prune,2,m.relative)?;bind(prune,3,m.sha256)?;bind(prune,4,m.raw_class)?;done(prune)?;
+            if Sqlite.reset(prune.raw)!=0||Sqlite.clear(prune.raw)!=0{fail .Write}
+        }
+    }
+    exec(db,"COMMIT")?
+}

@@ -1,0 +1,137 @@
+namespace sess.archive_receive
+
+/// Verified open directory identity and deployment marker. Derive expected
+/// device/inode from an independently matched mount record, not a request,
+/// DNS guess or successful marker read. This adapter does not assert which
+/// filesystem was selected by an external mount manager.
+pub layer PinnedArchive(expected_dev:u64,expected_ino:u64,marker_sha:str):sess.archive.ArchiveGuard
+    needs {std.os.Libc} {
+    fn admit(root:std.os.Fd)->bool {
+        if expected_ino==0||!sess.archive.valid_digest(marker_sha){return false}
+        let observed:Option<std.sys.CStat>=try root.fstat()
+        let .Some(m)=observed else{return false}
+        if (std.sys.stat_mode(m)&61440u16)!=16384u16 ||
+            std.sys.stat_dev(m)!=expected_dev||std.sys.stat_ino(m)!=expected_ino{return false}
+        let digest:Option<str>=try sess.archive.digest_at(root,".archive-marker",256)
+        digest==.Some(marker_sha.clone())
+    }
+}
+
+@derive(Copy)
+pub struct MountDevice {pub major:u64,pub minor:u64}
+fn mount_number(s:str)->Option<u64> {
+    if s.len()==0||s.len()>10{return .None}
+    let v:u64=0
+    for c in std.bytes.of_str(s).view_of() {
+        if c<48u8||c>57u8{return .None}
+        v=v*10+(c-48u8).to_u64()
+    }
+    if v>std.u32.MAX.to_u64(){.None}else{.Some(v)}
+}
+fn decode_mount_field(s:str)->Option<str> {
+    let b=std.bytes.Bytes.new()
+    let pos:u64=0
+    while pos<s.len() {
+        let byte=s.byte(pos)
+        if byte==92u8 {
+            if pos+3>=s.len(){return .None}
+            let esc=s[pos+1..pos+4]
+            let v=match esc{
+                "040"=>32u8,"011"=>9u8,"012"=>10u8,"134"=>92u8,_=>return .None,
+            }
+            b.push_bytes([v]);pos+=4
+        } else {b.push_bytes([byte]);pos+=1}
+    }
+    let out:Option<str>=try b.to_str()
+    out
+}
+/// Parse an independent trusted /proc/self/mountinfo snapshot. Refuse an
+/// overmount ambiguity rather than assuming enumeration order is authority.
+pub struct MountExpectation {pub mountpoint:str,pub source:str,pub filesystem:str}
+pub fn linux_mount_device(info:str,pin:MountExpectation)->Option<MountDevice> {
+    if info.len()>1048576||!pin.mountpoint.starts_with("/")||pin.source.is_empty()||
+        !(pin.filesystem=="nfs"||pin.filesystem=="nfs4"){return .None}
+    let out:Option<MountDevice>=.None
+    for line in info.split("\n") {
+        if line.is_empty(){continue}
+        let split=line.split(" - ")
+        if split.len()!=2{continue}
+        let left=std.text.split_whitespace(split[0])
+        let right=std.text.split_whitespace(split[1])
+        if left.len()<6||right.len()<3 {continue}
+        if decode_mount_field(left[4])!=.Some(pin.mountpoint.clone()){continue}
+        if out.is_some()||right[0]!=pin.filesystem||decode_mount_field(right[1])!=.Some(pin.source.clone()){return .None}
+        let fields=left[2].split(":")
+        if fields.len()!=2{return .None}
+        let major=mount_number(fields[0]) ?? {return .None}
+        let minor=mount_number(fields[1]) ?? {return .None}
+        out=.Some(MountDevice{major,minor})
+    }
+    out
+}
+
+pub fn linux_matches_mount_dev(dev:u64,mount:MountDevice)->bool {
+    let major=((dev>>8)&0xfffu64)|((dev>>32)&0xfffff000u64)
+    let minor=(dev&0xffu64)|((dev>>12)&0xffffff00u64)
+    major==mount.major&&minor==mount.minor
+}
+
+test "independent Linux mountinfo attestation handles escaped paths and rejects overmount, source swap and wrong device" {
+    let line="48 1 5:12 / /test\\040archive rw,relatime - nfs4 synthetic.example:/exact rw,vers=4"
+    let m=linux_mount_device(line,MountExpectation{mountpoint:"/test archive",source:"synthetic.example:/exact",filesystem:"nfs4"}) ?? {assert false;return}
+    assert m.major==5&&m.minor==12
+    assert linux_matches_mount_dev(1292u64,m)
+    assert !linux_matches_mount_dev(1293u64,m)
+    assert linux_mount_device(line,MountExpectation{mountpoint:"/test archive",source:"synthetic.example:/wrong",filesystem:"nfs4"}).is_none()
+    let covered="$line\n49 48 1:2 / /test\\040archive rw - tmpfs tmpfs rw"
+    assert linux_mount_device(covered,MountExpectation{mountpoint:"/test archive",source:"synthetic.example:/exact",filesystem:"nfs4"}).is_none()
+}
+
+pub struct KernelMountPin {
+    pub mount:MountExpectation,
+    pub device:u64,
+    pub inode:u64,
+    pub marker_sha:str,
+    pub marker_lf_sha:str,
+}
+/// Linux only. Re-read the kernel mount view before each durable step. A
+/// pinned descriptor alone cannot detect a detached or overmounted old NFS fd.
+pub layer KernelMountGuard(move pin:KernelMountPin):sess.archive.ArchiveGuard needs {std.sys.Fs,std.os.Libc} {
+    fn admit(root:std.os.Fd)->bool {
+        if !std.os.linux(){return false}
+        let raw=kernel_mountinfo() ?? {return false}
+        let utf8:Option<str>=try raw.to_str()
+        attest_mountinfo(root,pin,utf8 ?? {return false})
+    }
+}
+
+/// Injectable mountinfo bytes only below the effect boundary. Production
+/// loads the kernel file itself; no CLI or RPC can pass fixture evidence.
+pub fn attest_mountinfo(root:std.os.Fd,pin:KernelMountPin,mountinfo:str)->bool needs {std.os.Libc} {
+    if pin.inode==0{return false}
+    let state:Option<std.sys.CStat>=try root.fstat()
+    let m=state ?? {return false}
+    if std.sys.stat_dev(m)!=pin.device||std.sys.stat_ino(m)!=pin.inode||
+        (std.sys.stat_mode(m)&61440u16)!=16384u16{return false}
+    let exact=linux_mount_device(mountinfo,pin.mount) ?? {return false}
+    if !linux_matches_mount_dev(pin.device,exact){return false}
+    let digest:Option<str>=try sess.archive.digest_at(root,".archive-marker",256)
+    digest==.Some(pin.marker_sha.clone())||digest==.Some(pin.marker_lf_sha.clone())
+}
+
+priv fn kernel_mountinfo()->Option<std.bytes.Bytes> needs {std.os.Libc} {
+    if !std.os.linux(){return .None}
+    let opened:Option<std.os.Fd>=try std.os.open("/proc/self/mountinfo",std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.o_nofollow(),0u32)
+    let .Some(fd)=move opened else {return .None}
+    defer std.os.close_quiet(move fd)
+    let out=std.bytes.Bytes.new()
+    let temp:[u8;8192]=[0u8;8192]
+    loop {
+        let read:Option<u64>=try fd.read(mut temp)
+        let n=read ?? {return .None}
+        if n==0{return .Some(move out)}
+        if n>1048576-out.len(){return .None}
+        out.push_bytes(temp[..n])
+    }
+    .None
+}

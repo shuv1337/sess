@@ -1,0 +1,6 @@
+Package {
+  name:"sess.tantivy_cli"
+  caps:[.Fs,.Clock,.Stdio,.Env]
+  deps:[Dep{name:"sess.storage",allow_ffi:true},Dep{name:"sess.discovery",caps:[.Fs],allow_ffi:true}]
+  ffi:.Some {value:Ffi {symbols:["umask"]}}
+}

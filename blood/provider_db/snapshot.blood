@@ -1,0 +1,335 @@
+namespace sess.provider_db;
+
+pub extern service ProviderSqlite {
+    fn open(@ptr path:[u8],@ptr mut out:[u64],flags:i32,vfs:u64)->i32="sqlite3_open_v2";
+    fn close(db:u64)->i32="sqlite3_close_v2";
+    fn prepare(db:u64,@ptr sql:[u8],length:i32,@ptr mut st:[u64],tail:u64)->i32="sqlite3_prepare_v2";
+    fn finalize(s:u64)->i32="sqlite3_finalize";
+    fn step(s:u64)->i32="sqlite3_step";
+    fn read_only(s:u64)->i32="sqlite3_stmt_readonly";
+    fn bind(s:u64,index:i32,@ptr text:[u8],size:i32,free:u64)->i32="sqlite3_bind_text";
+    fn text(s:u64,index:i32)->u64="sqlite3_column_text";
+    fn len(s:u64,index:i32)->i32="sqlite3_column_bytes";
+    fn value_type(s:u64,index:i32)->i32="sqlite3_column_type";
+    fn number(s:u64,index:i32)->i64="sqlite3_column_int64";
+    fn real(s:u64,index:i32)->f64="sqlite3_column_double";
+    fn copy(@ptr mut out:[u8],source:u64,n:u64)->u64="memcpy";
+    fn allocate(n:u64)->u64="sqlite3_malloc64";
+    fn copy_into(target:u64,@ptr source:[u8],n:u64)->u64="memcpy";
+    fn deserialize(db:u64,@ptr schema:[u8],data:u64,length:i64,capacity:i64,flags:u32)->i32="sqlite3_deserialize";
+    fn backup_init(dest:u64,@ptr dest_name:[u8],src:u64,@ptr src_name:[u8])->u64="sqlite3_backup_init";
+    fn backup_step(backup:u64,pages:i32)->i32="sqlite3_backup_step";
+    fn backup_finish(backup:u64)->i32="sqlite3_backup_finish";
+    fn exec(db:u64,@ptr sql:[u8],cb:u64,arg:u64,error:u64)->i32="sqlite3_exec";
+    fn timeout(db:u64,ms:i32)->i32="sqlite3_busy_timeout";
+}
+@derive(Copy,Eq)
+pub enum SourceDbError { Provider, Path, MutableSnapshot, Open, Schema, Sql, Content, Limit, Busy }
+linear struct Db{raw:u64}
+linear struct Stmt{raw:u64}
+
+fn z(v:str)->std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    out.push_str(v);out.push_byte(0u8)
+    out
+}
+fn close(move d:Db) needs {ProviderSqlite} {
+    let Db{raw}=move d
+    let _=ProviderSqlite.close(raw)
+}
+fn finish(move st:Stmt) needs {ProviderSqlite} {
+    let Stmt{raw}=move st
+    let _=ProviderSqlite.finalize(raw)
+}
+fn check_absent(path:str) needs {std.sys.Fs} fails {SourceDbError} {
+    try {let _=std.sys.Fs.lstat(path)?;fail SourceDbError.MutableSnapshot} catch {
+        std.sys.IoError{kind:.NotFound,..}=>{},
+        _=>fail SourceDbError.MutableSnapshot,
+    }
+}
+fn open(path:str)->Db needs {ProviderSqlite,std.sys.Fs} fails {SourceDbError} {
+    if !std.text.starts_with(path,"/") || path.len()>4096 {fail .Path}
+    // Constrain the SQLite file URI syntax. '%' '#' '?' are refused rather
+    // than letting a user-supplied suffix override mode=ro, immutable=1.
+    for i in 0..path.len() {
+        let c=path.byte(i)
+        if c==0u8 || c=='%' || c=='?' || c=='#' || c<32u8 {fail .Path}
+    }
+    if std.text.starts_with(path,"//") {fail .Path}
+    check_absent("${path}-wal")?
+    check_absent("${path}-journal")?
+    let uri=z("file:${path}?mode=ro&immutable=1")
+    let out:[u64;1]=[0u64]
+    if ProviderSqlite.open(uri.view_of(),mut out,0x01010041,0)!=0 || out[0]==0 {
+        if out[0]!=0 {let _=ProviderSqlite.close(out[0])}
+        fail .Open
+    }
+    let db=Db{raw:out[0]}
+    let _=ProviderSqlite.timeout(db.raw,1000)
+    db
+}
+fn prep(d:Db,sql:str)->Stmt needs {ProviderSqlite} fails {SourceDbError} {
+    let st:[u64;1]=[0u64]
+    let raw=z(sql)
+    if ProviderSqlite.prepare(d.raw,raw.view_of(),sql.len().to_i32(),mut st,0)!=0 || st[0]==0 || ProviderSqlite.read_only(st[0])!=1 {
+        if st[0]!=0 {let _=ProviderSqlite.finalize(st[0])}
+        fail .Schema
+    }
+    Stmt{raw:st[0]}
+}
+fn row(st:Stmt)->bool needs {ProviderSqlite} fails {SourceDbError} {
+    match ProviderSqlite.step(st.raw) {100=>true,101=>false,_=>fail .Sql}
+}
+fn bind(st:Stmt,id:str) needs {ProviderSqlite} fails {SourceDbError} {
+    if id.len()==0 || id.len()>4096 {fail .Content}
+    let n=z(id)
+    if ProviderSqlite.bind(st.raw,1,n.view_of(),id.len().to_i32(),std.u64.MAX)!=0 {fail .Sql}
+}
+fn text(st:Stmt,i:i32)->str needs {ProviderSqlite} fails {SourceDbError} {
+    let p=ProviderSqlite.text(st.raw,i)
+    let n=ProviderSqlite.len(st.raw,i)
+    if n==0 {return ""}
+    if n<0 || n>2097152 || p==0 {fail .Limit}
+    let b=std.bytes.Bytes.zeroed(n.to_u64())
+    let _=ProviderSqlite.copy(mut b.slice_mut(0,n.to_u64()),p,n.to_u64())
+    try {b.into_str()?} catch {_=>fail SourceDbError.Content}
+}
+fn table(d:Db,name:str)->bool needs {ProviderSqlite} fails {SourceDbError} {
+    let s=prep(d,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")?
+    defer finish(move s)
+    bind(s,name)?
+    row(s)?
+}
+fn columns(d:Db,name:str)->Vec<str> needs {ProviderSqlite} fails {SourceDbError} {
+    let s=prep(d,"SELECT name FROM pragma_table_info(?)")?
+    defer finish(move s)
+    bind(s,name)?
+    let names=Vec.new<str>()
+    while row(s)? {names.push(text(s,0)?)}
+    names
+}
+fn has(xs:Vec<str>,key:str)->bool {
+    for x in xs {if x==key {return true}}
+    false
+}
+fn meta(n:std.json.DocNode,key:str)->str {
+    if n.get(key) is .Some(v) {v.as_str()??""} else {""}
+}
+fn keep(s:str)->Option<str> {if std.text.trim(s)=="" {.None} else {.Some(s.clone())}}
+fn build(provider:str,path:str,id:str,cwd:str,title:str,start:i64,end:i64,move messages:Vec<sess.model.Message>)->sess.model.Conversation {
+    let last=std.num.max(start,end)
+    for m in messages {if m.timestamp>last {last=m.timestamp}}
+    sess.model.Conversation{id:"${provider}:${id}",source_id:id.clone(),source_path:"${path}#${provider}:${id}",
+      agent:provider.clone(),cwd:keep(cwd),project:.None,title:keep(title),started_at:start,ended_at:last,messages:move messages}
+}
+fn append(mut ms:Vec<sess.model.Message>,mut total:u64,role:str,content:str,t:i64) fails {SourceDbError} {
+    if role=="" || std.text.trim(content)=="" {return}
+    if ms.len()>=200000 || content.len()>33554432-total {fail .Limit}
+    total+=content.len()
+    ms.push(sess.model.Message{id:"message:${ms.len()}",role:role.clone(),content:content.clone(),timestamp:t})
+}
+fn unix_seconds(x:f64)->i64 {
+    if x < -9000000000000.0f64 || x>9000000000000.0f64 || !x.is_finite() {return 0i64}
+    (x*1000.0f64).to_i64()
+}
+fn unix_text(t:str)->i64 {
+    if t=="" {return 0i64}
+    let input=try {
+        let p=std.text.split_once(t," ")?
+        "${p.before}T${p.after}"
+    } catch {_=>t.clone()}
+    try {std.time.parse_rfc3339(input)?.ns/1000000i64} catch {
+      _ => try {unix_seconds(std.num.parse_f64(t)?)} catch {_=>0i64}
+    }
+}
+fn sql_col(names:Vec<str>,key:str)->str {if has(names,key) {key.clone()} else {"NULL"} }
+fn hermes(d:Db,path:str,max:u64)->Vec<sess.model.Conversation> needs {ProviderSqlite} fails {SourceDbError} {
+    if !table(d,"sessions")? || !table(d,"messages")? {fail .Schema}
+    let meta_cols=columns(d,"sessions")?
+    let msg=columns(d,"messages")?
+    let query="SELECT id, started_at, ${sql_col(meta_cols,"ended_at")}, ${sql_col(meta_cols,"title")}, ${sql_col(meta_cols,"cwd")}, ${sql_col(meta_cols,"git_repo_root")} FROM sessions ORDER BY started_at,id LIMIT ${max+1}"
+    let s=prep(d,query)?
+    defer finish(move s)
+    let rows=Vec.new<sess.model.Conversation>()
+    let sum:u64=0
+    while row(s)? {
+        if rows.len()==max {fail .Limit}
+        let id=text(s,0)?
+        let title=text(s,3)?
+        let wd=text(s,4)?
+        let cwd=if wd!="" {wd} else {text(s,5)?}
+        let fence=if has(msg,"active") && has(msg,"compacted") {" AND (active=1 OR compacted=1)"} else {""}
+        let r=prep(d,"SELECT role,content,timestamp,${sql_col(msg,"tool_name")},${sql_col(msg,"tool_calls")} FROM messages WHERE session_id=?${fence} ORDER BY id")?
+        defer finish(move r)
+        bind(r,id)?
+        let ms=Vec.new<sess.model.Message>()
+        let total:u64=0
+        while row(r)? {
+            let role=sess.connectors.canonical_role(text(r,0)?)??""
+            let plain=text(r,1)?
+            let name=text(r,3)?
+            let calls=text(r,4)?
+            let body=if plain!="" {plain} else if name!="" {"[Tool: ${name}]"} else {calls}
+            append(mut ms,mut total,role,body,unix_seconds(ProviderSqlite.real(r.raw,2)))?
+        }
+        if total>67108864-sum {fail .Limit}
+        sum+=total
+        rows.push(build("hermes",path,id,cwd,title,unix_seconds(ProviderSqlite.real(s.raw,1)),unix_seconds(ProviderSqlite.real(s.raw,2)),move ms))
+    }
+    rows
+}
+fn raw_field(n:std.json.DocNode,key:str)->str {
+    let .Some(v)=n.get(key) else {return ""}
+    if v.as_str() is .Some(t) {return t}
+    let b=std.bytes.Bytes.new();b.push_bytes(v.raw_bytes());b.into_str_lossy()
+}
+fn oc_part(mut ms:Vec<sess.model.Message>,mut total:u64,p:std.json.DocNode,fallback:str,t:i64) fails {SourceDbError} {
+    let kind=meta(p,"type")
+    let role=if kind=="tool" || kind=="patch" {"tool"} else if kind=="compaction" {"system"} else {fallback.clone()}
+    let body=match kind {
+        "text"=>meta(p,"text"),
+        "subtask"=>"[Subtask] ${meta(p,"prompt")}",
+        "tool"=>if p.get("state") is .Some(s) {"[Tool: ${meta(p,"tool")}]\n${raw_field(s,"input")}\n${raw_field(s,"output")}"} else {"[Tool: ${meta(p,"tool")}]"},
+        "file"=>"[Attachment: ${meta(p,"filename")}]",
+        "patch"=>"[Patch]\n${raw_field(p,"files")}",
+        "compaction"=>"[Compaction]",
+        _=>"",
+    }
+    append(mut ms,mut total,role,body,t)?
+}
+fn load_oc_messages(d:Db,id:str,v2:bool,mut ms:Vec<sess.model.Message>,mut total:u64) needs {ProviderSqlite} fails {SourceDbError} {
+    let r=prep(d,if v2 {
+            "SELECT id,type,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id"
+        } else {
+            "SELECT m.id,m.data,m.time_created,p.data FROM message m LEFT JOIN part p ON p.message_id=m.id WHERE m.session_id=? ORDER BY m.time_created,m.id,p.time_created,p.id"
+        })?
+        defer finish(move r)
+        bind(r,id)?
+        while row(r)? {
+            let kind=text(r,1)?
+            let raw=text(r,3)?
+            if raw=="" {continue}
+            let b=std.bytes.of_str(raw)
+            let doc=try {std.json.Doc.parse_bytes_with(b.view_of(),std.json.ParseOptions{max_depth:48})?} catch {_=>fail SourceDbError.Content}
+            let p=doc.root()
+            let t=ProviderSqlite.number(r.raw,2)
+            if v2 {
+                if p.get("content") is .Some(content) && content.kind()==.Array {
+                    for i in 0..content.len() {
+                        if content.at(i) is .Some(part) {oc_part(mut ms,mut total,part,sess.connectors.canonical_role(kind)??"",t)?}
+                    }
+                } else {
+                    match kind {
+                        "assistant"|"user"|"system"=>append(mut ms,mut total,kind,meta(p,"text"),t)?,
+                        "synthetic"=>append(mut ms,mut total,"system",meta(p,"text"),t)?,
+                        "shell"=>append(mut ms,mut total,"tool","[Shell]\nCommand: ${meta(p,"command")}\nOutput: ${raw_field(p,"output")}",t)?,
+                        "skill"=>append(mut ms,mut total,"system","[Skill: ${meta(p,"name")}]\n${meta(p,"text")}",t)?,
+                        "compaction"=>append(mut ms,mut total,"system","[Compaction summary]\n${meta(p,"summary")}\n${meta(p,"recent")}",t)?,
+                        _=>{},
+                    }
+                }
+            } else {
+                let b=std.bytes.of_str(kind)
+                let m=try {std.json.Doc.parse_bytes_with(b.view_of(),std.json.ParseOptions{max_depth:48})?} catch {_=>fail SourceDbError.Content}
+                oc_part(mut ms,mut total,p,sess.connectors.canonical_role(meta(m.root(),"role"))??"user",t)?
+            }
+        }
+}
+
+fn stable_oc(move input:Vec<sess.model.Message>)->Vec<sess.model.Message> {
+    input.sort_by_key(|m| (m.timestamp,m.role.clone(),m.content.clone()))
+    let output=Vec.new<sess.model.Message>()
+    for m in move input {
+        if output.len()!=0 {
+            let prev=output[output.len()-1]
+            if prev.timestamp==m.timestamp && prev.role==m.role && prev.content==m.content {continue}
+        }
+        m.id="message:${output.len()}"
+        output.push(move m)
+    }
+    output
+}
+fn opencode(d:Db,path:str,max:u64)->Vec<sess.model.Conversation> needs {ProviderSqlite} fails {SourceDbError} {
+    let schema=if table(d,"session")? {"session"} else if table(d,"session_v2")? {"session_v2"} else {fail .Schema}
+    let v2=table(d,"session_message")?
+    let v1=table(d,"message")? && table(d,"part")?
+    if !v2 && !v1 {fail .Schema}
+    let s=prep(d,"SELECT id,directory,title,time_created,time_updated FROM ${schema} ORDER BY time_created,id LIMIT ${max+1}")?
+    defer finish(move s)
+    let rows=Vec.new<sess.model.Conversation>()
+    let sum:u64=0
+    while row(s)? {
+        if rows.len()==max {fail .Limit}
+        let id=text(s,0)?
+        let ms=Vec.new<sess.model.Message>()
+        let total:u64=0
+        if v1 {load_oc_messages(d,id,false,mut ms,mut total)?}
+        if v2 {load_oc_messages(d,id,true,mut ms,mut total)?}
+        if total>67108864-sum {fail .Limit}
+        sum+=total
+        let ms=stable_oc(move ms)
+        rows.push(build("opencode",path,id,text(s,1)?,text(s,2)?,ProviderSqlite.number(s.raw,3),ProviderSqlite.number(s.raw,4),move ms))
+    }
+    rows
+}
+fn antigravity(d:Db,path:str,max:u64)->Vec<sess.model.Conversation> needs {ProviderSqlite} fails {SourceDbError} {
+    let s=prep(d,"SELECT conversation_id,title,preview,workspace_uris,CAST(last_user_input_time AS TEXT),CAST(last_modified_time AS TEXT) FROM conversation_summaries WHERE conversation_id IS NOT NULL AND conversation_id <> '' ORDER BY conversation_id LIMIT ${max+1}")?
+    defer finish(move s)
+    let has_chunks=table(d,"conversations_fts")?
+    let rows=Vec.new<sess.model.Conversation>()
+    let sum:u64=0
+    while row(s)? {
+        if rows.len()==max {fail .Limit}
+        let id=text(s,0)?
+        let title=text(s,1)?
+        let preview=text(s,2)?
+        let uris=text(s,3)?
+        let start=unix_text(text(s,4)?)
+        let end=unix_text(text(s,5)?)
+        let cwd=if std.text.starts_with(uris,"[\"file://") {
+            let b=std.bytes.of_str(uris)
+            try {
+                let doc=std.json.Doc.parse_bytes(b.view_of())?
+                let first=if doc.root().at(0) is .Some(n) {n.as_str()??""} else {""}
+                let pair=std.text.split_once(first,"file://")?
+                if !std.text.starts_with(pair.after,"/") {""} else {
+                    let path=""
+                    std.enc.push_percent_decode(mut path,pair.after)?
+                    path
+                }
+            } catch {_=>""}
+        } else {""}
+        let ms=Vec.new<sess.model.Message>()
+        let total:u64=0
+        if has_chunks {
+            let c=prep(d,"SELECT user_body,agent_body FROM conversations_fts WHERE conversation_id=? AND CAST(chunk_index AS INTEGER)>=0 ORDER BY CAST(chunk_index AS INTEGER)")?
+            defer finish(move c)
+            bind(c,id)?
+            while row(c)? {
+                append(mut ms,mut total,"user",text(c,0)?,0i64)?
+                append(mut ms,mut total,"assistant",text(c,1)?,0i64)?
+            }
+        }
+        if ms.len()==0 {
+            if std.text.trim(preview)!="" && !std.text.starts_with(preview,"<") {append(mut ms,mut total,"user",preview,0i64)?}
+            else {append(mut ms,mut total,"system",title,0i64)?}
+        }
+        if total>67108864-sum {fail .Limit}
+        sum+=total
+        rows.push(build("antigravity",path,id,cwd,title,start,end,move ms))
+    }
+    rows
+}
+
+/// Only open an explicitly supplied, externally created immutable SQLite
+/// snapshot: no discovery, attach, writer, WAL replay, or mutable live index.
+pub fn read_snapshot(provider:str,path:str,limit:u64)->Vec<sess.model.Conversation>
+    needs {ProviderSqlite,std.sys.Fs} fails {SourceDbError} {
+    if limit==0 || limit>10000 {fail .Limit}
+    if provider!="opencode" && provider!="hermes" && provider!="antigravity" {fail .Provider}
+    let d=open(path)?
+    defer close(move d)
+    if provider=="opencode" {opencode(d,path,limit)?}
+    else if provider=="hermes" {hermes(d,path,limit)?}
+    else {antigravity(d,path,limit)?}
+}

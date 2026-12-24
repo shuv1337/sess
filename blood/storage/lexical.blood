@@ -1,0 +1,62 @@
+namespace sess.storage
+
+// The Rust CLI ORs whitespace-delimited literal terms; neither SQL nor FTS
+// expressions should be supplied directly by callers. Underscores preserve
+// the existing adjacent-component lookup, not a broad OR of components.
+pub fn lexical_match(query:str)->Option<str> {
+    let raw=std.bytes.of_str(query)
+    if raw.len()>4096 {return .None}
+    let out=""
+    let start:u64=0
+    let allowed=true
+    let n:u64=0
+    for i in 0..(raw.len()+1) {
+        let c:u8=if i<raw.len() {raw.view_of()[i]} else {32u8}
+        if c==32 || c==9 || c==10 || c==13 {
+            if allowed && i>start {
+                let s=query[start..i].clone()
+                let parts:u64=0
+                for p in s.split("_") {if !p.is_empty() {parts+=1}}
+                if !s.contains("_") || parts>=2 {
+                    if n>0 {out.push(" OR ")}
+                    out.push("\"")
+                    out.push(s)
+                    out.push("\"")
+                    n+=1
+                    if n>64 {return .None}
+                }
+            }
+            start=i+1
+            allowed=true
+        } else {
+            let valid=(c>=48 && c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c>=128||c==95
+            if !valid {allowed=false}
+        }
+    }
+    if n==0 {return .Some("")}
+    .Some(out)
+}
+
+test "Sess lexical requests OR literals and do not interpret user FTS control grammar" {
+    assert lexical_match("white  haddock\tzebrafish")==.Some("\"white\" OR \"haddock\" OR \"zebrafish\"")
+    assert lexical_match("t_fish")==.Some("\"t_fish\"")
+    assert lexical_match("title:haddock *")==.Some("")
+    assert lexical_match("haddock OR zebrafish")==.Some("\"haddock\" OR \"OR\" OR \"zebrafish\"")
+}
+
+@derive(std.Json)
+pub struct AgentCount {pub agent:str,pub conversations:i64,pub messages:i64}
+pub fn indexed_agents(db:Db,host:Option<str>)->Vec<AgentCount> needs {Sqlite} fails {DbError} {
+    if host is .Some(h) {if !sess.model.valid_host(h) {fail .Query}}
+    let s=prepare(db,"SELECT agent,count(*),sum((SELECT count(*) FROM messages m WHERE m.conversation=c.id)) FROM conversations c WHERE (?1 IS NULL OR host=?1) GROUP BY agent ORDER BY agent")?
+    defer finalize(move s)
+    bind_opt(s,1,host)?
+    let rows=Vec.new<AgentCount>()
+    loop {
+        let status=Sqlite.step(s.raw)
+        if status==101 {break}
+        if status!=100 {fail .Read}
+        rows.push(AgentCount{agent:text(s,0)?,conversations:Sqlite.read_int(s.raw,1),messages:Sqlite.read_int(s.raw,2)})
+    }
+    rows
+}

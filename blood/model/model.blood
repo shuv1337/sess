@@ -1,0 +1,49 @@
+namespace sess.model
+
+pub struct Message {
+    pub id: str
+    pub role: str
+    pub content: str
+    pub timestamp: i64
+}
+pub struct Conversation {
+    pub id: str
+    pub source_id: str
+    pub source_path: str
+    pub agent: str
+    pub project: Option<str>
+    pub cwd: Option<str>
+    pub title: Option<str>
+    pub started_at: i64
+    pub ended_at: i64
+    pub messages: Vec<Message>
+}
+pub struct SearchHit {
+    pub id: i64
+    pub agent: str
+    pub title: str
+    pub workspace: str
+    pub host: str
+    pub source: str
+    pub started: i64
+    pub match_count: i64
+    pub snippet: str
+}
+pub fn valid_host(host:str)->bool {
+    if host.len()==0 || host.len()>64 || host.starts_with(".") || host.starts_with("-") {return false}
+    for i in 0..host.len() {
+        let c=host.byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==95 || c==45 || c==46) {return false}
+    }
+    true
+}
+pub fn known_agent(s:str)->bool {
+    match s {
+        "antigravity"|"claude_code"|"codex"|"cursor"|"factory"|"hermes"|"oh_my_pi"|"opencode"|
+          "pi_agent"|"prime_agent"|"s2code"|"shuvlr"=>true,
+        _=>false,
+    }
+}
+pub fn valid_role(s:str)->bool {
+    match s {"user"|"assistant"|"tool"|"system"=>true,_=>false}
+}

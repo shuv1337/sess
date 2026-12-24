@@ -1,0 +1,379 @@
+namespace sess.storage
+
+// Direct ABI to the platform SQLite C library. No command, subprocess, or
+// legacy-index reader is used by writer/search. Pointers stay in this module.
+pub extern service Sqlite {
+    fn open(@ptr name:[u8],@ptr mut db:[u64],flags:i32,vfs:u64)->i32 = "sqlite3_open_v2";
+    fn close(db:u64)->i32 = "sqlite3_close_v2";
+    fn exec(db:u64,@ptr sql:[u8],cb:u64,arg:u64,err:u64)->i32 = "sqlite3_exec";
+    fn prepare(db:u64,@ptr sql:[u8],length:i32,@ptr mut stmt:[u64],tail:u64)->i32 = "sqlite3_prepare_v2";
+    fn finalize(stmt:u64)->i32 = "sqlite3_finalize";
+    fn read_money(stmt:u64,i:i32)->f64 = "sqlite3_column_double";
+    fn bind_money(stmt:u64,i:i32,v:f64)->i32 = "sqlite3_bind_double";
+    fn col_type(stmt:u64,i:i32)->i32 = "sqlite3_column_type";
+    fn reset(stmt:u64)->i32 = "sqlite3_reset";
+    fn clear(stmt:u64)->i32 = "sqlite3_clear_bindings";
+    fn bind_text(stmt:u64,i:i32,@ptr value:[u8],n:i32,dtor:u64)->i32 = "sqlite3_bind_text";
+    fn bind_blob(stmt:u64,i:i32,@ptr value:[u8],n:i32,dtor:u64)->i32 = "sqlite3_bind_blob";
+    fn read_blob(stmt:u64,i:i32)->u64 = "sqlite3_column_blob";
+    fn bind_int(stmt:u64,i:i32,n:i64)->i32 = "sqlite3_bind_int64";
+    fn bind_null(stmt:u64,i:i32)->i32 = "sqlite3_bind_null";
+    fn step(stmt:u64)->i32 = "sqlite3_step";
+    fn read_int(stmt:u64,i:i32)->i64 = "sqlite3_column_int64";
+    fn read_text(stmt:u64,i:i32)->u64 = "sqlite3_column_text";
+    fn read_len(stmt:u64,i:i32)->i32 = "sqlite3_column_bytes";
+    fn last_row(db:u64)->i64 = "sqlite3_last_insert_rowid";
+    fn copy(@ptr mut output:[u8],src:u64,size:u64)->u64 = "memcpy";
+}
+@derive(Copy, Eq)
+pub enum DbError { Open, Shape, Statement, Read, Write, Query, Version }
+
+pub linear struct Db { priv raw:u64 }
+priv linear struct Stmt { priv raw:u64 }
+
+fn bytes_0(value:str)->Vec<u8> {
+    let raw=Vec.new<u8>()
+    for b in std.bytes.of_str(value).view_of() {raw.push(b)}
+    raw.push(0)
+    move raw
+}
+fn exec(db:Db,sql:str)->() needs {Sqlite} fails {DbError} {
+    if Sqlite.exec(db.raw,bytes_0(sql),0,0,0)!=0 {fail .Statement}
+}
+fn prepare(db:Db,sql:str)->Stmt needs {Sqlite} fails {DbError} {
+    let out:[u64;1]=[0u64]
+    let rc=Sqlite.prepare(db.raw,bytes_0(sql),sql.len().to_i32(),mut out,0)
+    if rc!=0 || out[0]==0 {
+        if out[0]!=0 {let _=Sqlite.finalize(out[0])}
+        fail .Statement
+    }
+    Stmt{raw:out[0]}
+}
+fn finalize(move s:Stmt) needs {Sqlite} {
+    let Stmt {raw}=move s
+    let _=Sqlite.finalize(raw)
+}
+pub fn db_close(move db:Db) needs {Sqlite} {
+    let Db{raw}=move db
+    let _=Sqlite.close(raw)
+}
+fn bind(s:Stmt,i:i32,x:str)->() needs {Sqlite} fails {DbError} {
+    if x.len()>1048576 {fail .Shape}
+    if Sqlite.bind_text(s.raw,i,bytes_0(x),x.len().to_i32(),std.u64.MAX)!=0 {fail .Statement}
+}
+fn bind_opt(s:Stmt,i:i32,x:Option<str>)->() needs {Sqlite} fails {DbError} {
+    if x is .Some(v) {bind(s,i,v)?}
+    else if Sqlite.bind_null(s.raw,i)!=0 {fail .Statement}
+}
+fn num(s:Stmt,i:i32,v:i64)->() needs {Sqlite} fails {DbError} {
+    if Sqlite.bind_int(s.raw,i,v)!=0 {fail .Statement}
+}
+fn done(s:Stmt)->() needs {Sqlite} fails {DbError} {
+    if Sqlite.step(s.raw)!=101 {fail .Write}
+}
+fn text(s:Stmt,i:i32)->str needs {Sqlite} fails {DbError} {
+    let p=Sqlite.read_text(s.raw,i)
+    let n=Sqlite.read_len(s.raw,i)
+    if n<0 || n>1048576 || (n>0 && p==0) {fail .Read}
+    if n==0 {return ""}
+    let out=Vec.with_capacity<u8>(n.to_u64())
+    for _ in 0u64..n.to_u64() {out.push(0u8)}
+    let _=Sqlite.copy(mut out,p,n.to_u64())
+    std.bytes.to_str(out) ?? {fail .Read}
+}
+
+/// Uses an intentionally separate SQLite file. user_version and application
+/// ID avoid accidentally opening a legacy Sess or unrelated database.
+pub fn db_open(path:str)->Db needs {Sqlite} fails {DbError} {
+    if path.len()==0 || path.len()>4096 {fail .Shape}
+    for b in std.bytes.of_str(path).view_of() {if b==0 {fail .Shape}}
+    let handle:[u64;1]=[0u64]
+    // READWRITE | CREATE | FULLMUTEX | NOFOLLOW
+    let rc=Sqlite.open(bytes_0(path),mut handle,0x01010006,0)
+    if rc!=0 || handle[0]==0 {
+        if handle[0]!=0 {let _=Sqlite.close(handle[0])}
+        fail .Open
+    }
+    let db=Db{raw:handle[0]}
+    errdefer db_close(move db)
+    initialize(db)?
+    move db
+}
+fn initialize(db:Db)->() needs {Sqlite} fails {DbError} {
+    let fingerprint=prepare(db,"PRAGMA application_id")?
+    defer finalize(move fingerprint)
+    if Sqlite.step(fingerprint.raw)!=100 {fail .Read}
+    let mark=Sqlite.read_int(fingerprint.raw,0)
+    let version=prepare(db,"PRAGMA user_version")?
+    defer finalize(move version)
+    if Sqlite.step(version.raw)!=100 {fail .Read}
+    let revision=Sqlite.read_int(version.raw,0)
+    if mark==1936028482 && (revision==3||revision==4) {
+        if !stock_enabled(db)? {fail .Version}
+        exec(db,"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?
+        return
+    }
+    if mark == 1936028482 && (revision==1 || revision==2) {
+        exec(db,"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?
+        if revision==1 || !has_title_search(db)? {
+            exec(db,"BEGIN IMMEDIATE;")?
+            errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+            if revision==1 {exec(db,SIDE_TABLES)?}
+            if !has_title_search(db)? {exec(db,TITLE_TABLE)?}
+            exec(db,"PRAGMA user_version=2; COMMIT;")?
+        }
+        return
+    }
+    if mark!=0 || revision!=0 {fail .Version}
+    let prior=prepare(db,"SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
+    defer finalize(move prior)
+    if Sqlite.step(prior.raw)!=100 || Sqlite.read_int(prior.raw,0)!=0 {fail .Version}
+    exec(db,"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    exec(db,"CREATE TABLE conversations (id INTEGER PRIMARY KEY, host TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, title TEXT, workspace TEXT, started INTEGER NOT NULL, ended INTEGER NOT NULL, UNIQUE(host,agent,source)); CREATE INDEX session_by_host_path ON conversations(host,agent,path); CREATE INDEX session_by_host_start ON conversations(host,started DESC,id DESC); CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, timestamp INTEGER NOT NULL, UNIQUE(conversation,seq)); CREATE INDEX message_by_session ON messages(conversation,seq);")?
+    exec(db,SIDE_TABLES)?
+    stock_enable_fresh(db)?
+    exec(db,"PRAGMA application_id=1936028482; PRAGMA user_version=3; COMMIT;")?
+}
+
+// Optional additive native index within schema 2; older detached snapshots
+// keep content-only search until rewritten by the explicit native publisher.
+const TITLE_TABLE:str="CREATE VIRTUAL TABLE search_titles USING fts5(title, content='conversations', content_rowid='id', tokenize='unicode61 remove_diacritics 2'); INSERT INTO search_titles(search_titles) VALUES('rebuild'); CREATE TRIGGER insert_title AFTER INSERT ON conversations BEGIN INSERT INTO search_titles(rowid,title) VALUES(new.id,new.title); END; CREATE TRIGGER update_title AFTER UPDATE OF title ON conversations BEGIN INSERT INTO search_titles(search_titles,rowid,title) VALUES('delete',old.id,old.title); INSERT INTO search_titles(rowid,title) VALUES(new.id,new.title); END; CREATE TRIGGER delete_title AFTER DELETE ON conversations BEGIN INSERT INTO search_titles(search_titles,rowid,title) VALUES('delete',old.id,old.title); END;"
+fn has_title_search(db:Db)->bool needs {Sqlite} fails {DbError} {
+    let st=prepare(db,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_titles'")?
+    defer finalize(move st)
+    let code=Sqlite.step(st.raw)
+    if code==100 {return true}
+    if code!=101 {fail .Read}
+    false
+}
+
+@derive(Copy)
+pub struct Change {pub id:i64,pub changed:bool}
+pub fn upsert(db:Db,host:str,fingerprint:str,conversation:sess.model.Conversation)->Change needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let result=upsert_inner(db,host,fingerprint,conversation)?
+    exec(db,"COMMIT")?
+    result
+}
+fn upsert_inner(db:Db,host:str,fingerprint:str,c:sess.model.Conversation)->Change needs {Sqlite} fails {DbError} {
+    if !sess.model.valid_host(host) || !sess.model.known_agent(c.agent) || c.source_id.is_empty() ||
+       c.source_path.is_empty() || fingerprint.is_empty() || c.messages.len()>100000 || c.ended_at<c.started_at {fail .Shape}
+    let existing=prepare(db,"SELECT id,fingerprint FROM conversations WHERE host=?1 AND agent=?2 AND source=?3")?
+    defer finalize(move existing)
+    bind(existing,1,host)?; bind(existing,2,c.agent)?; bind(existing,3,c.source_id)?
+    let rc=Sqlite.step(existing.raw)
+    if rc!=100 && rc!=101 {fail .Read}
+    let existing_id=if rc==100 {Sqlite.read_int(existing.raw,0)} else {0i64}
+    if rc==100 && text(existing,1)?==fingerprint {return Change {id:existing_id,changed:false}}
+    let repopulate=stock_clean(db)?
+    let statement=prepare(db,"INSERT INTO conversations(host,agent,source,path,fingerprint,title,workspace,started,ended) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(host,agent,source) DO UPDATE SET path=excluded.path,fingerprint=excluded.fingerprint,title=excluded.title,workspace=excluded.workspace,started=excluded.started,ended=excluded.ended")?
+    defer finalize(move statement)
+    bind(statement,1,host)?; bind(statement,2,c.agent)?; bind(statement,3,c.source_id)?;bind(statement,4,c.source_path)?
+    bind(statement,5,fingerprint)?; bind_opt(statement,6,c.title)?; bind_opt(statement,7,c.cwd)?
+    num(statement,8,c.started_at)?;num(statement,9,c.ended_at)?;done(statement)?
+    let id=if existing_id!=0 {existing_id} else {Sqlite.last_row(db.raw)}
+    if id<=0 {fail .Write}
+    clear_details(db,id)?
+    let del=prepare(db,"DELETE FROM messages WHERE conversation=?1")?
+    defer finalize(move del)
+    num(del,1,id)?;done(del)?
+    let ins=prepare(db,"INSERT INTO messages(conversation,seq,role,content,timestamp) VALUES(?1,?2,?3,?4,?5)")?
+    defer finalize(move ins)
+    let index:i64=0
+    for m in c.messages {
+        if !sess.model.valid_role(m.role) {fail .Shape}
+        num(ins,1,id)?; num(ins,2,index)?; bind(ins,3,m.role)?; bind(ins,4,m.content)?; num(ins,5,m.timestamp)?
+        done(ins)?
+        if Sqlite.reset(ins.raw)!=0 || Sqlite.clear(ins.raw)!=0 {fail .Write}
+        index+=1
+    }
+    if repopulate {stock_update_after_upsert(db,id)?}
+    Change{id,changed:true}
+}
+
+pub struct Filter {
+    pub query:str
+    pub host:Option<str>
+    pub agent:Option<str>
+    pub workspace:Option<str>
+    pub since:i64
+    pub until:i64
+    pub offset:i64
+    pub limit:i64
+    pub relevance:bool
+}
+pub struct Results {pub hits:Vec<sess.model.SearchHit>,pub total:i64}
+@derive(Copy,Eq)
+pub enum Ranking {Recent,Balanced,Relevance,Newest,Oldest}
+pub fn query(db:Db,f:Filter)->Results needs {Sqlite} fails {DbError} {
+    query_ranked(db,f,if f.relevance {.Relevance} else {.Newest},0i64)?
+}
+pub fn query_ranked(db:Db,f:Filter,ranking:Ranking,now_ms:i64)->Results needs {Sqlite} fails {DbError} {
+    if f.host is .Some(h) {if !sess.model.valid_host(h) {fail .Query}}
+    if f.agent is .Some(a) {if !sess.model.known_agent(a) {fail .Query}}
+    // Detached older previews preserve their original FTS compatibility,
+    // but every fresh index uses exact native conversation-level postings.
+    if !stock_enabled(db)? {return query_fts_ranked(db,f,ranking,now_ms)?}
+    let stock=query_stock_lexical(db,f,ranking,now_ms)?
+    let hits=Vec.new<sess.model.SearchHit>()
+    for row in stock.hits {
+        hits.push(sess.model.SearchHit{id:row.conversation_id,agent:row.agent.clone(),title:row.title.clone(),
+            workspace:row.workspace.clone(),host:row.host.clone(),source:row.source_path.clone(),started:row.started_at,match_count:1,snippet:row.preview.clone()})
+    }
+    Results{hits:move hits,total:stock.total_hits}
+}
+
+fn query_fts_ranked(db:Db,f:Filter,ranking:Ranking,now_ms:i64)->Results needs {Sqlite} fails {DbError} {
+    if f.query.len()>4096 || f.query.trim().is_empty() || f.limit<=0 || f.limit>1000 ||
+      f.offset<0 || f.offset>10000000 || f.since>f.until {fail .Query}
+    if f.host is .Some(h) {if !sess.model.valid_host(h) {fail .Query}}
+    if f.agent is .Some(a) {if !sess.model.known_agent(a) {fail .Query}}
+    let match_text=lexical_match(f.query) ?? {fail .Query}
+    if match_text.is_empty() {return Results{hits:Vec.new<sess.model.SearchHit>(),total:0}}
+    let joined=has_title_search(db)?
+    let title_ids=if joined {
+        " UNION SELECT c.id FROM search_titles JOIN conversations c ON c.id=search_titles.rowid WHERE search_titles MATCH ?1 AND (?2 IS NULL OR c.host=?2) AND (?3 IS NULL OR c.agent=?3) AND ${workspace_sql("c.workspace","?4",false)} AND c.started BETWEEN ?5 AND ?6"
+    } else {""}
+    let count=prepare(db,"SELECT count(*) FROM (SELECT messages.conversation FROM search_rows JOIN messages ON messages.id=search_rows.rowid JOIN conversations c ON c.id=messages.conversation WHERE search_rows MATCH ?1 AND (?2 IS NULL OR c.host=?2) AND (?3 IS NULL OR c.agent=?3) AND ${workspace_sql("c.workspace","?4",false)} AND c.started BETWEEN ?5 AND ?6 GROUP BY messages.conversation$title_ids)")?
+    defer finalize(move count)
+    bind_filter(count,f,match_text)?
+    if Sqlite.step(count.raw)!=100 {fail .Query}
+    let total=Sqlite.read_int(count.raw,0)
+    let title_hits=if joined {
+        " UNION ALL SELECT c.id,coalesce(c.title,''),bm25(search_titles),0 FROM search_titles JOIN conversations c ON c.id=search_titles.rowid WHERE search_titles MATCH ?1 AND (?2 IS NULL OR c.host=?2) AND (?3 IS NULL OR c.agent=?3) AND ${workspace_sql("c.workspace","?4",false)} AND c.started BETWEEN ?5 AND ?6"
+    } else {""}
+    let statement=prepare(db,"WITH docs AS MATERIALIZED (SELECT m.conversation,highlight(search_rows,0,'','') AS frag,bm25(search_rows) AS score,1 AS is_message FROM search_rows JOIN messages m ON m.id=search_rows.rowid JOIN conversations c ON c.id=m.conversation WHERE search_rows MATCH ?1 AND (?2 IS NULL OR c.host=?2) AND (?3 IS NULL OR c.agent=?3) AND ${workspace_sql("c.workspace","?4",false)} AND c.started BETWEEN ?5 AND ?6$title_hits), ranked AS (SELECT conversation,max(1,sum(is_message)) AS hits,min(score) AS best,coalesce(min(CASE WHEN is_message THEN substr(frag,1,256) END),min(substr(frag,1,256))) AS snippet FROM docs GROUP BY conversation) SELECT c.id,c.agent,coalesce(c.title,''),coalesce(c.workspace,''),c.host,c.path,c.started,r.hits,r.snippet FROM ranked r JOIN conversations c ON c.id=r.conversation ORDER BY (CASE ?7 WHEN 0 THEN r.best*0.3-max(0.0,1-min(365,max(0,cast((?10-c.started)/86400000 AS INTEGER)))/365.0)*0.7 WHEN 1 THEN r.best*0.5-max(0.0,1-min(365,max(0,cast((?10-c.started)/86400000 AS INTEGER)))/365.0)*0.5 WHEN 2 THEN r.best*0.8-max(0.0,1-min(365,max(0,cast((?10-c.started)/86400000 AS INTEGER)))/365.0)*0.2 ELSE 0.0 END),CASE WHEN ?7=4 THEN c.started END ASC, c.started DESC,c.id DESC LIMIT ?8 OFFSET ?9")?
+    defer finalize(move statement)
+    bind_filter(statement,f,match_text)?
+    let code=match ranking {.Recent=>0i64,.Balanced=>1i64,.Relevance=>2i64,.Newest=>3i64,.Oldest=>4i64}
+    num(statement,7,code)?;num(statement,8,f.limit)?;num(statement,9,f.offset)?;num(statement,10,now_ms)?
+    let out=Vec.new<sess.model.SearchHit>()
+    loop {
+        let status=Sqlite.step(statement.raw)
+        if status==101 {break}
+        if status!=100 {fail .Query}
+        out.push(sess.model.SearchHit {id:Sqlite.read_int(statement.raw,0),agent:text(statement,1)?,
+            title:text(statement,2)?,workspace:text(statement,3)?,host:text(statement,4)?,source:text(statement,5)?,
+            started:Sqlite.read_int(statement.raw,6),match_count:Sqlite.read_int(statement.raw,7),snippet:text(statement,8)?})
+    }
+    Results {hits:move out,total}
+}
+fn bind_filter(s:Stmt,f:Filter,match_text:str)->() needs {Sqlite} fails {DbError} {
+    bind(s,1,match_text)?;bind_opt(s,2,f.host)?;bind_opt(s,3,f.agent)?;bind_opt(s,4,f.workspace)?;num(s,5,f.since)?;num(s,6,f.until)?
+}
+
+@derive(Copy)
+pub struct Counts {pub conversations:i64,pub messages:i64}
+pub fn counts(db:Db,host:Option<str>)->Counts needs {Sqlite} fails {DbError} {
+    counts_scoped(db,host,.None)?
+}
+pub fn counts_scoped(db:Db,host:Option<str>,workspace:Option<str>)->Counts needs {Sqlite} fails {DbError} {
+    let guard=workspace_sql("c.workspace","?2",false)
+    let st=prepare(db,"SELECT (SELECT count(*) FROM conversations c WHERE (?1 IS NULL OR c.host=?1) AND $guard), (SELECT count(*) FROM messages m JOIN conversations c ON m.conversation=c.id WHERE (?1 IS NULL OR c.host=?1) AND $guard)")?
+    defer finalize(move st)
+    bind_opt(st,1,host)?
+    bind_opt(st,2,workspace)?
+    if Sqlite.step(st.raw)!=100 {fail .Read}
+    Counts{conversations:Sqlite.read_int(st.raw,0),messages:Sqlite.read_int(st.raw,1)}
+}
+
+fn fixture(message:str)->sess.model.Conversation {
+    sess.model.Conversation{id:"x",source_id:"x",source_path:"/fixture/source.jsonl",agent:"codex",project:.None,cwd:.Some("/fixture"),
+        title:.Some("Fixture"),started_at:1,ended_at:2,messages:[sess.model.Message{id:"1",role:"user",content:message.clone(),timestamp:1}]}
+}
+test "SQLite native WAL-free transaction replaces postings and retains stock literal query case" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let original=upsert(db,"fixture-host","fp1",fixture("alpha zebrafish"))?
+        assert original.changed
+        assert !upsert(db,"fixture-host","fp1",fixture("disregard"))?.changed
+        assert counts(db,.None)?.messages==1
+        let f=Filter {query:"zebrafish",host:.Some("fixture-host"),agent:.None,workspace:.None,since:0,until:200,offset:0,limit:10,relevance:true}
+        assert query(db,f)?.total==1
+        let changed=upsert(db,"fixture-host","fp2",fixture("omega oceangoing"))?
+        assert changed.changed && changed.id==original.id
+        assert query(db,f)?.total==0
+        let title_only=Filter{query:"fixture",host:.Some("fixture-host"),agent:.None,workspace:.None,since:0,until:200,offset:0,limit:10,relevance:true}
+        assert query(db,title_only)?.total==1
+        let upper=Filter{query:"Fixture",host:.None,agent:.None,workspace:.None,since:0,until:200,offset:0,limit:10,relevance:true}
+        assert query(db,upper)?.total==0
+        let renamed=fixture("after title rename")
+        renamed.title=.Some("renamed slate")
+        assert upsert(db,"fixture-host","fp3",renamed)?.changed
+        assert query(db,title_only)?.total==0
+        assert counts(db,.None)?.conversations==1
+    }
+}
+
+pub struct Input {pub fingerprint:str,pub conversation:sess.model.Conversation}
+pub fn upsert_group(db:Db,host:str,input:[Input])->i64 needs {Sqlite} fails {DbError} {
+    if input.len()>256 {fail .Shape}
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let n:i64=0
+    for item in input { if upsert_inner(db,host,item.fingerprint,item.conversation)?.changed {n+=1} }
+    exec(db,"COMMIT")?
+    n
+}
+pub linear struct FingerprintProbe {priv statement:Stmt}
+pub fn fingerprint_probe(db:Db)->FingerprintProbe needs {Sqlite} fails {DbError} {
+    FingerprintProbe{statement:prepare(db,"SELECT 1 FROM conversations WHERE host=?1 AND agent=?2 AND path=?3 AND fingerprint=?4 LIMIT 1")?}
+}
+pub fn close_probe(move probe:FingerprintProbe) needs {Sqlite} {
+    let FingerprintProbe{statement}=move probe
+    finalize(move statement)
+}
+pub fn probe_path(probe:FingerprintProbe,host:str,agent:str,path:str,fp:str)->bool needs {Sqlite} fails {DbError} {
+    let st=probe.statement
+    if Sqlite.reset(st.raw)!=0 || Sqlite.clear(st.raw)!=0 {fail .Read}
+    bind(st,1,host)?;bind(st,2,agent)?;bind(st,3,path)?;bind(st,4,fp)?
+    let status=Sqlite.step(st.raw)
+    // Release this read cursor before a chunk starts an explicit write tx.
+    if Sqlite.reset(st.raw)!=0 {fail .Read}
+    if status==100 {return true}
+    if status!=101 {fail .Read}
+    false
+}
+pub fn unchanged_path(db:Db,host:str,agent:str,path:str,fp:str)->bool needs {Sqlite} fails {DbError} {
+    let probe=fingerprint_probe(db)?
+    defer close_probe(move probe)
+    probe_path(probe,host,agent,path,fp)?
+}
+
+/// Read commands do not create/migrate the database or change journal mode.
+pub fn db_open_read(path:str)->Db needs {Sqlite} fails {DbError} {
+    if path.is_empty() || path.len()>4096 {fail .Shape}
+    for b in std.bytes.of_str(path).view_of() {if b==0 {fail .Shape}}
+    let handle:[u64;1]=[0u64]
+    // READONLY | FULLMUTEX | NOFOLLOW
+    let rc=Sqlite.open(bytes_0(path),mut handle,0x01010001,0)
+    if rc!=0 || handle[0]==0 {
+        if handle[0]!=0 {let _=Sqlite.close(handle[0])}
+        fail .Open
+    }
+    let db=Db{raw:handle[0]}
+    errdefer db_close(move db)
+    let marker=prepare(db,"SELECT (SELECT application_id FROM pragma_application_id),(SELECT user_version FROM pragma_user_version)")?
+    defer finalize(move marker)
+    if Sqlite.step(marker.raw)!=100 || Sqlite.read_int(marker.raw,0)!=1936028482 || !(Sqlite.read_int(marker.raw,1)==1 || Sqlite.read_int(marker.raw,1)==2 || Sqlite.read_int(marker.raw,1)==3 || Sqlite.read_int(marker.raw,1)==4) {fail .Version}
+    exec(db,"PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")?
+    move db
+}
+
+test "Native explicit chronological ranking is stable before pagination" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let a=fixture("fixture lexeme")
+        let head=upsert(db,"host","f1",a)?
+        let b=fixture("fixture lexeme")
+        b.source_id="second";b.started_at=6;b.ended_at=7
+        let tail=upsert(db,"host","f2",b)?
+        let f=Filter{query:"lexeme",host:.None,agent:.None,workspace:.None,since:0,until:50,offset:0,limit:1,relevance:false}
+        assert query_ranked(db,f,.Newest,8)?.hits[0].id==tail.id
+        assert query_ranked(db,f,.Oldest,8)?.hits[0].id==head.id
+    }
+}

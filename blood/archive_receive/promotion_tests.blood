@@ -1,0 +1,93 @@
+namespace sess.archive_receive
+
+priv layer ContinuePromotion(stop:u8):PromotionControl {
+    fn checkpoint(point:u8)->bool {point!=stop}
+}
+
+priv fn fixture_input(tx:str,content:[u8])->ReceiveInput {
+    ReceiveInput {tx:tx.clone(),host:"one",logical_path:"home/lab.jsonl",sha256:std.enc.hex_32(std.crypto.sha256(content)),received_at:10i64}
+}
+test "native promotion survives interruption on either side of replacement and stays idempotent" {
+    provide {std.sys.SystemFs,std.sys.Random.Live,std.os.Libc,PosixArchive,sess.storage.Sqlite} {
+        let t=std.r#test.TempDir.new_in("/tmp","sess-promotion")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let raw=t.join("raw-root")?
+        let state=t.join("state-root")?
+        std.sys.Fs.make_dir_all(raw)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.write_text(t.join("raw-root/.archive-marker")?,"lab")?
+        let held=std.os.open(raw,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move held)
+        let saved=std.os.open(state,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move saved)
+        let stat=held.fstat()?
+        let dev=std.sys.stat_dev(stat)
+        let ino=std.sys.stat_ino(stat)
+        let marker=std.enc.hex_32(std.crypto.sha256(b"lab"))
+        provide {PinnedArchive(dev,ino,marker)} {
+            let a=provide {ContinuePromotion(0u8)} {receive_blob(held,saved,fixture_input("first",b"alpha"),b"alpha")?}
+            assert a.old_sha.is_none()
+            for phase in [2u8,3u8] {
+                let id="phase-$phase"
+                let content=std.bytes.of_str("payload-$phase")
+                let stopped=provide {ContinuePromotion(phase)} {try receive_blob(held,saved,fixture_input(id,content.view_of()),content.view_of())}
+                assert stopped is .Err(.Interrupted)
+                let resumed=provide {ContinuePromotion(0u8)} {recover_blob(held,saved,"one",id)?}
+                let again=provide {ContinuePromotion(0u8)} {receive_blob(held,saved,fixture_input(id,content.view_of()),content.view_of())?}
+                assert resumed.sha256==again.sha256 && resumed.old_sha.is_some() && resumed.old_physical.is_some()
+                let old=resumed.old_physical ?? ""
+                assert sess.archive.digest_at(held,"raw/one/$old",MAX_BODY)?==(resumed.old_sha ?? "")
+                assert sess.archive.digest_at(held,"raw/one/home/lab.jsonl",MAX_BODY)?==resumed.sha256
+                let conflicting=provide {ContinuePromotion(0u8)} {try receive_blob(held,saved,fixture_input(id,b"changed"),b"changed")}
+                assert conflicting is .Err(.Conflict)
+            }
+            let db=t.join("state-root/ledger.db")?
+            let latest=reconcile_native_receipt(held,saved,db,"one","phase-3")?
+            let earlier=reconcile_native_receipt(held,saved,db,"one","phase-2")?
+            let latest_repeat=reconcile_native_receipt(held,saved,db,"one","phase-3")?
+            assert latest_repeat.sha256==latest.sha256
+            let active=sess.storage.archived_fingerprints(db,sess.storage.LedgerQuery{host:"one",logical_path:"home/lab.jsonl",sha256:latest.sha256.clone()})?
+            assert active.len()==1 && active[0].raw_class=="raw_live"
+            let previous=sess.storage.archived_fingerprints(db,sess.storage.LedgerQuery{host:"one",logical_path:"home/lab.jsonl",sha256:earlier.sha256.clone()})?
+            assert previous.len()==1 && previous[0].raw_class=="raw_versioned"
+            let journal=t.join("state-root/receipts/one.jsonl")?
+            let file=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(journal),.Append,384u32)?
+            {
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.write_all(file,"torn")?
+            }
+            let repaired=reconcile_native_receipt(held,saved,db,"one","phase-3")?
+            assert repaired.sha256==latest.sha256
+            let written=std.sys.Fs.read_text(journal)?
+            assert !written.contains("torn")&&written.ends_with("\n")
+            publish_stock_view(held,saved,raw,"one","home/lab.jsonl")?
+            assert std.sys.Fs.read_text(t.join("state-root/view/one/home/lab.jsonl")?)?=="payload-3"
+            publish_stock_roots(held,saved,"one",b"{\"schema\":\"sess-roots.v1\",\"host\":\"one\",\"sender_home\":null,\"extra_roots\":[]} ")?
+            let roots=std.sys.Fs.read_text(t.join("state-root/view/one/.sess-meta/roots.json")?)?
+            assert roots.contains("sess-roots.v1")
+            std.sys.write_text(t.join("raw-root/.archive-marker")?,"swapped")?
+            let denied=provide {ContinuePromotion(0u8)} {try receive_blob(held,saved,fixture_input("deny",b"x"),b"x")}
+            assert denied is .Err(.Refused)
+        }
+    }
+}
+
+fn wire_frame(json:str,body:[u8])->std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    out.push_u32_be(json.len().to_u32())
+    out.push_str(json)
+    out.push_bytes(body)
+    move out
+}
+test "native receive wire refuses spoofed host, invalid size, trailing body and duplicate key" {
+    let token=std.enc.hex_32(std.crypto.sha256(b"fixture"))
+    let good=wire_frame("{\"schema\":\"sess-native-receive.v1\",\"op\":\"receive\",\"host\":\"one\",\"tx\":\"tx\",\"logicalPath\":\"home/session\",\"sha256\":\"$token\",\"receivedAt\":1,\"size\":7}",b"fixture")
+    let h=receive_header(good.view_of(),"one")?
+    assert h is .Push(_)
+    assert (try receive_header(good.view_of(),"other")) is .Err(.Refused)
+    assert (try receive_header(good.view_of()[..good.len()-1],"one")) is .Err(.Invalid)
+    let too_long=wire_frame("{\"schema\":\"sess-native-receive.v1\",\"op\":\"recover\",\"host\":\"one\",\"tx\":\"tx\"}",b"x")
+    assert (try receive_header(too_long.view_of(),"one")) is .Err(.Invalid)
+    let duplicate=wire_frame("{\"schema\":\"sess-native-receive.v1\",\"op\":\"recover\",\"host\":\"one\",\"tx\":\"tx\",\"t\\u0078\":\"other\"}",b"")
+    assert (try receive_header(duplicate.view_of(),"one")) is .Err(.Invalid)
+}

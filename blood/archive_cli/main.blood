@@ -1,0 +1,435 @@
+namespace sess.archive_cli
+
+@derive(Copy)
+enum CliError { Args, Config, Refused, Io, Transport }
+struct Config {mount:str,archive:str,state:str,source:str,fstype:str,marker:str}
+const BOUND:u64=16781316
+
+shareable extern service Stdin {
+    fn poll(@ptr mut item:[u32],n:u32,ms:i32)->i32 = "poll";
+    fn read(fd:i32,@ptr mut dst:[u8],n:u64)->i64 = "read";
+}
+priv layer Continue: sess.archive_receive.PromotionControl {
+    fn checkpoint(_:u8)->bool {true}
+}
+fn diagnostic(s:str)->u8 needs {std.sys.Stdio} {std.sys.Stdio.eprintln(s);1u8}
+fn print(s:str)->() needs {std.sys.Stdio} fails {CliError} {
+    let written:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    if written.is_none(){fail .Io}
+}
+
+fn default_config()->Config {
+    // Site-local mount identity and receiver state must never be built in.
+    // Configuration is supplied explicitly by the operator or local-only env.
+    Config{mount:"",archive:"",state:"",source:"",fstype:"",marker:""}
+}
+fn finish_config(mut c:Config)->() fails {CliError} {
+    if c.mount.is_empty()||c.state.is_empty()||c.source.is_empty()||
+       c.fstype.is_empty()||c.marker.is_empty(){fail .Config}
+    if c.archive.is_empty(){c.archive="${c.mount}/sess-archive"}
+}
+
+fn value(s:str)->str fails {CliError} {
+    // This TOML subset covers the legacy receiver config's six string keys.
+    // Bare tokens, escapes not supported by JSON and sections are refused.
+    let clean=s.trim()
+    if clean.starts_with("'") {
+        let body=clean[1..]
+        let end=for i in 0u64..body.len(){if body.byte(i)==39u8{break i}}else{body.len()}
+        if end>=body.len(){fail .Config}
+        let tail=body[end+1..].trim()
+        if !tail.is_empty()&&!tail.starts_with("#"){fail .Config}
+        return body[..end].clone()
+    }
+    if !clean.starts_with("\""){fail .Config}
+    let bytes=std.bytes.of_str(clean)
+    let close=std.json.scan_string_span(bytes.view_of(),0,.Reject) ?? {fail .Config}
+    let rest=clean[close.end..].trim()
+    if !rest.is_empty()&&!rest.starts_with("#"){fail .Config}
+    let parsed:Option<std.json.Value>=try std.json.Value.parse(clean[..close.end])
+    let why=parsed ?? {fail .Config}
+    why.as_str() ?? {fail .Config}
+}
+fn configured(path:str,required:bool)->Config needs {std.sys.Fs,std.os.Libc} fails {CliError} {
+    let cfg=default_config()
+    let present:Option<bool>=try std.sys.Fs.exists(path)
+    if present==.Some(false)&&!required{cfg.archive="";return move cfg}
+    let full:Option<std.bytes.Bytes>=try std.sys.Fs.read_regular_bounded(path,32768)
+    let bytes=full ?? {fail .Config}
+    let text:Option<str>=try bytes.to_str()
+    let got=text ?? {fail .Config}
+    let seen:Vec<str>=[]
+    for raw in got.split("\n") {
+        let l=raw.trim()
+        if l.is_empty()||l.starts_with("#"){continue}
+        let pos=for j in 0u64..l.len(){if l.byte(j)==61u8{break j}}else{l.len()}
+        if pos>=l.len(){fail .Config}
+        let key=l[..pos].trim()
+        if seen.contains(key){fail .Config}
+        seen.push(key.clone())
+        let setting=value(l[pos+1..])?
+        match key {
+            "nas_mount"=>cfg.mount=move setting,
+            "nas_root"=>cfg.archive=move setting,
+            "state_dir"=>cfg.state=move setting,
+            "expected_source"=>cfg.source=move setting,
+            "expected_fstype"=>cfg.fstype=move setting,
+            "expected_marker"=>cfg.marker=move setting,
+            _=>fail .Config,
+        }
+    }
+    if !seen.contains("nas_root") {cfg.archive=""}
+    move cfg
+}
+fn local_config_overrides(mut c:Config)->() needs {std.sys.Env} {
+    if std.sys.Env.var("SESS_ARCHIVE_NAS_MOUNT") is .Some(v){c.mount=v}
+    if std.sys.Env.var("SESS_ARCHIVE_NAS_ROOT") is .Some(v){c.archive=v}
+    if std.sys.Env.var("SESS_ARCHIVE_STATE_DIR") is .Some(v){c.state=v}
+    if std.sys.Env.var("SESS_ARCHIVE_EXPECTED_SOURCE") is .Some(v){c.source=v}
+    if std.sys.Env.var("SESS_ARCHIVE_EXPECTED_FSTYPE") is .Some(v){c.fstype=v}
+    if std.sys.Env.var("SESS_ARCHIVE_EXPECTED_MARKER") is .Some(v){c.marker=v}
+}
+fn read_packet()->std.bytes.Bytes needs {Stdin,std.sys.Clock} fails {CliError} {
+    let deadline=std.sys.Clock.now()+30000000000u64
+    let data=std.bytes.Bytes.new()
+    let chunk:[u8;16384]=[0u8;16384]
+    loop {
+        let now=std.sys.Clock.now()
+        if now>=deadline {fail .Transport}
+        let p:[u32;2]=[0u32,1u32]
+        if Stdin.poll(mut p,1u32,((deadline-now+999999u64)/1000000u64).to_i32())!=1i32||
+            (p[1]>>16)&17u32==0u32 {fail .Transport}
+        let remaining=BOUND+1u64-data.len()
+        let s=Stdin.read(0i32,mut chunk,std.num.min(remaining,16384u64))
+        if s==0i64 {break}
+        if s<0i64||s.to_u64()>remaining||data.len()+s.to_u64()>BOUND{fail .Transport}
+        data.push_bytes(chunk[..s.to_u64()])
+    }
+    move data
+}
+fn nas_pin(root:std.os.Fd,q:Config)->sess.archive_receive.KernelMountPin needs {std.os.Libc} fails {CliError} {
+    if !q.archive.starts_with("${q.mount}/")||q.marker.is_empty()||q.marker.len()>255{fail .Refused}
+    let result:Option<std.sys.CStat>=try root.fstat()
+    let st=result ?? {fail .Refused}
+    sess.archive_receive.KernelMountPin {mount:sess.archive_receive.MountExpectation {mountpoint:q.mount.clone(),
+        source:q.source.clone(),filesystem:q.fstype.clone()},device:std.sys.stat_dev(st),inode:std.sys.stat_ino(st),
+        marker_sha:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(q.marker).view_of())),
+        marker_lf_sha:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${q.marker}\n").view_of()))}
+}
+fn ledger(q:Config)->str{"${q.state}/state/ledger.db"}
+
+fn stock_rsync(q:Config,root:std.os.Fd,state:std.os.Fd,h:str,original:str) ->()
+    needs {std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,sess.archive.ArchiveGuard,
+        sess.archive_receive.PromotionControl,sess.archive_receive.PosixArchive,sess.storage.Sqlite}
+    fails {CliError} {
+    let flags:Option<Vec<str>>=try sess.archive_receive.stock_rsync_args(original)
+    let argv=flags ?? {fail .Refused}
+    let owned:Option<std.os.Fd>=try sess.archive_receive.acquire_stock_lock(state,h)
+    let .Some(lease)=move owned else{fail .Refused}
+    defer std.os.close_quiet(move lease)
+    let stage:Option<std.r#test.TempDir>=try std.r#test.TempDir.new_in(q.state,"sess-stock-rsync")
+    let .Some(tmp)=move stage else{fail .Io}
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let taken:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(tmp.path())
+    let .Some(staging)=move taken else{fail .Io}
+    defer std.os.close_quiet(move staging)
+    if !sess.archive_receive.private_directory(staging){fail .Refused}
+    let transport:Option<()>=try sess.archive_receive.run_stock_protocol("/usr/bin/rsync",argv,tmp.path(),300000000000u64)
+    if transport.is_none(){fail .Transport}
+    if !sess.archive.ArchiveGuard.admit(root){fail .Refused}
+    let scanned:Option<Vec<sess.archive_receive.StagedFile>>=try sess.archive_receive.validate_stock_stage(tmp.path())
+    let files=scanned ?? {fail .Refused}
+    // Validate sender roots metadata before making the first durable write.
+    let metadata:Option<std.bytes.Bytes>=.None
+    for entry in files {
+        if entry.metadata {
+            let read:Option<std.bytes.Bytes>=try sess.archive_receive.load_stock_file(staging,entry)
+            let value=read ?? {fail .Refused}
+            if !sess.archive_receive.stock_roots_valid(value.view_of(),h){fail .Refused}
+            metadata=.Some(move value)
+        }
+    }
+    let named:Option<std.Uuid>=try std.Uuid.v4()
+    let tag=named ?? {fail .Io}
+    for i in 0u64..files.len(){
+        let item=files[i]
+        if item.metadata{continue}
+        let loaded:Option<std.bytes.Bytes>=try sess.archive_receive.load_stock_file(staging,item)
+        let payload=loaded ?? {fail .Io}
+        let id="rsync-${tag.text()}-$i"
+        let staged:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.receive_blob(root,state,
+            sess.archive_receive.ReceiveInput {tx:id.clone(),host:h.clone(),logical_path:item.path.clone(),
+              sha256:std.enc.hex_32(std.crypto.sha256(payload.view_of())),received_at:std.sys.Clock.wall().ns/1000000i64},
+            payload.view_of())
+        if staged.is_none(){fail .Io}
+        let catalog:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.reconcile_native_receipt(root,state,ledger(q),h,id)
+        if catalog.is_none(){fail .Io}
+        let linked:Option<()>=try sess.archive_receive.publish_stock_view(root,state,q.archive,h,item.path)
+        if linked.is_none(){fail .Io}
+    }
+    if metadata is .Some(meta) {
+        let written:Option<()>=try sess.archive_receive.publish_stock_roots(root,state,h,meta.view_of())
+        if written.is_none(){fail .Io}
+    }
+}
+
+fn stock_sqlite(q:Config,root:std.os.Fd,state:std.os.Fd,h:str,typed:sess.archive.TransferIntent)
+    ->() needs {std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,
+        sess.archive.ArchiveGuard,sess.archive_receive.PosixArchive,sess.storage.Sqlite} fails {CliError} {
+    let .Sqlite{flags,origin,path}=typed else {fail .Refused}
+    let lease_result:Option<std.os.Fd>=try sess.archive_receive.acquire_stock_lock(state,h)
+    let .Some(lease)=move lease_result else{fail .Refused}
+    defer std.os.close_quiet(move lease)
+    let temp:Option<std.r#test.TempDir>=try std.r#test.TempDir.new_in(q.state,"sess-stock-sqlite")
+    let .Some(tmp)=move temp else{fail .Io}
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let actual:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(tmp.path())
+    let .Some(stage)=move actual else{fail .Io}
+    defer std.os.close_quiet(move stage)
+    if !sess.archive_receive.private_directory(stage){fail .Refused}
+    let read:Option<Option<std.bytes.Bytes>>=try sess.archive_receive.load_old_replica(state,h,path)
+    if (read ?? {fail .Io}) is .Some(bytes) {
+        let copied:Option<()>=try sess.archive_receive.seed_stock_replica(stage,bytes.view_of())
+        if copied.is_none(){fail .Io}
+    }
+    let replica_path="${tmp.path()}/replica.db"
+    let base:Option<()>=try sess.storage.prepare_replica_base(replica_path)
+    if base.is_none(){fail .Io}
+    let argv:Vec<str>=["--replica"]
+    for f in flags {argv.push(f.clone())}
+    argv.push(origin.clone());argv.push("replica.db")
+    let done:Option<()>=try sess.archive_receive.run_stock_protocol("/usr/bin/sqlite3_rsync",argv,tmp.path(),300000000000u64)
+    if done.is_none(){fail .Transport}
+    let valid:Option<()>=try sess.storage.validate_replica_base(replica_path)
+    if valid.is_none()||!sess.archive.ArchiveGuard.admit(root){fail .Refused}
+    let body:Option<std.bytes.Bytes>=try sess.archive_receive.load_final_replica(stage)
+    let data=body ?? {fail .Refused}
+    let receipt:Option<()>=try sess.archive_receive.publish_stock_replica(root,state,sess.archive_receive.ReplicaCommit{
+        host:h.clone(),logical_path:path.clone(),archive_state_path:q.state.clone(),received_at:std.sys.Clock.wall().ns/1000000i64},
+        data.view_of())
+    if receipt.is_none(){fail .Io}
+}
+
+fn resume_known(q:Config,root:std.os.Fd,state:std.os.Fd,h:str) ->()
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive.ArchiveGuard,
+        sess.archive_receive.PromotionControl,sess.archive_receive.PosixArchive,sess.storage.Sqlite} fails {CliError} {
+    if !sess.archive.valid_host(h){fail .Refused}
+    let current="${q.archive}/raw/$h"
+    let present:Option<bool>=try std.sys.Fs.exists(current)
+    if present==.Some(false){return}
+    let observed:Option<Vec<std.sys.DirEntry>>=try std.sys.Fs.list(current)
+    let items=observed ?? {fail .Io}
+    if items.len()>100000{fail .Refused}
+    for i in items {
+        if i.kind!=.Dir||!i.name.starts_with(".sess-stage-"){continue}
+        let id=i.name[12..]
+        if !sess.archive.valid_version(id){continue}
+        let prior:Option<bool>=try std.sys.Fs.exists("$current/${i.name}/plan.json")
+        if prior!=.Some(true){continue}
+        let resumed:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.recover_blob(root,state,h,id)
+        let r=resumed ?? {fail .Io}
+        let verified:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.reconcile_native_receipt(root,state,ledger(q),h,id)
+        if verified.is_none(){fail .Io}
+        let linked:Option<()>=try sess.archive_receive.publish_stock_view(root,state,q.archive,h,r.logical_path)
+        if linked.is_none(){fail .Io}
+    }
+}
+
+struct ImportArgs {
+    host:str="",manifest:str="",staging:str="",sender:str="",source:str="",prefix:str="",agent:str="",
+    dry:bool=false,json:bool=false,
+}
+fn parse_import(args:[str],recovery:bool)->ImportArgs fails {CliError} {
+    let o=ImportArgs{}
+    let seen:Vec<str>=[]
+    let i:u64=0
+    while i<args.len {
+        let k=args[i]
+        if seen.contains(k){fail .Args}
+        seen.push(k.clone())
+        i+=1
+        if k=="--dry-run" {o.dry=true;continue}
+        if k=="--json" {o.json=true;continue}
+        if i>=args.len||args[i].is_empty()||args[i].starts_with("--"){fail .Args}
+        let v=args[i]
+        i+=1
+        match k {
+            "--host"=>o.host=v.clone(),
+            "--manifest"=>if recovery{o.manifest=v.clone()}else{fail .Args},
+            "--staging-root"=>if recovery{o.staging=v.clone()}else{fail .Args},
+            "--sender-home"=>o.sender=v.clone(),
+            "--source-dir"=>if !recovery{o.source=v.clone()}else{fail .Args},
+            "--logical-prefix"=>if !recovery{o.prefix=v.clone()}else{fail .Args},
+            "--agent"=>if !recovery{o.agent=v.clone()}else{fail .Args},
+            _=>fail .Args,
+        }
+    }
+    if !sess.archive.valid_host(o.host){fail .Args}
+    if recovery {
+        if !o.manifest.starts_with("/")||!o.staging.starts_with("/")||!o.sender.starts_with("/"){fail .Args}
+    }else if !o.source.starts_with("/")||!sess.archive.valid_rel("${o.prefix}/x")||!sess.model.known_agent(o.agent)||
+        (!o.sender.is_empty()&&!o.sender.starts_with("/")) {fail .Args}
+    move o
+}
+fn import_data(config:Config,root:std.os.Fd,state:std.os.Fd,args:[str],recovery:bool)->()
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,sess.archive.ArchiveGuard,
+        sess.archive_receive.PosixArchive,sess.storage.Sqlite}
+    fails {CliError} {
+    let a=parse_import(args,recovery)?
+    let origin=if recovery {a.staging.clone()}else{a.source.clone()}
+    let dir:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(origin)
+    let .Some(source)=move dir else{fail .Refused}
+    defer std.os.close_quiet(move source)
+    let q=sess.archive_receive.ImportSpec{host:a.host.clone(),archive_root:config.archive.clone(),
+        ledger_path:ledger(config),source_root:move origin,dry_run:a.dry,at_ms:std.sys.Clock.wall().ns/1000000i64}
+    let legacy:Option<sess.archive_receive.LegacyInput>=if recovery {.None}else{
+        .Some(sess.archive_receive.LegacyInput{prefix:a.prefix.clone(),agent:a.agent.clone(),
+            home:if a.sender.is_empty(){.None}else{.Some(a.sender.clone())}})
+    }
+    let manifest:Option<str>=.None
+    let plan=if recovery{
+        let data:Option<std.bytes.Bytes>=try std.sys.Fs.read_regular_bounded(a.manifest,4194304)
+        let bytes=data ?? {fail .Refused}
+        let content:Option<str>=try bytes.to_str()
+        let raw=content ?? {fail .Refused}
+        let parsed:Option<Vec<sess.archive_receive.ImportFile>>=try sess.archive_receive.recovery_files(source,q,a.sender,raw)
+        manifest=.Some(raw.clone())
+        (parsed ?? {fail .Refused},0u64)
+    }else{
+        let input=legacy ?? {fail .Args}
+        let scanned:Option<(Vec<sess.archive_receive.ImportFile>,u64)>=try sess.archive_receive.legacy_files(source,q,input)
+        scanned ?? {fail .Refused}
+    }
+    if !a.dry {
+        let build:Option<()>=try sess.archive_receive.prepare_legacy_state(state)
+        if build.is_none(){fail .Io}
+    }
+    let (files,skipped)=move plan
+    let result:Option<sess.archive_receive.ImportSummary>=try sess.archive_receive.apply_import(root,state,source,q,files[..],legacy,skipped)
+    let s=result ?? {fail .Io}
+    if !a.dry&&manifest is .Some(raw){
+        let saved:Option<()>=try sess.archive_receive.save_recovery_witness(root,state,raw)
+        if saved.is_none(){fail .Io}
+    }
+    if a.json{print(std.json.encode(s))?}
+    else{
+        let mode=if s.dry_run{"dry run"}else{"import"}
+        print("$mode ${s.host}: total=${s.total} would_import=${s.would_import} imported=${s.imported} already_present=${s.already_present} collisions=${s.collisions} skipped=${s.skipped} errors=${s.errors} nas_guard_ok=${s.nas_guard_ok}")?
+        for detail in s.collision_details {
+            print("collision ${detail.logical_path} live=${detail.live_sha256} recovered=${detail.recovered_sha256} -> ${detail.physical_rel}")?
+        }
+    }
+}
+
+fn run(args:[str])->u8
+    needs {Stdin,std.os.Libc,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Process,std.sys.Clock,std.sys.Stdio,
+        sess.archive_receive.PosixArchive,sess.storage.Sqlite} fails {CliError} {
+    if args.len==1&&(args[0]=="--help"||args[0]=="-h"){
+        print("Usage: sess-archive-receive [--config FILE] check-nas-guard | receive HOST | reconcile HOST | receive-native HOST | --local-rsh HOST ... | import-recovery ... | import-legacy-dir ...")?
+        return 0u8
+    }
+    let explicit=args.len>=3&&args[0]=="--config"
+    let c=if explicit {args[1].clone()}else{"/etc/sess-archive/receiver.toml"}
+    let tail=if explicit {args[2..]}else{args}
+    if tail.len==0{fail .Args}
+    let mode=tail[0]
+    if !std.os.linux(){fail .Refused}
+    let importing=mode=="import-recovery"||mode=="import-legacy-dir"
+    if mode=="check-nas-guard"&&tail.len!=1{fail .Args}
+    if !importing&&mode!="check-nas-guard"&&(tail.len<2||!sess.archive.valid_host(tail[1])){fail .Args}
+    if !importing&&mode!="check-nas-guard"&&mode!="--local-rsh"&&tail.len!=2{fail .Args}
+    if mode=="--local-rsh"&&tail.len<4{fail .Args}
+    let ssh_original=std.sys.Env.var("SSH_ORIGINAL_COMMAND")
+    let via_ssh=std.sys.Env.var("SSH_CONNECTION").is_some()||std.sys.Env.var("SSH_CLIENT").is_some()||ssh_original.is_some()
+    if mode!="receive"&&mode!="receive-native"&&via_ssh{fail .Refused}
+    let config=configured(c,explicit)?
+    if !via_ssh {local_config_overrides(mut config)}
+    finish_config(mut config)?
+    let d:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(config.archive)
+    let .Some(root)=move d else{fail .Refused}
+    defer std.os.close_quiet(move root)
+    let pin=nas_pin(root,config)?
+    provide {sess.archive_receive.KernelMountGuard(move pin),Continue} {
+        if !sess.archive.ArchiveGuard.admit(root){fail .Refused}
+        if mode=="check-nas-guard"{return 0u8}
+        let holder:Option<std.os.Fd>=try sess.archive_receive.open_absolute_dir(config.state)
+        let .Some(state)=move holder else{fail .Refused}
+        defer std.os.close_quiet(move state)
+        if !sess.archive_receive.private_directory(state){fail .Refused}
+        if importing{
+            import_data(config,root,state,tail[1..],mode=="import-recovery")?
+            return 0u8
+        }
+        let structure:Option<()>=try sess.archive_receive.prepare_legacy_state(state)
+        if structure.is_none(){fail .Io}
+        let h=tail[1]
+        match mode {
+            "receive"|"--local-rsh"=>{
+                let original=if mode=="--local-rsh"{
+                    let requested:Option<str>=try sess.archive_receive.stock_local_original(tail[2..])
+                    requested ?? {fail .Refused}
+                } else {ssh_original ?? {fail .Refused}}
+                let intent:Option<sess.archive.TransferIntent>=try sess.archive.parse_transfer_intent(original)
+                let typed=intent ?? {fail .Refused}
+                if typed is .Sqlite{..} {stock_sqlite(config,root,state,h,typed)?}
+                else {stock_rsync(config,root,state,h,original)?}
+            },
+            "receive-native"=>{
+                let packet=read_packet()?
+                let got:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.receive_packet(root,state,h,packet.view_of())
+                let result=got ?? {fail .Refused}
+                let checked:Option<sess.archive_receive.PromotionReceipt>=try sess.archive_receive.reconcile_native_receipt(root,state,ledger(config),h,result.tx)
+                if checked.is_none(){fail .Io}
+                let linked:Option<()>=try sess.archive_receive.publish_stock_view(root,state,config.archive,h,result.logical_path)
+                if linked.is_none(){fail .Io}
+                print(std.json.encode(result))?
+            },
+            "reconcile"=>{
+                resume_known(config,root,state,h)?
+                let report:Option<u64>=try sess.archive_receive.reindex_archive(root,state,sess.archive_receive.ReindexSpec{
+                    host:h.clone(),archive_path:config.archive.clone(),state_path:config.state.clone(),
+                    ledger_path:ledger(config),at_ms:std.sys.Clock.wall().ns/1000000i64})
+                let count=report ?? {fail .Io}
+                print("reconciled $count archive entries")?
+            },
+            _=>fail .Args,
+        }
+        0u8
+    }
+}
+pub fn main()->u8 {
+    provide {std.sys.SystemEnv,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Random.Live,std.os.Libc,sess.archive_receive.PosixArchive,sess.storage.Sqlite,Stdin} {
+        try{run(std.os.args())?}catch{
+            CliError.Args|CliError.Refused|CliError.Config=>{
+                let _=diagnostic("sess-archive-receive: rejected configuration, authority or command")
+                126u8
+            },
+            CliError.Transport|CliError.Io=>diagnostic("sess-archive-receive: transfer or archive unavailable"),
+        }
+    }
+}
+
+test "legacy receiver config accepts the six stock TOML string keys without shell evaluation" {
+    provide {std.sys.SystemFs,std.os.Libc} {
+        let tmp=std.r#test.TempDir.new_in("/tmp","sess-stock-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config=tmp.join("receiver.toml")?
+        std.sys.write_text(config,"nas_mount = '/fixture mount' # stable\nstate_dir = \"/fixture-state\"\nexpected_source = 'fake:/export'\nexpected_fstype = \"nfs4\"\nexpected_marker = \"fixture\"\n")?
+        let actual=configured(config,true)?
+        assert actual.mount=="/fixture mount" && actual.archive==""
+        assert actual.state=="/fixture-state"&&actual.marker=="fixture"&&actual.fstype=="nfs4"
+        std.sys.write_text(config,"nas_mount = '/valid'\nnas_mount = '/duplicate'")?
+        assert (try configured(config,true)) is .Err(.Config)
+    }
+}
+
+
+test "receiver requires explicit mount identity and state before archive access" {
+    let blank=default_config()
+    assert (try finish_config(mut blank)) is .Err(.Config)
+    let partial=Config{mount:"/fixture",archive:"",state:"/fixture-state",source:"fake:/export",fstype:"nfs4",marker:""}
+    assert (try finish_config(mut partial)) is .Err(.Config)
+    let complete=Config{mount:"/fixture",archive:"",state:"/fixture-state",source:"fake:/export",fstype:"nfs4",marker:"fixture"}
+    finish_config(mut complete)?
+    assert complete.archive=="/fixture/sess-archive"
+}

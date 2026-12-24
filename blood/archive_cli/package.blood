@@ -1,0 +1,8 @@
+Package {
+    name:"sess.archive_cli"
+    caps:[.Fs,.Random,.Clock,.Env,.Stdio,.Process]
+    ffi:.Some{value:Ffi{symbols:["poll","read"]}}
+    deps:[Dep{name:"sess.archive",allow_ffi:true},Dep{name:"sess.archive_receive",caps:[.Fs,.Random,.Clock,.Process],allow_ffi:true},
+        Dep{name:"sess.storage",allow_ffi:true},Dep{name:"sess.model"}]
+    entry:"sess.archive_cli.main"
+}

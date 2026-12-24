@@ -1,0 +1,114 @@
+namespace sess.storage
+
+@derive(std.Json)
+pub struct GroupLink {pub agent:str,pub external_id:str}
+@derive(std.Json)
+pub struct LinkedContext {
+    pub conversation_id:i64,pub thread_id:str,pub matched_external_id:Option<str>,
+    pub provider_links:Vec<GroupLink>,
+}
+pub struct GroupedPage {pub result:Results,pub context:Map<i64,LinkedContext>}
+pub fn maybe_groupable(db:Db,host:Option<str>,agent:Option<str>)->bool needs {Sqlite} fails {DbError} {
+    if agent is .Some(a) {if a!="s2code" {return false}}
+    let st=prepare(db,"SELECT 1 FROM conversations WHERE agent='s2code' AND (?1 IS NULL OR host=?1) LIMIT 1")?
+    defer finalize(move st)
+    bind_opt(st,1,host)?
+    let rc=Sqlite.step(st.raw)
+    if rc==100 {return true}
+    if rc!=101 {fail .Read}
+    false
+}
+fn grouped_owner(st:Stmt,hit:sess.model.SearchHit,f:Filter)->Option<(i64,str,str,Option<str>)> needs {Sqlite} fails {DbError} {
+    if Sqlite.reset(st.raw)!=0 || Sqlite.clear(st.raw)!=0 {fail .Read}
+    num(st,1,hit.id)?;bind_opt(st,2,f.workspace)?;num(st,3,f.since)?;num(st,4,f.until)?
+    let rc=Sqlite.step(st.raw)
+    if rc==101 {return .None}
+    if rc!=100 {fail .Read}
+    let id=Sqlite.read_int(st.raw,0);let ext=text(st,1)?;let title=text(st,2)?
+    let subject:Option<str>=if hit.agent=="s2code" {.None} else {.Some(text(st,3)?)}
+    let next=Sqlite.step(st.raw)
+    if next==100 {return .None}
+    if next!=101 {fail .Read}
+    .Some((id,ext,title,subject))
+}
+fn secure_links(st:Stmt,owner:i64,h:str,f:Filter)->Vec<GroupLink> needs {Sqlite} fails {DbError} {
+    if Sqlite.reset(st.raw)!=0 || Sqlite.clear(st.raw)!=0 {fail .Read}
+    num(st,1,owner)?;bind(st,2,h)?;bind_opt(st,3,f.workspace)?;num(st,4,f.since)?;num(st,5,f.until)?
+    let out=Vec.new<GroupLink>()
+    loop {
+        let rc=Sqlite.step(st.raw)
+        if rc==101 {break}
+        if rc!=100 || out.len()>=512 {fail .Read}
+        out.push(GroupLink{agent:text(st,0)?,external_id:text(st,1)?})
+    }
+    out
+}
+/// Retain the highest-ranked matching representative, but bind grouped
+/// metadata to a uniquely claiming S2 owner on the *same* host and also in
+/// the requested workspace/time scope. An ambiguous link never collapses.
+pub fn grouped_page(db:Db,r:Results,f:Filter)->GroupedPage needs {Sqlite} fails {DbError} {
+    if f.limit<1 || f.limit>1000 || f.offset<0 || f.offset>10000000 {fail .Query}
+    if f.offset+f.limit>1000 {fail .Query}
+    let owner=prepare(db,"SELECT o.id,o.source,coalesce(o.title,''),h.source FROM conversations h JOIN conversations o ON o.host=h.host AND o.agent='s2code' AND (o.id=h.id OR (h.agent!='s2code' AND EXISTS(SELECT 1 FROM provider_links l WHERE l.conversation=o.id AND l.provider=h.agent AND l.source_id=h.source) AND NOT EXISTS(SELECT 1 FROM provider_links l JOIN conversations rival ON rival.id=l.conversation WHERE rival.agent='s2code' AND rival.host=h.host AND rival.id!=o.id AND l.provider=h.agent AND l.source_id=h.source))) WHERE h.id=?1 AND ${workspace_sql("o.workspace","?2",false)} AND o.started BETWEEN ?3 AND ?4 ORDER BY o.id LIMIT 2")?
+    defer finalize(move owner)
+    let link=prepare(db,"SELECT p.provider,p.source_id FROM provider_links p WHERE p.conversation=?1 AND p.provider!='s2code' AND EXISTS(SELECT 1 FROM conversations v WHERE v.host=?2 AND v.agent=p.provider AND v.source=p.source_id AND ${workspace_sql("v.workspace","?3",false)} AND v.started BETWEEN ?4 AND ?5) AND NOT EXISTS(SELECT 1 FROM provider_links q JOIN conversations v ON v.id=q.conversation WHERE v.id!=?1 AND v.host=?2 AND v.agent='s2code' AND q.provider=p.provider AND q.source_id=p.source_id) ORDER BY p.provider,p.source_id")?
+    defer finalize(move link)
+    let seen=Map.new<i64,bool>()
+    let context=Map.new<i64,LinkedContext>()
+    let rows=Vec.new<sess.model.SearchHit>()
+    let accepted:i64=0
+    for h in r.hits {
+        let title=h.title.clone()
+        let candidate=grouped_owner(owner,h,f)?
+        if candidate is .Some(q) {
+            let (id,ext,t,provider)=q
+            let duplicate:Option<bool>=try seen.get(id)
+            if duplicate.is_some() {continue}
+            seen.insert(id,true)
+            if provider.is_some() && !t.is_empty() {title=t.clone()}
+            if accepted>=f.offset && rows.len()<f.limit.to_u64() {
+                context.insert(h.id,LinkedContext{conversation_id:id,thread_id:ext.clone(),
+                    matched_external_id:provider.clone(),provider_links:secure_links(link,id,h.host,f)?})
+            }
+        }
+        if accepted>=f.offset && rows.len()<f.limit.to_u64() {
+            rows.push(sess.model.SearchHit{id:h.id,agent:h.agent.clone(),title,workspace:h.workspace.clone(),host:h.host.clone(),
+                source:h.source.clone(),started:h.started,match_count:h.match_count,snippet:h.snippet.clone()})
+        }
+        accepted+=1
+        if rows.len()==f.limit.to_u64() {break}
+    }
+    if rows.len()<f.limit.to_u64() && r.total>r.hits.len().to_i64() {fail .Query}
+    GroupedPage{result:Results{hits:move rows,total:r.total},context:move context}
+}
+
+test "Native grouping collapses one verified same-host S2 owner but refuses rival or out-of-scope claims" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let p=fixture("theta match")
+        let found=upsert(db,"host","pr",p)?
+        let o=fixture("theta match")
+        o.source_id="thread-a";o.agent="s2code";o.title=.Some("owner title")
+        o.started_at=10;o.ended_at=20
+        let own=upsert(db,"host","sr",o)?
+        put_details(db,own.id,Details{parent:.None,logical:.None,usage:[],links:[ProviderLink{agent:p.agent.clone(),source_id:p.source_id.clone()}]})?
+        let filter=Filter{query:"theta",host:.Some("host"),agent:.None,workspace:.None,since:0,until:100,offset:0,limit:10,relevance:false}
+        let raw=query_ranked(db,filter,.Oldest,0i64)?
+        let page=grouped_page(db,raw,filter)?
+        assert page.result.total==2 && page.result.hits.len()==1 && page.result.hits[0].id==found.id
+        let ctx:Option<LinkedContext>=try page.context.get(found.id)
+        let .Some(linked)=ctx else {assert false;return}
+        assert linked.conversation_id==own.id && linked.provider_links.len()==1
+        let narrow=Filter{query:"theta",host:.Some("host"),agent:.None,workspace:.None,since:0,until:5,offset:0,limit:10,relevance:false}
+        let scoped=grouped_page(db,query_ranked(db,narrow,.Oldest,0i64)?,narrow)?
+        let hidden:Option<LinkedContext>=try scoped.context.get(found.id)
+        assert hidden.is_none()
+        o.source_id="thread-rival";o.title=.Some("rival title")
+        let rival=upsert(db,"host","rival",o)?
+        put_details(db,rival.id,Details{parent:.None,logical:.None,usage:[],links:[ProviderLink{agent:p.agent.clone(),source_id:p.source_id.clone()}]})?
+        let ambiguous=grouped_page(db,query_ranked(db,filter,.Oldest,0i64)?,filter)?
+        let uncertain:Option<LinkedContext>=try ambiguous.context.get(found.id)
+        assert uncertain.is_none() && ambiguous.result.hits.len()==3
+    }
+}

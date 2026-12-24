@@ -1,0 +1,153 @@
+namespace sess.storage
+
+test "native stock tokenizer tracks positions across rejected long runs and preserves query literals" {
+    let tokens=tantivy_tokens("ÄRGER Café Ελληνικά 界字 __ABC 0123456789012345678901234567890123456789 end")
+    assert tokens.len()==6
+    assert tokens[0].token=="ärger"&&tokens[1].token=="café"&&tokens[2].token=="ελληνικά"&&tokens[3].token=="界字"&&tokens[4].token=="abc"
+    assert tokens[5].token=="end"&&tokens[5].position==6
+    let q=tantivy_query_terms("ABC\tT_foo  t___bar  fish::pond")?
+    assert q.len()==4&&q[0].literal=="ABC"&&q[1].phrase[0]=="t"&&q[2].phrase[1]=="bar"&&q[3].phrase.len()==0
+    assert norm_len(41)==40.0f32&&norm_len(42)==42.0f32
+}
+
+test "native stock lexical build ranks title and body together and rejects stale index" {
+    provide {Sqlite} {
+        let db=db_open(":memory:")?
+        defer db_close(move db)
+        let c=fixture("alpha alpha plus")
+        c.title=.Some("different")
+        let a=upsert(db,"host","one",c)?
+        let b=fixture("alpha")
+        b.source_id="second";b.title=.Some("alpha");b.started_at=1;b.ended_at=9
+        let winner=upsert(db,"host","two",b)?
+        let f=Filter{query:"alpha",host:.None,agent:.None,workspace:.None,since:std.i64.MIN,until:std.i64.MAX,offset:0,limit:1,relevance:true}
+        let answer=query_stock_lexical(db,f,.Relevance,8)?
+        assert answer.total_hits==2&&answer.hits[0].conversation_id==winner.id
+        let default=query_ranked(db,f,.Relevance,8)?
+        assert default.total==2&&default.hits[0].id==winner.id
+        let replace=fixture("different")
+        let changed=upsert(db,"host","new",replace)?
+        assert changed.id==a.id
+        let revised=query_ranked(db,f,.Relevance,8)?
+        assert revised.total==1&&revised.hits[0].id==winner.id
+        exec(db,"UPDATE messages SET content='changed' WHERE conversation=${a.id}")?
+        assert (try {let _=query_stock_lexical(db,f,.Relevance,8)?;false} catch {DbError.Version=>true,_=>false})
+    }
+}
+
+test "bounded top-k heap is exactly prefix-equivalent to full ranking including ties and late winners" {
+    for mode in 0..3 {
+        let dates=mode!=0
+        let oldest=mode==2
+        for limit in [0u64,1u64,5u64,24u64,1024u64] {
+            let heap=Vec.new<ScoreRow>()
+            let oracle=Vec.new<ScoreRow>()
+            for i in 1i64..1000i64 {
+                let row=ScoreRow{id:i,time:(17*i)%33,score:((89*i)%45).to_f32()}
+                oracle.push(row)
+                rank_offer(mut heap,row,limit,dates,oldest)
+            }
+            oracle.sort_by(|x,y|score_order(x,y,dates,oldest))
+            heap.sort_by(|x,y|score_order(x,y,dates,oldest))
+            assert heap.len()==std.num.min(limit,oracle.len())
+            for at in 0..heap.len() {
+                assert heap[at].id==oracle[at].id
+            }
+        }
+    }
+}
+
+test "fresh lean native indexes do not duplicate old FTS and earlier detached indexes retain fallback" {
+    provide {Sqlite} {
+        let lean=db_open(":memory:")?
+        defer db_close(move lean)
+        {
+            let version=prepare(lean,"PRAGMA user_version")?
+            defer finalize(move version)
+            assert Sqlite.step(version.raw)==100&&Sqlite.read_int(version.raw,0)==3
+            let tables=prepare(lean,"SELECT count(*) FROM sqlite_schema WHERE name IN ('search_rows','search_titles')")?
+            defer finalize(move tables)
+            assert Sqlite.step(tables.raw)==100&&Sqlite.read_int(tables.raw,0)==0
+        }
+        let _=upsert(lean,"host","legacy-test",fixture("inventory verifier"))?
+        let f=Filter{query:"inventory",host:.None,agent:.None,workspace:.None,since:0,until:500,offset:0,limit:1,relevance:true}
+        assert query_ranked(lean,f,.Relevance,8)?.total==1
+        assert (try{initialize_packed_empty(lean)?;false}catch{DbError.Shape=>true,_=>false})
+        // Manufacture an older detached fixture: it predates postings but
+        // retains its original FTS5 body fallback.
+        exec(lean,"DROP TRIGGER stock_lex_ci;DROP TRIGGER stock_lex_cu;DROP TRIGGER stock_lex_cd;DROP TRIGGER stock_lex_mi;DROP TRIGGER stock_lex_mu;DROP TRIGGER stock_lex_md;DROP TABLE stock_lexical_meta;DROP TABLE stock_lexical_docs;DROP TABLE stock_lexical_terms;PRAGMA user_version=2;CREATE VIRTUAL TABLE search_rows USING fts5(content,content='messages',content_rowid='id',tokenize='unicode61 remove_diacritics 2');INSERT INTO search_rows(search_rows) VALUES('rebuild');")?
+        assert query_ranked(lean,f,.Relevance,8)?.total==1
+    }
+}
+
+test "packed lexical positions keep repeated phrase candidates and exact omitted-token gaps" {
+    provide {Sqlite} {
+        let d=db_open(":memory:")?
+        defer db_close(move d)
+        initialize_packed_empty(d)?
+        let stock=fixture("sam join sam join")
+        let one=upsert(d,"host","one",stock)?
+        let exclusion=fixture("sam 0123456789012345678901234567890123456789 join")
+        exclusion.source_id="two"
+        let _=upsert(d,"host","two",exclusion)?
+        let filter=Filter{query:"sam_join",host:.None,agent:.None,workspace:.None,since:0,until:50,offset:0,limit:20,relevance:true}
+        let r=query_stock_lexical(d,filter,.Relevance,0)?
+        assert r.total_hits==1&&r.hits[0].conversation_id==one.id
+        let n=prepare(d,"SELECT freq,length(positions) FROM stock_lexical_packed WHERE term='sam' AND doc=?1 AND field=1")?
+        defer finalize(move n)
+        num(n,1,one.id)?
+        assert Sqlite.step(n.raw)==100&&Sqlite.read_int(n.raw,0)==2&&Sqlite.read_int(n.raw,1)==8
+    }
+}
+
+test "earlier v3 positional index stays readable and writable without packed migration" {
+    provide {Sqlite} {
+        let d=db_open(":memory:")?
+        defer db_close(move d)
+        initialize_packed_empty(d)?
+        let rev=upsert(d,"host","prior",fixture("anchor alpha"))?
+        // Simulate a read/write database made before packed postings existed.
+        exec(d,"DROP TABLE stock_lexical_packed;PRAGMA user_version=3; CREATE TABLE stock_lexical_terms(term TEXT NOT NULL,field INTEGER NOT NULL,doc INTEGER NOT NULL,pos INTEGER NOT NULL,PRIMARY KEY(term,field,doc,pos)) WITHOUT ROWID; UPDATE stock_lexical_meta SET revision=1; INSERT INTO stock_lexical_terms VALUES('fixture',0,${rev.id},0),('user',1,${rev.id},0),('anchor',1,${rev.id},1),('alpha',1,${rev.id},2)")?
+        let old=Filter{query:"anchor_alpha",host:.None,agent:.None,workspace:.None,since:0,until:50,offset:0,limit:20,relevance:true}
+        assert query_stock_lexical(d,old,.Relevance,0)?.total_hits==1
+        let c=fixture("updated text")
+        let edit=upsert(d,"host","changed",c)?
+        assert edit.id==rev.id&&query_stock_lexical(d,old,.Relevance,0)?.total_hits==0
+        let latest=Filter{query:"updated_text",host:.None,agent:.None,workspace:.None,since:0,until:50,offset:0,limit:20,relevance:true}
+        assert query_stock_lexical(d,latest,.Relevance,0)?.total_hits==1
+        assert rebuild_stock_lexical(d)?==1&&query_stock_lexical(d,latest,.Relevance,0)?.total_hits==1
+    }
+}
+
+
+test "ordered phrase merge preserves overlapping repeats, gaps, doc boundaries and exact v3/v4 ranking" {
+    provide {Sqlite} {
+        let lean=db_open(":memory:")?
+        defer db_close(move lean)
+        let packed=db_open(":memory:")?
+        defer db_close(move packed)
+        initialize_packed_empty(packed)?
+        let cases=["alpha alpha alpha beta","alpha 0123456789012345678901234567890123456789 alpha beta",
+            "alpha","beta alpha alpha","alpha beta alpha beta","alpha beta"]
+        for i in 0u64..cases.len {
+            let c=fixture(cases[i])
+            c.source_id="fixture-$i";c.title=.Some("synthetic title")
+            // Separate host scope exercises ranking after phrase matching.
+            let host=if i==5 {"other"}else{"host"}
+            let a=upsert(lean,host,"source-$i",c)?
+            let b=upsert(packed,host,"source-$i",c)?
+            assert a.id==b.id
+        }
+        let queries=["alpha_alpha","alpha_alpha_alpha","alpha_beta","alpha_beta_alpha","missing_alpha"]
+        let expected=[2i64,1i64,4i64,1i64,0i64]
+        for i in 0u64..queries.len {
+            let f=Filter{query:queries[i].clone(),host:.None,agent:.None,workspace:.None,since:0,until:50,offset:0,limit:20,relevance:true}
+            let a=query_stock_lexical(lean,f,.Relevance,0)?
+            let b=query_stock_lexical(packed,f,.Relevance,0)?
+            assert a.total_hits==expected[i]
+            assert std.json.encode(a)==std.json.encode(b)
+            f.limit=1;f.offset=1;f.host=.Some("host")
+            assert std.json.encode(query_stock_lexical(lean,f,.Oldest,0)?)==std.json.encode(query_stock_lexical(packed,f,.Oldest,0)?)
+        }
+    }
+}

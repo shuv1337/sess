@@ -1,0 +1,69 @@
+namespace sess.storage
+
+pub struct MigrationFileReceipt {
+    pub logical_path:str,
+    pub sha256:str,
+    pub blake3:str,
+    pub kind:str,
+}
+
+fn lower_digest(d:str)->bool {
+    if d.len()!=64 {return false}
+    for i in 0..d.len() {
+        let c=d.byte(i)
+        if !((c>='0' && c<='9') || (c>='a' && c<='f')) {return false}
+    }
+    true
+}
+fn relative_receipt(path:str)->bool {
+    if path.is_empty() || path.len()>4096 || (!path.starts_with("home/")&&!path.starts_with("ext/")) {return false}
+    for part in path.split("/") {
+        if part.is_empty() || part=="." || part==".." {return false}
+        for i in 0..part.len() {
+            let c=part.byte(i)
+            if c<32u8 || c==92u8 || c==127u8 {return false}
+        }
+    }
+    true
+}
+fn receipt_table(db:Db)->bool needs {Sqlite} fails {DbError} {
+    migration_scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='migration_source_receipts'")?==1
+}
+
+/// Store a complete source set acquired by the *actual parser invocation*
+/// for the exact indexed fingerprint. Accepts only archive-relative names.
+/// Do not attach inventory-only claims to a conversation.
+pub fn record_migration_receipts(db:Db,host:str,agent:str,source:str,fingerprint:str,files:[MigrationFileReceipt])
+    needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    record_migration_receipts_inner(db,host,agent,source,fingerprint,files)?
+    exec(db,"COMMIT")?
+}
+fn record_migration_receipts_inner(db:Db,host:str,agent:str,source:str,fingerprint:str,files:[MigrationFileReceipt])
+    needs {Sqlite} fails {DbError} {
+    if files.len==0 || files.len>4096 || fingerprint.is_empty() || !sess.model.valid_host(host) || !sess.model.known_agent(agent) || source.is_empty() {fail .Shape}
+    let seen=Map.new<str,bool>()
+    for r in files {
+        if !relative_receipt(r.logical_path)||!lower_digest(r.sha256)||!lower_digest(r.blake3)||(r.kind!="file"&&r.kind!="sqlite") {fail .Shape}
+        let known:Option<bool>=try seen.get(r.logical_path)
+        if known.is_some() {fail .Shape}
+        seen.insert(r.logical_path.clone(),true)
+    }
+    let row=prepare(db,"SELECT id FROM conversations WHERE host=?1 AND agent=?2 AND source=?3 AND fingerprint=?4")?
+    defer finalize(move row)
+    bind(row,1,host)?;bind(row,2,agent)?;bind(row,3,source)?;bind(row,4,fingerprint)?
+    if !next(row)? {fail .Shape}
+    let id=Sqlite.read_int(row.raw,0)
+    if next(row)? {fail .Shape}
+    exec(db,"CREATE TABLE IF NOT EXISTS migration_source_receipts(conversation INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,fingerprint TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT NOT NULL,blake3 TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN('file','sqlite')),PRIMARY KEY(conversation,path)) WITHOUT ROWID")?
+    let erase=prepare(db,"DELETE FROM migration_source_receipts WHERE conversation=?1")?
+    defer finalize(move erase)
+    num(erase,1,id)?;done(erase)?
+    let add=prepare(db,"INSERT INTO migration_source_receipts VALUES(?1,?2,?3,?4,?5,?6)")?
+    defer finalize(move add)
+    for r in files {
+        num(add,1,id)?;bind(add,2,fingerprint)?;bind(add,3,r.logical_path)?;bind(add,4,r.sha256)?;bind(add,5,r.blake3)?;bind(add,6,r.kind)?;done(add)?
+        if Sqlite.reset(add.raw)!=0 || Sqlite.clear(add.raw)!=0 {fail .Write}
+    }
+}

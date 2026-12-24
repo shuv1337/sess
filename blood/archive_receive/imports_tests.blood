@@ -1,0 +1,98 @@
+namespace sess.archive_receive
+
+test "native recovery dry run and repeat never replace newer live bytes" {
+    provide {std.sys.SystemFs,std.sys.Random.Live,std.os.Libc,PosixArchive,sess.storage.Sqlite} {
+        let tmp=std.r#test.TempDir.new_in("/tmp","sess-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=tmp.join("raw-root")?
+        let state=tmp.join("state-root")?
+        let stage=tmp.join("stage")?
+        std.sys.Fs.make_dir_all("${raw}/raw/one/home")?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("${raw}/.archive-marker","lab")?
+        std.sys.write_text("${raw}/raw/one/home/session.jsonl","newer")?
+        std.sys.write_text("${stage}/old.jsonl","older")?
+        let r=std.os.open(raw,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move r)
+        let a=std.os.open(state,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move a)
+        let s=std.os.open(stage,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move s)
+        let st=r.fstat()?
+        let mark=std.enc.hex_32(std.crypto.sha256(b"lab"))
+        let sha=std.enc.hex_32(std.crypto.sha256(b"older"))
+        let line=std.json.encode(RecoveryRow{host:"one",source:"borg:snap-1",path:"/sender/session.jsonl",
+            staged:"${stage}/old.jsonl",size:5u64,mtime:"ignored",sha256:sha.clone()})
+        let spec=ImportSpec{host:"one",archive_root:raw.clone(),ledger_path:"${state}/state/ledger.db",source_root:stage.clone(),dry_run:true,at_ms:10i64}
+        provide {PinnedArchive(std.sys.stat_dev(st),std.sys.stat_ino(st),mark)} {
+            let plan=recovery_files(s,spec,"/sender",line)?
+            let found=apply_import(r,a,s,spec,plan[..],.None,0)?
+            assert found.collisions==1&&found.imported==0
+            assert !std.sys.Fs.exists("${state}/locks")?
+            let older="${raw}/raw/one/versions/recovered-snap-1/home/session.jsonl"
+            assert !std.sys.Fs.exists(older)?
+            prepare_legacy_state(a)?
+            spec.dry_run=false
+            let applied=apply_import(r,a,s,spec,plan[..],.None,0)?
+            assert applied.collisions==1&&applied.imported==0
+            let again=apply_import(r,a,s,spec,plan[..],.None,0)?
+            assert again.collisions==0&&again.already_present==1
+            assert std.sys.Fs.read_text(older)?=="older"
+            assert std.sys.Fs.read_text("${raw}/raw/one/home/session.jsonl")?=="newer"
+            save_recovery_witness(r,a,line)?
+            assert std.sys.Fs.read_text("${state}/state/recovery.jsonl")?==line
+            assert std.sys.Fs.read_text("${state}/state/recovery.jsonl.sha256")?.ends_with("  recovery.jsonl\n")
+            std.sys.write_text("${stage}/old.jsonl","wrong")?
+            assert (try recovery_files(s,spec,"/sender",line)) is .Err(.Conflict)
+            assert (try apply_import(r,a,s,spec,plan[..],.None,0)) is .Err(.Conflict)
+        }
+    }
+}
+
+test "native legacy import filters credential hints and reindexes existing stock versions" {
+    provide {std.sys.SystemFs,std.sys.Random.Live,std.os.Libc,PosixArchive,sess.storage.Sqlite} {
+        let tmp=std.r#test.TempDir.new_in("/tmp","sess-legacy-reindex")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=tmp.join("raw-root")?
+        let state=tmp.join("state-root")?
+        let stage=tmp.join("stage")?
+        std.sys.Fs.make_dir_all("${raw}/raw/one/versions/20260505T000000Z/home")?
+        std.sys.Fs.make_dir_all("${raw}/raw/one/home")?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("${raw}/.archive-marker","lab")?
+        std.sys.write_text("${raw}/raw/one/versions/20260505T000000Z/home/preexisting.jsonl","old-stock")?
+        std.sys.write_text("${raw}/raw/one/home/preexisting.jsonl","new-stock")?
+        std.sys.write_text("${stage}/session.JSONL","transcript")?
+        std.sys.write_text("${stage}/OAuth-token.jsonl","excluded")?
+        std.sys.write_text("${stage}/notes.txt","excluded")?
+        let r=std.os.open(raw,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move r)
+        let a=std.os.open(state,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move a)
+        let s=std.os.open(stage,std.os.O_RDONLY|std.os.o_nofollow(),0u32)?
+        defer std.os.close_quiet(move s)
+        let meta=r.fstat()?
+        let mark=std.enc.hex_32(std.crypto.sha256(b"lab"))
+        let path="${state}/state/ledger.db"
+        let spec=ImportSpec{host:"one",archive_root:raw.clone(),ledger_path:path.clone(),source_root:stage.clone(),dry_run:false,at_ms:10i64}
+        let legacy=LegacyInput{prefix:"home/.legacy",agent:"codex",home:.Some("/sender")}
+        provide {PinnedArchive(std.sys.stat_dev(meta),std.sys.stat_ino(meta),mark)} {
+            prepare_legacy_state(a)?
+            let (plan,skipped)=legacy_files(s,spec,legacy)?
+            assert plan.len()==1&&skipped==2
+            let imported=apply_import(r,a,s,spec,plan[..],.Some(legacy),skipped)?
+            assert imported.imported==1
+            assert std.sys.Fs.read_text("${state}/view/one/home/.legacy/session.JSONL")?=="transcript"
+            assert std.sys.Fs.read_text("${state}/view/one/.sess-meta/roots.json")?.contains("/sender/.legacy")
+            let q=ReindexSpec{host:"one",archive_path:raw.clone(),state_path:state.clone(),ledger_path:path.clone(),at_ms:11i64}
+            assert reindex_archive(r,a,q)?==3
+            assert reindex_archive(r,a,q)?==3
+            assert std.sys.Fs.read_text("${state}/view/one/home/preexisting.jsonl")?=="new-stock"
+            let sha=std.enc.hex_32(std.crypto.sha256(b"old-stock"))
+            let found=sess.storage.archived_fingerprints(path,sess.storage.LedgerQuery{host:"one",logical_path:"home/preexisting.jsonl",sha256:sha})?
+            assert found.len()==1&&found[0].raw_class=="raw_versioned"
+        }
+    }
+}

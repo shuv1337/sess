@@ -1,0 +1,84 @@
+namespace sess.storage
+
+/// Native corpus with a strict write-disabled connection. Do not run init,
+/// schema migrations, or create a new file when serving a recall request.
+pub fn recall_open(path:str)->Db needs {Sqlite} fails {DbError} {
+    if path.is_empty()||path.len()>4096{fail .Shape}
+    for c in std.bytes.of_str(path).view_of(){if c==0u8{fail .Shape}}
+    let handle:[u64;1]=[0u64]
+    let rc=Sqlite.open(bytes_0(path),mut handle,0x01010001,0)
+    if rc!=0||handle[0]==0 {
+        if handle[0]!=0{let _=Sqlite.close(handle[0])}
+        fail .Open
+    }
+    let db=Db{raw:handle[0]}
+    errdefer db_close(move db)
+    exec(db,"PRAGMA query_only=ON; PRAGMA busy_timeout=2000; PRAGMA trusted_schema=OFF;")?
+    let app=prepare(db,"PRAGMA application_id")?
+    defer finalize(move app)
+    let ver=prepare(db,"PRAGMA user_version")?
+    defer finalize(move ver)
+    if Sqlite.step(app.raw)!=100||Sqlite.read_int(app.raw,0)!=1936028482||
+       Sqlite.step(ver.raw)!=100||!(Sqlite.read_int(ver.raw,0)==1 || Sqlite.read_int(ver.raw,0)==2 || Sqlite.read_int(ver.raw,0)==3 || Sqlite.read_int(ver.raw,0)==4){fail .Version}
+    move db
+}
+
+pub struct RecallMessage {pub index:i64,pub role:str,pub timestamp:i64,pub content:str}
+pub struct RecallPage {
+    pub host:str,pub agent:str,pub title:str,pub workspace:str,pub started:i64,pub total:i64,
+    pub messages:Vec<RecallMessage>,pub payload_clipped:bool,
+}
+
+pub fn recall_page(db:Db,id:i64,workspace:Option<str>,offset:i64,limit:i64,max_chars:u64)
+    ->Option<RecallPage> needs {Sqlite} fails {DbError} {
+    recall_page_for_host(db,id,.None,workspace,offset,limit,max_chars)?
+}
+
+pub fn recall_page_for_host(db:Db,id:i64,host_filter:Option<str>,workspace:Option<str>,offset:i64,limit:i64,max_chars:u64)
+    ->Option<RecallPage> needs {Sqlite} fails {DbError} {
+    if id<=0||offset<0||offset>1000000||limit<1||limit>50||max_chars<1||max_chars>500000{fail .Shape}
+    let segment=prepare(db,"SELECT host,agent,coalesce(title,''),coalesce(workspace,''),started,(SELECT count(*) FROM messages WHERE conversation=c.id) FROM conversations c WHERE id=?1 AND ${workspace_sql("workspace","?2",false)} AND (?3 IS NULL OR host=?3)")?
+    defer finalize(move segment)
+    num(segment,1,id)?;bind_opt(segment,2,workspace)?;bind_opt(segment,3,host_filter)?
+    let record=Sqlite.step(segment.raw)
+    if record==101{return .None} else if record!=100{fail .Read}
+    let host=text(segment,0)?
+    let agent=text(segment,1)?
+    let title=text(segment,2)?
+    let root=text(segment,3)?
+    let started=Sqlite.read_int(segment.raw,4)
+    let total=Sqlite.read_int(segment.raw,5)
+    let query=prepare(db,"SELECT seq,role,timestamp,substr(content,1,?4),length(content) FROM messages WHERE conversation=?1 AND seq>=?2 ORDER BY seq LIMIT ?3")?
+    defer finalize(move query)
+    num(query,1,id)?;num(query,2,offset)?;num(query,3,limit)?
+    // Cap each SQLite column to fit the C ownership and UTF-8 text bound.
+    num(query,4,std.num.min(max_chars+1,200000u64).to_i64())?
+    let remain=max_chars
+    let output:Vec<RecallMessage>=[]
+    let clipped=false
+    loop {
+        let rc=Sqlite.step(query.raw)
+        if rc==101{break} else if rc!=100{fail .Read}
+        if remain==0{clipped=true;break}
+        let content=text(query,3)?
+        let count=Sqlite.read_int(query.raw,4)
+        if count<0{fail .Read}
+        let point:u64=0
+        let end:u64=0
+        let octets=std.bytes.of_str(content)
+        for v in octets.view_of() {
+            if (v&192u8)!=128u8 {
+                if point==remain{break}
+                point+=1
+            }
+            end+=1
+        }
+        remain-=point
+        if point<count.to_u64(){clipped=true}
+        output.push(RecallMessage{index:Sqlite.read_int(query.raw,0),role:text(query,1)?,
+            timestamp:Sqlite.read_int(query.raw,2),content:content[..end].clone()})
+        if clipped{break}
+    }
+    .Some(RecallPage {host:move host,agent:move agent,title:move title,workspace:move root,started,total,
+        messages:move output,payload_clipped:clipped})
+}

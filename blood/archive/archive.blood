@@ -1,0 +1,197 @@
+namespace sess.archive
+
+@derive(Copy,Eq)
+pub enum ArchiveError { Invalid, Guard, Missing, Changed, TooLarge, Io }
+@derive(Copy,Eq)
+pub enum StorageClass { Live, Version }
+
+pub fn valid_host(h:str)->bool {
+    if h.len()==0 || h.len()>63 {return false}
+    let i:u64=0
+    for c in std.bytes.of_str(h).view_of() {
+        if !((c>=97u8&&c<=122u8)||(c>=48u8&&c<=57u8)||(i>0&&(c==45u8||c==95u8))) {return false}
+        i+=1
+    }
+    true
+}
+fn component_ok(p:str)->bool {
+    if p.len()==0 || p.len()>255 || p=="." || p==".." {return false}
+    for b in std.bytes.of_str(p).view_of() {
+        if b<32u8 || b==127u8 || b==92u8 || b==47u8 {return false}
+    }
+    true
+}
+fn identifier(p:str,dots:bool)->bool {
+    if p.len()==0 || p.len()>128 || p.starts_with(".") {return false}
+    for b in std.bytes.of_str(p).view_of() {
+        let good=(b>=48u8&&b<=57u8)||(b>=65u8&&b<=90u8)||(b>=97u8&&b<=122u8)||
+            b==45u8||b==95u8||(dots&&b==46u8)
+        if !good {return false}
+    }
+    true
+}
+pub fn valid_version(p:str)->bool {identifier(p,false)}
+pub fn valid_archive_id(p:str)->bool {identifier(p,true)}
+pub fn valid_rel(path:str)->bool {
+    if path.len()==0 || path.len()>4096 {return false}
+    let p=path.split("/")
+    if p.len()<2 || p.len()>64 {return false}
+    for entry in p { if !component_ok(entry) {return false} }
+    if p[0]=="home" {return true}
+    p[0]=="ext" && p.len()>=3 && identifier(p[1],false)
+}
+pub fn valid_digest(s:str)->bool {
+    if s.len()!=64 {return false}
+    for b in std.bytes.of_str(s).view_of() {
+        if !((b>=48u8&&b<=57u8)||(b>=97u8&&b<=102u8)) {return false}
+    }
+    true
+}
+pub struct ArchiveClaim {
+    pub host:str,
+    pub logical_path:str,
+    pub physical_rel:str,
+    pub class:StorageClass,
+    pub sha256:str,
+    pub first_verified_at:Option<str>,
+}
+pub struct VerifyInput {pub host:str,pub logical_path:str,pub sha256:str}
+pub struct VerifyOutcome {
+    pub verified:bool,
+    pub location:Option<StorageClass>,
+    pub first_verified_at:Option<str>,
+    pub indexed_digest_match:bool,
+    pub reason:Option<str>,
+}
+pub service ArchiveGuard {
+    // This witness must bind the already open fd to a verified configured NAS
+    // mount/marker. Merely having a path or host Symlink is not authority.
+    fn admit(root:std.os.Fd)->bool;
+}
+fn claim_matches(query:VerifyInput,claim:ArchiveClaim)->bool {
+    if claim.host!=query.host || claim.logical_path!=query.logical_path || claim.sha256!=query.sha256 { return false }
+    if claim.class==.Live {return claim.physical_rel==query.logical_path}
+    if !claim.physical_rel.starts_with("versions/") {return false}
+    let p=claim.physical_rel.split("/")
+    if p.len()<4 || !valid_version(p[1]) {return false}
+    claim.physical_rel=="versions/${p[1]}/${query.logical_path}"
+}
+fn mode(fd:std.os.Fd)->u16 needs {std.os.Libc} fails {ArchiveError} {
+    let stat:Option<std.sys.CStat>=try fd.fstat()
+    let m=stat ?? {fail .Io}
+    std.sys.stat_mode(m)&61440u16
+}
+fn bounded_open(root:std.os.Fd,p:[str],at:u64) -> std.os.Fd needs {std.os.Libc} fails {ArchiveError} {
+    if at>=p.len || at>=67 || !component_ok(p[at]) {fail .Invalid}
+    let given:Option<std.os.Fd>=try std.os.openat(root,p[at],std.os.O_RDONLY|std.os.O_CLOEXEC|std.os.O_NONBLOCK|std.os.o_nofollow(),0u32)
+    let .Some(fd)=move given else {fail .Missing}
+    errdefer std.os.close_quiet(move fd)
+    let type_=mode(fd)?
+    if at+1==p.len {
+        if type_!=32768u16 {fail .Missing}
+        return move fd
+    }
+    if type_!=16384u16 {fail .Missing}
+    let child=bounded_open(fd,p,at+1)?
+    std.os.close_quiet(move fd)
+    move child
+}
+fn same_time(a:std.os.Timespec,b:std.os.Timespec)->bool {a.sec==b.sec&&a.nsec==b.nsec}
+
+fn hash_archive(root:std.os.Fd,relative:str,limit:u64)->str needs {std.os.Libc} fails {ArchiveError} {
+    let elements=relative.split("/")
+    let fd=bounded_open(root,elements,0)?
+    defer std.os.close_quiet(move fd)
+    let prior:Option<std.sys.CStat>=try fd.fstat()
+    let before=prior ?? {fail .Io}
+    let expected=std.sys.stat_size(before)
+    if expected<0 || expected.to_u64()>limit {fail .TooLarge}
+    let digest=std.crypto.Sha256.new()
+    defer digest.wipe()
+    let page:[u8;16384]=[0u8;16384]
+    let seen:u64=0
+    loop {
+        let got:Option<u64>=try fd.read(mut page)
+        let n=got ?? {fail .Io}
+        if n==0 {break}
+        if n>limit-seen {fail .TooLarge}
+        seen+=n
+        digest.update(page[..n])
+    }
+    let after_result:Option<std.sys.CStat>=try fd.fstat()
+    let after=after_result ?? {fail .Io}
+    if seen!=expected.to_u64() || std.sys.stat_size(after)!=expected ||
+       !same_time(std.sys.stat_mtime(before),std.sys.stat_mtime(after)) ||
+       !same_time(std.sys.stat_ctime(before),std.sys.stat_ctime(after)) {fail .Changed}
+    let bytes=digest.finish()
+    std.enc.hex_32(bytes)
+}
+fn absent(reason:str,index_match:bool)->VerifyOutcome {
+    VerifyOutcome{verified:false,location:.None,first_verified_at:.None,indexed_digest_match:index_match,reason:.Some(reason.clone())}
+}
+
+pub fn verify_archive(root:std.os.Fd,query:VerifyInput,claims:[ArchiveClaim],index_match:bool,max_bytes:u64)
+    ->VerifyOutcome needs {ArchiveGuard,std.os.Libc} {
+    if !valid_host(query.host)||!valid_rel(query.logical_path)||!valid_digest(query.sha256)||
+       max_bytes==0||max_bytes>1073741824u64||claims.len>4096 {return absent("invalid_request",false)}
+    if !ArchiveGuard.admit(root) {return absent("nas_guard_failed",false)}
+    for category in [StorageClass.Live,StorageClass.Version] {
+        for claim in claims {
+            if claim.class!=category||!claim_matches(query,claim) {continue}
+            let digest:Option<str>=try hash_archive(root,"raw/${query.host}/${claim.physical_rel}",max_bytes)
+            let .Some(actual)=digest else {continue}
+            if actual!=query.sha256 {continue}
+            if !ArchiveGuard.admit(root) {return absent("nas_guard_failed",false)}
+            return VerifyOutcome{verified:true,location:.Some(category),first_verified_at:claim.first_verified_at.clone(),
+                indexed_digest_match:index_match,reason:.None}
+        }
+    }
+    absent("digest_or_file_missing",index_match)
+}
+
+/// Caller supplies an already authenticated dirfd; this helper rejects every
+/// symlink ancestor and never changes or opens a file writable.
+pub fn digest_at(root:std.os.Fd,relative:str,max_bytes:u64) -> str needs {std.os.Libc} fails {ArchiveError} {
+    hash_archive(root,relative,max_bytes)?
+}
+
+pub fn size_at(root:std.os.Fd,relative:str)->u64 needs {std.os.Libc} fails {ArchiveError} {
+    let elems=relative.split("/")
+    let fd=bounded_open(root,elems,0)?
+    defer std.os.close_quiet(move fd)
+    let observed:Option<std.sys.CStat>=try fd.fstat()
+    let s=std.sys.stat_size(observed ?? {fail .Io})
+    if s<0i64{fail .Io}
+    s.to_u64()
+}
+
+/// Service-specific private detached input with an already-open confined dirfd.
+/// Reading is atomic enough for hash attestation; file revision changes cause a
+/// withheld result and are not merged into one snapshot.
+pub fn read_private_at(root:std.os.Fd,relative:str,max_bytes:u64)->std.bytes.Bytes
+    needs {std.os.Libc} fails {ArchiveError} {
+    let p=relative.split("/")
+    let fd=bounded_open(root,p,0)?
+    defer std.os.close_quiet(move fd)
+    let result:Option<std.sys.CStat>=try fd.fstat()
+    let before=result ?? {fail .Io}
+    let count=std.sys.stat_size(before)
+    let caller=std.os.current_euid() ?? {fail .Guard}
+    if std.sys.stat_uid(before)!=caller||std.sys.stat_nlink(before)!=1||
+       (std.sys.stat_mode(before)&511u16)!=384u16||count<=0||count.to_u64()>max_bytes{fail .Guard}
+    let out=std.bytes.Bytes.with_capacity(count.to_u64())
+    let block:[u8;16384]=[0u8;16384]
+    loop {
+        let n:Option<u64>=try fd.read(mut block)
+        let v=n ?? {fail .Io}
+        if v==0{break}
+        if v>max_bytes-out.len() {fail .TooLarge}
+        out.push_bytes(block[..v])
+    }
+    let post:Option<std.sys.CStat>=try fd.fstat()
+    let after=post ?? {fail .Io}
+    if out.len()!=count.to_u64()||std.sys.stat_size(after)!=count||
+       !same_time(std.sys.stat_mtime(before),std.sys.stat_mtime(after))||
+       !same_time(std.sys.stat_ctime(before),std.sys.stat_ctime(after)){fail .Changed}
+    move out
+}

@@ -1,0 +1,205 @@
+namespace sess.storage
+
+const STOCK_CORE:str="CREATE TABLE IF NOT EXISTS stock_lexical_meta(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,dirty INTEGER NOT NULL,total INTEGER NOT NULL,title_tokens INTEGER NOT NULL,body_tokens INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS stock_lexical_docs(doc INTEGER PRIMARY KEY, title TEXT NOT NULL, preview TEXT NOT NULL, title_tokens INTEGER NOT NULL, body_tokens INTEGER NOT NULL);"
+const STOCK_PACKED:str="CREATE TABLE IF NOT EXISTS stock_lexical_packed(term TEXT NOT NULL,field INTEGER NOT NULL,doc INTEGER NOT NULL,freq INTEGER NOT NULL,norm INTEGER NOT NULL,positions BLOB NOT NULL,PRIMARY KEY(term,field,doc)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS stock_lexical_packed_by_doc ON stock_lexical_packed(doc);"
+const STOCK_POSITIONAL:str="CREATE TABLE IF NOT EXISTS stock_lexical_terms(term TEXT NOT NULL,field INTEGER NOT NULL,doc INTEGER NOT NULL,pos INTEGER NOT NULL,PRIMARY KEY(term,field,doc,pos)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS stock_lexical_terms_by_doc ON stock_lexical_terms(doc);"
+const STOCK_TRIGGERS:str="CREATE TRIGGER IF NOT EXISTS stock_lex_ci AFTER INSERT ON conversations BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END; CREATE TRIGGER IF NOT EXISTS stock_lex_cu AFTER UPDATE OF title ON conversations BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END; CREATE TRIGGER IF NOT EXISTS stock_lex_cd AFTER DELETE ON conversations BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END; CREATE TRIGGER IF NOT EXISTS stock_lex_mi AFTER INSERT ON messages BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END; CREATE TRIGGER IF NOT EXISTS stock_lex_mu AFTER UPDATE ON messages BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END; CREATE TRIGGER IF NOT EXISTS stock_lex_md AFTER DELETE ON messages BEGIN UPDATE stock_lexical_meta SET dirty=1 WHERE id=1;END;"
+
+fn stock_step(s:Stmt) ->bool needs {Sqlite} fails {DbError} {
+    let rc=Sqlite.step(s.raw)
+    if rc==100 {return true}
+    if rc==101 {return false}
+    fail .Read
+}
+fn stock_reset(s:Stmt) needs {Sqlite} fails {DbError} {
+    if Sqlite.reset(s.raw)!=0 || Sqlite.clear(s.raw)!=0 {fail .Read}
+}
+fn truncate_stock(s:str,limit:u64,elide:u64)->str {
+    if s.len()<=limit {return s.clone()}
+    let n=s.floor_char_boundary(limit-elide)
+    "${s[..n]}..."
+}
+fn stock_first_line(s:str)->str {
+    let n=0u64
+    while n<s.len() && s.byte(n)!=10 {n+=1}
+    if n>0 && n<s.len() && s.byte(n-1)==13 {n-=1}
+    s[..n].clone()
+}
+fn stock_trim(s:str)->str {
+    let a=0u64;let z=0u64;let at=0u64;let found=false
+    for c in s.chars() {
+        let size=if c<128 {1u64} else if c<2048 {2u64} else if c<65536 {3u64} else {4u64}
+        if !is_space(c) {
+            if !found {a=at;found=true}
+            z=at+size
+        }
+        at+=size
+    }
+    if !found {return ""}
+    s[a..z].clone()
+}
+fn stock_write_field(row:Stmt,doc:i64,field:i64,tokens:[LexToken])->i64 needs {Sqlite} fails {DbError} {
+    for t in tokens {
+        bind(row,1,t.token)?;num(row,2,field)?;num(row,3,doc)?;num(row,4,t.position.to_i64())?;done(row)?
+        stock_reset(row)?
+    }
+    tokens.len.to_i64()
+}
+
+fn stock_write_packed(row:Stmt,doc:i64,field:i64,mut tokens:Vec<LexToken>)->i64 needs {Sqlite} fails {DbError} {
+    let norm=tokens.len().to_i64()
+    tokens.sort_by(|a,b| if a.token<b.token {.Less}else if a.token>b.token {.Greater}
+        else if a.position<b.position {.Less}else if a.position>b.position {.Greater}else{.Equal})
+    let at=0u64
+    let positions=std.bytes.Bytes.new()
+    while at<tokens.len() {
+        let end=at
+        let term=tokens[at].token.clone()
+        positions.clear()
+        while end<tokens.len()&&tokens[end].token==term {
+            let pos=tokens[end].position
+            if pos>0xffffffffu64 || positions.len()>67108860 {fail .Shape}
+            positions.push_u32_le(pos.to_u32())
+            end+=1
+        }
+        bind(row,1,term)?;num(row,2,field)?;num(row,3,doc)?;num(row,4,(end-at).to_i64())?;num(row,5,norm)?
+        if Sqlite.bind_blob(row.raw,6,positions.view_of(),positions.len().to_i32(),std.u64.MAX)!=0 {fail .Statement}
+        done(row)?;stock_reset(row)?
+        at=end
+    }
+    norm
+}
+fn stock_new_posting(db:Db,packed:bool)->Stmt needs {Sqlite} fails {DbError} {
+    prepare(db,if packed {"INSERT INTO stock_lexical_packed VALUES(?1,?2,?3,?4,?5,?6)"}else{"INSERT INTO stock_lexical_terms VALUES(?1,?2,?3,?4)"})?
+}
+
+fn stock_index_doc(doc:Stmt,messages:Stmt,doc_insert:Stmt,term_insert:Stmt,id:i64,packed:bool)->(i64,i64)
+    needs {Sqlite} fails {DbError} {
+        let title:Option<str>=if Sqlite.read_int(doc.raw,2)==1 {.None}else{.Some(text(doc,1)?)}
+        let first:Option<str>=.None
+        let body=std.text.Builder.new()
+        let separator=false
+        num(messages,1,id)?
+        while stock_step(messages)? {
+            let role=text(messages,0)?;let content=text(messages,1)?
+            if role=="user" && first.is_none() {first=.Some(stock_first_line(content))}
+            if body.len()+content.len()>67108864 {fail .Shape}
+            if separator {body.push_str("\n\n")} else {separator=true}
+            body.push_str("[");body.push_str(role);body.push_str("] ");body.push_str(content)
+        }
+        stock_reset(messages)?
+        let held=body.finish()
+        let caption=truncate_stock(stock_trim(title??first??"Untitled"),100,3)
+        let title_terms=tantivy_tokens(caption);let body_terms=tantivy_tokens(held)
+        let n=if packed {stock_write_packed(term_insert,id,0,mut title_terms)?}else{stock_write_field(term_insert,id,0,title_terms)?}
+        let m=if packed {stock_write_packed(term_insert,id,1,mut body_terms)?}else{stock_write_field(term_insert,id,1,body_terms)?}
+        num(doc_insert,1,id)?;bind(doc_insert,2,caption)?;bind(doc_insert,3,truncate_stock(held,300,0))?
+        num(doc_insert,4,n)?;num(doc_insert,5,m)?;done(doc_insert)?;stock_reset(doc_insert)?
+    (n,m)
+}
+
+/// Explicitly build a conversation-level lexical snapshot in separated
+/// tables. The existing FTS search and transcript storage remain untouched.
+pub fn rebuild_stock_lexical(db:Db)->i64 needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    let packed={
+        let rev=prepare(db,"PRAGMA user_version")?
+        defer finalize(move rev)
+        if !stock_step(rev)? {fail .Read}
+        Sqlite.read_int(rev.raw,0)==4
+    }
+    exec(db,STOCK_CORE)?
+    exec(db,if packed {STOCK_PACKED}else{STOCK_POSITIONAL})?
+    exec(db,STOCK_TRIGGERS)?
+    exec(db,"DELETE FROM stock_lexical_meta;DELETE FROM stock_lexical_docs")?
+    exec(db,if packed {"DELETE FROM stock_lexical_packed"}else{"DELETE FROM stock_lexical_terms"})?
+    let docs=prepare(db,"SELECT id,title,CASE WHEN title IS NULL THEN 1 ELSE 0 END FROM conversations ORDER BY id")?
+    defer finalize(move docs)
+    let messages=prepare(db,"SELECT role,content FROM messages WHERE conversation=?1 ORDER BY seq,id")?
+    defer finalize(move messages)
+    let doc_insert=prepare(db,"INSERT INTO stock_lexical_docs VALUES(?1,?2,?3,?4,?5)")?
+    defer finalize(move doc_insert)
+    let term_insert=stock_new_posting(db,packed)?
+    defer finalize(move term_insert)
+    let total=0i64;let titles=0i64;let bodies=0i64
+    while stock_step(docs)? {
+        let id=Sqlite.read_int(docs.raw,0)
+        let (n,m)=stock_index_doc(docs,messages,doc_insert,term_insert,id,packed)?
+        total+=1;titles+=n;bodies+=m
+    }
+    let pass=prepare(db,"INSERT INTO stock_lexical_meta VALUES(1,?4,0,?1,?2,?3)")?
+    defer finalize(move pass)
+    num(pass,1,total)?;num(pass,2,titles)?;num(pass,3,bodies)?;num(pass,4,if packed {2}else{1})?;done(pass)?
+    exec(db,"COMMIT")?
+    total
+}
+
+/// Add a fresh side index without rewriting old/native preview rows.
+fn stock_enable_fresh(db:Db) needs {Sqlite} fails {DbError} {
+    exec(db,STOCK_CORE)?
+    exec(db,STOCK_POSITIONAL)?
+    exec(db,STOCK_TRIGGERS)?
+    exec(db,"INSERT INTO stock_lexical_meta VALUES(1,1,0,0,0,0)")?
+}
+/// Explicit packed-profile initialization only for an empty v3 candidate.
+/// No registered source, retained conversation, or old lexical index is rewritten.
+pub fn initialize_packed_empty(db:Db)->() needs {Sqlite} fails {DbError} {
+    exec(db,"BEGIN IMMEDIATE")?
+    errdefer {let _:Option<()>=try exec(db,"ROLLBACK")}
+    {
+        let check=prepare(db,"SELECT (SELECT user_version FROM pragma_user_version),(SELECT count(*) FROM conversations),(SELECT count(*) FROM messages),(SELECT coalesce(sum(total+dirty),0) FROM stock_lexical_meta)")?
+        defer finalize(move check)
+        if !stock_step(check)? || Sqlite.read_int(check.raw,0)!=3 || Sqlite.read_int(check.raw,1)!=0 ||
+           Sqlite.read_int(check.raw,2)!=0 || Sqlite.read_int(check.raw,3)!=0 {fail .Shape}
+    }
+    exec(db,STOCK_PACKED)?
+    exec(db,"DROP TABLE stock_lexical_terms;UPDATE stock_lexical_meta SET revision=2 WHERE id=1;PRAGMA user_version=4;COMMIT;")?
+}
+
+fn stock_enabled(db:Db)->bool needs {Sqlite} fails {DbError} {
+    let row=prepare(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='stock_lexical_meta'")?
+    defer finalize(move row)
+    if !stock_step(row)? {fail .Read}
+    Sqlite.read_int(row.raw,0)==1
+}
+fn stock_clean(db:Db)->bool needs {Sqlite} fails {DbError} {
+    if !stock_enabled(db)? {return false}
+    let a=prepare(db,"SELECT 1 FROM stock_lexical_meta WHERE id=1 AND revision IN(1,2) AND dirty=0")?
+    defer finalize(move a)
+    stock_step(a)?
+}
+fn stock_update_after_upsert(db:Db,id:i64) needs {Sqlite} fails {DbError} {
+    let version=prepare(db,"SELECT revision FROM stock_lexical_meta WHERE id=1")?
+    defer finalize(move version)
+    if !stock_step(version)? {fail .Version}
+    let packed=Sqlite.read_int(version.raw,0)==2
+    let (already,a,b)={
+        let old=prepare(db,"SELECT title_tokens,body_tokens FROM stock_lexical_docs WHERE doc=?1")?
+        defer finalize(move old)
+        num(old,1,id)?
+        let already=stock_step(old)?
+        let a=if already {Sqlite.read_int(old.raw,0)} else {0}
+        let b=if already {Sqlite.read_int(old.raw,1)} else {0}
+        (already,a,b)
+    }
+    for sql in [if packed {"DELETE FROM stock_lexical_packed WHERE doc=?1"}else{"DELETE FROM stock_lexical_terms WHERE doc=?1"},"DELETE FROM stock_lexical_docs WHERE doc=?1"] {
+        let remove=prepare(db,sql)?
+        defer finalize(move remove)
+        num(remove,1,id)?;done(remove)?
+    }
+    let doc=prepare(db,"SELECT id,title,CASE WHEN title IS NULL THEN 1 ELSE 0 END FROM conversations WHERE id=?1")?
+    defer finalize(move doc)
+    num(doc,1,id)?
+    if !stock_step(doc)? {fail .Shape}
+    let messages=prepare(db,"SELECT role,content FROM messages WHERE conversation=?1 ORDER BY seq,id")?
+    defer finalize(move messages)
+    let doc_insert=prepare(db,"INSERT INTO stock_lexical_docs VALUES(?1,?2,?3,?4,?5)")?
+    defer finalize(move doc_insert)
+    let term_insert=stock_new_posting(db,packed)?
+    defer finalize(move term_insert)
+    let (n,m)=stock_index_doc(doc,messages,doc_insert,term_insert,id,packed)?
+    let stats=prepare(db,"UPDATE stock_lexical_meta SET total=total+?1,title_tokens=title_tokens+?2,body_tokens=body_tokens+?3,dirty=0 WHERE id=1 AND revision IN(1,2)")?
+    defer finalize(move stats)
+    num(stats,1,if already {0}else{1})?;num(stats,2,n-a)?;num(stats,3,m-b)?;done(stats)?
+}

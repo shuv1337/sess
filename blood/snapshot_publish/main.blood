@@ -1,0 +1,217 @@
+namespace sess.snapshot_publish
+
+@derive(Copy,Eq)
+pub enum PublishError {Invalid,Refused,Cancelled,Io}
+@derive(std.Json)
+pub struct Published {pub generation:str,pub sha256:str,pub sessions:u64,pub messages:u64,pub expires_wall_ms:i64}
+pub struct PublishSpec {pub host:str,pub project:Option<str>,pub ttl_seconds:u64,pub index_path:str}
+const PUBLISH_COMMANDS:str="sess-snapshot-publish publish --snapshot-root DIR --index PATH --host HOST (--project ABSOLUTE|--host-wide) --ttl-seconds N | revoke --snapshot-root DIR"
+fn fresh()->str needs {std.sys.Random} fails {PublishError} {
+    let generated:Option<std.Uuid>=try std.Uuid.v4()
+    (generated ?? {fail .Io}).text()
+}
+fn writer(root:std.os.Fd)->std.os.Fd
+    needs {std.os.Libc,std.sys.Fs} fails {PublishError} {
+    let acquired:Option<std.os.Fd>=try sess.archive_receive.acquire_snapshot_writer(root)
+    let .Some(fd)=move acquired else{fail .Refused}
+    move fd
+}
+fn put(root:std.os.Fd,leaf:str,data:[u8])->()
+    needs {std.os.Libc,std.sys.Random,sess.archive_receive.PosixArchive} fails {PublishError} {
+    let done:Option<()>=try sess.archive_receive.write_snapshot_leaf(root,leaf,data)
+    if done.is_none(){fail .Io}
+}
+fn erase(root:std.os.Fd,leaf:str)->()
+    needs {std.os.Libc,sess.archive_receive.PosixArchive} fails {PublishError} {
+    let done:Option<()>=try sess.archive_receive.erase_snapshot_leaf(root,leaf)
+    if done.is_none(){fail .Io}
+}
+fn supersede(root:std.os.Fd)->str
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive_receive.PosixArchive}
+    fails {PublishError} {
+    let fd=writer(root)?
+    defer std.os.close_quiet(move fd)
+    let generation=fresh()?
+    put(root,".publication-epoch",std.bytes.of_str(generation).view_of())?
+    move generation
+}
+fn still_current(root:std.os.Fd,generation:str)->bool needs {std.os.Libc} {
+    let raw:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,".publication-epoch",36)
+    let data=raw ?? {return false}
+    std.bytes.cmp(data.view_of(),std.bytes.of_str(generation).view_of())==.Equal
+}
+fn old_leaf(root:std.os.Fd)->Option<str> needs {std.os.Libc} {
+    let data:Option<std.bytes.Bytes>=try sess.archive.read_private_at(root,"manifest.json",8192)
+    let bytes=data ?? {return .None}
+    let old:Option<sess.recall.DetachedManifest>=try std.json.decode_bytes<sess.recall.DetachedManifest>(bytes.view_of())
+    let known=old ?? {return .None}
+    if known.schema!="sess-redacted-snapshot.v1"{return .None}
+    let generation=known.generation ?? {return .None}
+    sess.recall.snapshot_name(generation)
+}
+pub fn revoke(root:std.os.Fd)->()
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,sess.archive_receive.PosixArchive}
+    fails {PublishError} {
+    let fd=writer(root)?
+    defer std.os.close_quiet(move fd)
+    let seed=fresh()?
+    let former=old_leaf(root)
+    put(root,".publication-epoch",std.bytes.of_str(seed).view_of())?
+    erase(root,"manifest.json")?
+    if former is .Some(leaf){erase(root,leaf)?}
+}
+fn redact(r:sess.redaction.Redactor,v:str)->str needs {sess.redaction.Pcre} fails {PublishError} {
+    let found:Option<sess.redaction.Clean>=try sess.redaction.scrub(r,v)
+    (found ?? {fail .Refused}).text.clone()
+}
+fn validate(q:PublishSpec)->() fails {PublishError} {
+    if !sess.model.valid_host(q.host)||q.ttl_seconds<1u64||q.ttl_seconds>86400u64||
+        !sess.recall.valid_snapshot_scope(q.index_path){fail .Invalid}
+    if q.project is .Some(p){if !sess.recall.valid_snapshot_scope(p){fail .Invalid}}
+}
+fn finalize_publish(root:std.os.Fd,q:PublishSpec,id:str,data:[u8],end:i64,sessions:u64,messages:u64)->Published
+    needs {std.os.Libc,std.sys.Fs,std.sys.Random,std.sys.Clock,sess.archive_receive.PosixArchive}
+    fails {PublishError} {
+    let fd=writer(root)?
+    defer std.os.close_quiet(move fd)
+    if !still_current(root,id)||std.sys.Clock.wall().ns/1000000i64>=end{fail .Cancelled}
+    let name=sess.recall.snapshot_name(id) ?? {fail .Invalid}
+    let former=old_leaf(root)
+    let sha=std.enc.hex_32(std.crypto.sha256(data))
+    let description=sess.recall.DetachedManifest{schema:"sess-redacted-snapshot.v1",snapshot_sha256:sha.clone(),
+        host:q.host.clone(),project_path:q.project.clone(),redactor_version:sess.redaction.VERSION,completed:true,
+        expires_wall_ms:end,generation:.Some(id.clone())}
+    put(root,name,data)?
+    // The manifest is the single commit point. Never expose digest and
+    // bytes from different generations via separate in-place writes.
+    if std.sys.Clock.wall().ns/1000000i64>=end{erase(root,name)?;fail .Cancelled}
+    let serialized=std.json.encode(description)
+    let write:Option<()>=try put(root,"manifest.json",std.bytes.of_str(serialized).view_of())
+    if write.is_none(){fail .Io}
+    if former is .Some(old){
+        if old!=name{
+            // Failure here must not claim publication failed: the manifest is
+            // already durable. The private predecessor is inert and reaped
+            // by the operator after inspecting the publication directory.
+            let cleanup=try erase(root,old)
+            if cleanup is .Err(PublishError.Io) {return Published{generation:id.clone(),sha256:move sha,sessions,messages,expires_wall_ms:end}}
+        }
+    }
+    Published{generation:id.clone(),sha256:move sha,sessions,messages,expires_wall_ms:end}
+}
+pub fn publish(root:std.os.Fd,q:PublishSpec)->Published needs {
+    std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Random,sess.archive_receive.PosixArchive,
+    sess.storage.Sqlite,sess.storage.SnapshotExport,sess.redaction.Pcre
+} fails {PublishError} {
+    validate(q)?
+    let tick=std.sys.Clock.wall().ns/1000000i64
+    if tick<=0||tick>std.i64.MAX-86400000i64{fail .Invalid}
+    let end=tick+q.ttl_seconds.to_i64()*1000i64
+    let id=supersede(root)?
+    let opened:Option<sess.storage.Db>=try sess.storage.export_reader(q.index_path)
+    let .Some(source)=move opened else{fail .Refused}
+    defer sess.storage.db_close(move source)
+    let made:Option<sess.storage.Db>=try sess.storage.db_open(":memory:")
+    let .Some(dest)=move made else{fail .Io}
+    defer sess.storage.db_close(move dest)
+    let make:Option<sess.redaction.Redactor>=try sess.redaction.make()
+    let .Some(redactor)=move make else{fail .Refused}
+    defer sess.redaction.close(move redactor)
+    if q.project is .Some(p){if redact(redactor,p)?!=p{fail .Refused}}
+    let found:Option<Vec<sess.storage.ExportSession>>=try sess.storage.export_sessions(source,q.host,q.project)
+    let rows=found ?? {fail .Refused}
+    let messages:u64=0
+    let payload:u64=0
+    for row in rows {
+        if !still_current(root,id)||std.sys.Clock.wall().ns/1000000i64>=end{fail .Cancelled}
+        let title=redact(redactor,row.title)?
+        let workspace=redact(redactor,row.workspace)?
+        if q.project is .Some(p){if workspace!=p{fail .Refused}}
+        let possible:Option<Vec<sess.storage.ExportLine>>=try sess.storage.export_lines(source,row.id)
+        let lines=possible ?? {fail .Refused}
+        let clean:Vec<sess.storage.ExportLine>=[]
+        for line in lines {
+            let content=redact(redactor,line.content)?
+            payload+=content.len()+64u64
+            messages+=1
+            if payload>25165824u64||messages>200000u64{fail .Refused}
+            clean.push(sess.storage.ExportLine{seq:line.seq,role:line.role.clone(),content:move content,timestamp:line.timestamp})
+        }
+        let safe=sess.storage.ExportSession{id:row.id,agent:row.agent.clone(),title:move title,workspace:move workspace,
+            started:row.started,ended:row.ended}
+        let status:Option<()>=try sess.storage.import_redacted_rows(dest,q.host,safe,clean[..])
+        if status.is_none(){fail .Io}
+    }
+    let bytes:Option<std.bytes.Bytes>=try sess.storage.immutable_export(dest)
+    let data=bytes ?? {fail .Io}
+    finalize_publish(root,q,id,data.view_of(),end,rows.len(),messages)?
+}
+struct Args {home:str="",host:str="",index:str="",ttl:u64=0,project:Option<str>=.None,wide:bool=false}
+fn arguments(args:[str])->Args fails {PublishError} {
+    let result=Args{}
+    let i:u64=0
+    let seen:Vec<str>=[]
+    while i<args.len {
+        let key=args[i]
+        if seen.contains(key){fail .Invalid}
+        seen.push(key.clone());i+=1
+        if key=="--host-wide"{result.wide=true;continue}
+        if i>=args.len||args[i].is_empty()||args[i].starts_with("--"){fail .Invalid}
+        let v=args[i]
+        i+=1
+        match key {
+            "--snapshot-root"=>result.home=v.clone(),
+            "--index"=>result.index=v.clone(),
+            "--host"=>result.host=v.clone(),
+            "--project"=>result.project=.Some(v.clone()),
+            "--ttl-seconds"=>{
+                if v.len()>5{fail .Invalid}
+                let n:u64=0
+                for c in std.bytes.of_str(v).view_of(){
+                    if c<48u8||c>57u8{fail .Invalid}
+                    n=n*10u64+(c-48u8).to_u64()
+                }
+                result.ttl=n
+            },
+            _=>fail .Invalid,
+        }
+    }
+    move result
+}
+fn output(text:str)->() needs {std.sys.Stdio} fails {PublishError} {
+    let ok:Option<()>=try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))
+    if ok.is_none(){fail .Io}
+}
+fn run(args:[str])->u8 needs {
+    std.os.Libc,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env,std.sys.Stdio,
+    sess.archive_receive.PosixArchive,sess.storage.Sqlite,sess.storage.SnapshotExport,sess.redaction.Pcre
+} fails {PublishError} {
+    if args.len==1&&args[0]=="--help"{output(PUBLISH_COMMANDS)?;return 0u8}
+    if args.len<3 || std.sys.Env.var("SSH_CONNECTION").is_some()||std.sys.Env.var("SSH_CLIENT").is_some()||
+        std.sys.Env.var("SSH_ORIGINAL_COMMAND").is_some(){fail .Refused}
+    let a=arguments(args[1..])?
+    let dir:Option<std.os.Fd>=try sess.archive_receive.private_snapshot_dir(a.home)
+    let .Some(root)=move dir else{fail .Refused}
+    defer std.os.close_quiet(move root)
+    if args[0]=="revoke"{
+        if args.len!=3||args[1]!="--snapshot-root"{fail .Invalid}
+        revoke(root)?
+        output("{\"revoked\":true}")?
+    }else if args[0]=="publish" {
+        if a.wide==a.project.is_some(){fail .Invalid}
+        let q=PublishSpec{host:a.host.clone(),project:a.project.clone(),ttl_seconds:a.ttl,index_path:a.index.clone()}
+        let outcome=publish(root,q)?
+        output(std.json.encode(outcome))?
+    } else {fail .Invalid}
+    0u8
+}
+pub fn main()->u8 {
+    provide {std.os.Libc,std.sys.SystemFs,std.sys.Clock.Live,std.sys.Random.Live,std.sys.SystemEnv,std.sys.SystemStdio,
+        sess.archive_receive.PosixArchive,sess.storage.Sqlite,sess.storage.SnapshotExport,sess.redaction.Pcre} {
+        try {run(std.os.args())?} catch {
+            PublishError.Invalid|PublishError.Refused=>{std.sys.Stdio.eprintln("snapshot publication refused");126u8},
+            PublishError.Cancelled=>{std.sys.Stdio.eprintln("snapshot publication superseded or expired");1u8},
+            PublishError.Io=>{std.sys.Stdio.eprintln("snapshot publication unavailable");1u8},
+        }
+    }
+}

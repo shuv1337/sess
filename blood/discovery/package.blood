@@ -1,0 +1,1 @@
+Package {name:"sess.discovery",caps:[.Fs],deps:[Dep{name:"sess.model"},Dep{name:"sess.connectors",allow_ffi:true}],ffi:.Some{value:Ffi{symbols:["getcwd","realpath","readlink"]}}}

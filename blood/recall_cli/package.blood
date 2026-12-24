@@ -1,0 +1,6 @@
+Package {
+    name:"sess.recall_cli"
+    caps:[.Fs,.Clock,.Stdio,.Env]
+    deps:[Dep{name:"sess.storage",allow_ffi:true},Dep{name:"sess.recall",caps:[.Clock],allow_ffi:true}]
+    ffi:.Some{value:Ffi{symbols:[]}}
+}
