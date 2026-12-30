@@ -306,8 +306,61 @@ fn archive_scripts_pass_bash_syntax_check() {
     }
 }
 
+fn is_monotonic_timer_key(key: &str) -> bool {
+    matches!(
+        key,
+        "OnActiveSec" | "OnBootSec" | "OnStartupSec" | "OnUnitActiveSec" | "OnUnitInactiveSec"
+    )
+}
+
+/// Effective monotonic timer directives after applying systemd's rule that any
+/// empty monotonic assignment resets the entire list. The boolean records
+/// whether any monotonic key appeared in `[Timer]` at all.
+fn effective_monotonic_timer_directives(text: &str) -> (bool, Vec<String>) {
+    use std::collections::BTreeSet;
+
+    let mut in_timer = false;
+    let mut saw_monotonic = false;
+    let mut effective = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_timer = line == "[Timer]";
+            continue;
+        }
+        if !in_timer || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !is_monotonic_timer_key(key) {
+            continue;
+        }
+        saw_monotonic = true;
+        if value.trim().is_empty() {
+            effective.clear();
+        } else {
+            effective.insert(key.to_owned());
+        }
+    }
+    (saw_monotonic, effective.into_iter().collect())
+}
+
 #[test]
 fn monotonic_timer_templates_define_on_active_sec_alongside_on_unit_active_sec() {
+    // A trailing empty assignment resets everything before it, including
+    // OnActiveSec=, so the effective set must be tracked sequentially.
+    let (saw, effective) = effective_monotonic_timer_directives(
+        "[Timer]\nOnActiveSec=2min\nOnStartupSec=2min\nOnUnitActiveSec=2min\nOnUnitActiveSec=\n",
+    );
+    assert!(saw);
+    assert!(
+        effective.is_empty(),
+        "trailing empty reset must clear effective monotonic timers: {effective:?}"
+    );
+
     let systemd = contrib("systemd");
     let mut monotonic = Vec::new();
     for entry in fs::read_dir(&systemd).unwrap() {
@@ -317,31 +370,17 @@ fn monotonic_timer_templates_define_on_active_sec_alongside_on_unit_active_sec()
         }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let text = read(&path);
-        let timer = text
-            .lines()
-            .skip_while(|line| line.trim() != "[Timer]")
-            .skip(1)
-            .take_while(|line| !line.trim_start().starts_with('['))
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect::<Vec<_>>();
-        let has = |key: &str| {
-            timer.iter().any(|line| {
-                line.split_once('=')
-                    .is_some_and(|(name, value)| name.trim() == key && !value.trim().is_empty())
-            })
-        };
-        if !has("OnStartupSec") && !has("OnUnitActiveSec") {
+        let (saw, effective) = effective_monotonic_timer_directives(&text);
+        if !saw {
             continue;
         }
         monotonic.push(name.clone());
-        assert!(
-            has("OnUnitActiveSec"),
-            "{name}: monotonic timer is missing OnUnitActiveSec="
-        );
-        assert!(
-            has("OnActiveSec"),
-            "{name}: monotonic timer is missing OnActiveSec=, so a reload/restart can stall in active (elapsed)"
-        );
+        for required in ["OnStartupSec", "OnActiveSec", "OnUnitActiveSec"] {
+            assert!(
+                effective.iter().any(|key| key == required),
+                "{name}: {required}= is not effective at the end of [Timer] (empty assignments reset all monotonic timers)"
+            );
+        }
     }
     monotonic.sort();
     assert_eq!(
