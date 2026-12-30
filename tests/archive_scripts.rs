@@ -307,6 +307,51 @@ fn archive_scripts_pass_bash_syntax_check() {
 }
 
 #[test]
+fn monotonic_timer_templates_define_on_active_sec_alongside_on_unit_active_sec() {
+    let systemd = contrib("systemd");
+    let mut monotonic = Vec::new();
+    for entry in fs::read_dir(&systemd).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("timer") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = read(&path);
+        let timer = text
+            .lines()
+            .skip_while(|line| line.trim() != "[Timer]")
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>();
+        let has = |key: &str| {
+            timer.iter().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(name, value)| name.trim() == key && !value.trim().is_empty())
+            })
+        };
+        if !has("OnStartupSec") && !has("OnUnitActiveSec") {
+            continue;
+        }
+        monotonic.push(name.clone());
+        assert!(
+            has("OnUnitActiveSec"),
+            "{name}: monotonic timer is missing OnUnitActiveSec="
+        );
+        assert!(
+            has("OnActiveSec"),
+            "{name}: monotonic timer is missing OnActiveSec=, so a reload/restart can stall in active (elapsed)"
+        );
+    }
+    monotonic.sort();
+    assert_eq!(
+        monotonic,
+        ["sess-central-index.timer", "sess-push.timer"],
+        "expected the two monotonic archive timer templates"
+    );
+}
+
+#[test]
 fn push_keeps_key_named_project_dirs_and_drops_hermes_and_secret_basenames() {
     let env = PushEnv::new();
     let home = env.home();

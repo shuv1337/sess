@@ -18,6 +18,12 @@ and the SSH keys are ready.
 The hub units are user units for the account that owns `/var/lib/sess-archive`;
 enable lingering (`loginctl enable-linger`) so they run while it is logged out.
 
+The monotonic timer templates include `OnActiveSec=` alongside `OnStartupSec=`
+and `OnUnitActiveSec=` so a reload or restart can never leave them in `active
+(elapsed)`. In a systemd `[Timer]` drop-in, any empty timer assignment resets
+the entire monotonic list: start with a single empty `OnUnitActiveSec=` reset,
+then include `OnActiveSec=` with the other monotonic values.
+
 ## sess-push
 
 Needs bash 3.2 or later, `python3` (standard library only), `rsync`, and

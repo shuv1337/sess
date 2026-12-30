@@ -4,6 +4,9 @@ Description=Index newly received sess archive files every 5 minutes
 Documentation=https://github.com/shuv1337/sess/tree/master/contrib/archive
 
 [Timer]
+# OnActiveSec avoids active (elapsed) stalls after reload/restart.
+# Drop-in: any empty timer assignment resets all monotonic timers; reset once with empty OnUnitActiveSec=, then keep OnActiveSec=.
+OnActiveSec=5min
 OnStartupSec=5min
 OnUnitActiveSec=5min
 AccuracySec=1min
