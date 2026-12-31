@@ -2263,8 +2263,33 @@ fn opencode_widened_family_root_audits_sibling_symlink_and_routes_receipts() {
     write(&log, &line);
     let report = indexer.index_receipts("h", &log).unwrap();
     assert_eq!((report.files, report.unrouted), (1, 0));
-    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(
+        report.stats.files_scanned, 2,
+        "an unbaselined sibling database is recovered with the targeted store"
+    );
+    assert_eq!(search(&indexer, "insidefilemarker", None).len(), 1);
     assert_eq!(search(&indexer, "siblinggoodmarker", None).len(), 1);
+    let baselines: Vec<String> = {
+        let db = hub.db();
+        let mut statement = db
+            .prepare(
+                "SELECT store_path FROM opencode_store_baselines
+                 WHERE host = 'h' ORDER BY store_path",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        baselines,
+        [
+            "ext/ocdb/custom.db".to_string(),
+            "home/ext/ocdb/sibling-good.db".to_string()
+        ]
+    );
     assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
 }
 
@@ -2624,4 +2649,136 @@ fn opencode_db_receipt_beside_legacy_store_does_not_target_or_scan_legacy_sessio
         )
         .unwrap();
     assert_eq!(legacy_membership, 1);
+}
+
+#[test]
+fn opencode_baselines_only_track_full_or_targeted_complete_scans() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    let baselines = |hub: &Hub| -> std::collections::HashSet<String> {
+        let db = hub.db();
+        let mut statement = db
+            .prepare("SELECT store_path FROM opencode_store_baselines WHERE host = 'h'")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let expected = std::collections::HashSet::from([db_a.to_string(), db_b.to_string()]);
+    assert_eq!(baselines(&hub), expected);
+
+    // Remove B's baseline while keeping its membership. A targeted A scan
+    // contributes B membership but must not establish B's baseline.
+    hub.db()
+        .execute(
+            "DELETE FROM opencode_store_baselines
+             WHERE host = 'h' AND store_path = ?1",
+            [db_b],
+        )
+        .unwrap();
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    write(&log, receipt("h", db_a, &digest_a, 1));
+    indexer.index_receipts("h", &log).unwrap();
+    assert!(baselines(&hub).contains(db_a));
+    assert!(
+        !baselines(&hub).contains(db_b),
+        "a partial sibling contribution must not seed a baseline"
+    );
+    let membership_b: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h' AND store_path = ?1 AND session_id = 'shared'",
+            [db_b],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(membership_b, 1);
+
+    // Targeting B replaces its complete membership and records its baseline.
+    let digest_b = sha256(&fs::read(view.join(db_b)).unwrap());
+    append(&log, &receipt("h", db_b, &digest_b, 2));
+    indexer.index_receipts("h", &log).unwrap();
+    assert!(baselines(&hub).contains(db_b));
+
+    // Clearing the host membership invalidates baselines too.
+    indexer
+        .storage()
+        .clear_opencode_store_sessions("h")
+        .unwrap();
+    assert!(baselines(&hub).is_empty());
+}
+
+#[test]
+fn opencode_retry_only_widens_when_opencode_scanned_in_earlier_pass() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let seed_db = view.join("home/.local/share/opencode/opencode.db");
+    opencode_db(&seed_db, "seed", "seedonlymarker");
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    assert_eq!(search(&indexer, "seedonlymarker", None).len(), 1);
+
+    let unrelated = view.join("home/unrelated.bin");
+    write(&unrelated, b"first unrelated");
+    let log = hub.path("receipts/h.jsonl");
+    write(
+        &log,
+        receipt(
+            "h",
+            "home/unrelated.bin",
+            &sha256(&fs::read(&unrelated).unwrap()),
+            1,
+        ),
+    );
+
+    let custom_db = view.join("home/.local/share/opencode/custom.db");
+    let (hook_unrelated, hook_log, hook_db) = (unrelated.clone(), log.clone(), custom_db.clone());
+    let mut ran = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point != VerifyHookPoint::Verified || ran {
+            return;
+        }
+        ran = true;
+        let replacement = "second unrelated";
+        replace(&hook_unrelated, replacement);
+        append(
+            &hook_log,
+            &receipt(
+                "h",
+                "home/unrelated.bin",
+                &sha256(replacement.as_bytes()),
+                2,
+            ),
+        );
+        opencode_db(&hook_db, "custom", "customretrymarker");
+        let digest = sha256(&fs::read(&hook_db).unwrap());
+        append(
+            &hook_log,
+            &receipt("h", "home/.local/share/opencode/custom.db", &digest, 3),
+        );
+    });
+
+    // Pass 1 has no routed OpenCode receipt; an unrelated raw-file replacement
+    // forces pass 2, which routes the newly arrived OpenCode receipt. Because
+    // OpenCode never scanned in pass 1, pass 2 must stay a targeted scan.
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.receipts, 3);
+    assert_eq!(search(&indexer, "customretrymarker", None).len(), 1);
+    assert_eq!(
+        report.stats.files_scanned, 1,
+        "the unrelated retry must not force a full OpenCode store rescan"
+    );
+    assert_eq!(report.stats.conversations_inserted, 1);
 }

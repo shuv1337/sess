@@ -12,6 +12,9 @@ case "${SESS_PUSH_RSH_MODE:-}" in
       -o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes "$@"
     ;;
   local)
+    if [ -n "${SESS_ARCHIVE_CONFIG:-}" ]; then
+      exec "${SESS_PUSH_RECEIVE_BIN:?}" --config "${SESS_ARCHIVE_CONFIG}" --local-rsh "${SESS_PUSH_HOST:?}" "$@"
+    fi
     exec "${SESS_PUSH_RECEIVE_BIN:?}" --local-rsh "${SESS_PUSH_HOST:?}" "$@"
     ;;
   *)

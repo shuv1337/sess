@@ -375,40 +375,49 @@ pub(crate) fn is_store_targeted(store: &Path, target: &Path) -> bool {
     }
 }
 
-/// Whether a targeted OpenCode family has a targeted store with no recorded
-/// membership baseline beside an unbaselined legacy store that still holds
-/// sessions. When a file-valued root (e.g. `OPENCODE_DB`) first becomes
-/// discoverable, earlier sibling legacy receipts may have been unroutable; a
-/// targeted scan of just the new store would miss them. One full scan recovers
-/// and seeds every store in the family.
+/// Whether a targeted OpenCode family has a newly targeted database with no
+/// recorded complete baseline beside an unbaselined sibling store (legacy or
+/// database) that still holds sessions. When a file-valued root (e.g.
+/// `OPENCODE_DB`) first becomes discoverable, earlier sibling receipts may have
+/// been unroutable; a targeted scan of just the new store would miss them. One
+/// full scan recovers and seeds every store in the family.
 pub(crate) fn targeted_store_needs_full_scan(
     roots: &[PathBuf],
     targets: &HashSet<PathBuf>,
-    has_baseline_rows: &dyn Fn(&Path) -> bool,
+    is_baselined: &dyn Fn(&Path) -> bool,
 ) -> bool {
     for (_, family) in discover_opencode_families(roots, false) {
         let targeted_new_database = family
             .databases
             .iter()
-            .any(|database| targets.contains(database) && !has_baseline_rows(database));
+            .any(|database| targets.contains(database) && !is_baselined(database));
         if !targeted_new_database {
             continue;
         }
-        let sibling_has_sessions = family
+        let sibling_legacy_has_sessions = family
             .legacy_roots
             .iter()
             .filter(|store| {
                 !targets
                     .iter()
                     .any(|target| is_legacy_store_targeted(store, target))
-                    && !has_baseline_rows(store)
+                    && !is_baselined(store)
             })
             .any(|store| {
                 inventory_legacy_session_ids(store)
                     .ok()
                     .is_some_and(|(ids, _)| !ids.is_empty())
             });
-        if sibling_has_sessions {
+        let sibling_database_has_sessions = family
+            .databases
+            .iter()
+            .filter(|database| !targets.contains(*database) && !is_baselined(database))
+            .any(|database| {
+                inventory_database_session_ids(database)
+                    .ok()
+                    .is_some_and(|ids| !ids.is_empty())
+            });
+        if sibling_legacy_has_sessions || sibling_database_has_sessions {
             return true;
         }
     }

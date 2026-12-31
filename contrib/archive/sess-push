@@ -212,12 +212,12 @@ def archive_target(env):
         "archive_config_sha256": receiver_config_hash(env),
     }
 
-def sqlite_stamp(path, src, rel, env):
+def sqlite_stamp(path, src, rel, target):
     try:
         wal_size = int(os.stat(path + "-wal").st_size)
     except OSError:
         wal_size = 0
-    stamp = archive_target(env)
+    stamp = dict(target)
     stamp.update({
         "rel": rel,
         "size": int(src.get("size") or 0),
@@ -239,7 +239,10 @@ def plan(env):
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
     archive_only_interval = int(env.get("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL") or 2592000)
-    target_changed = meta.get("archive_target") != archive_target(env)
+    # Snapshot the destination identity once: the config file hash must not
+    # change between planning and committing the push.
+    target = archive_target(env)
+    target_changed = meta.get("archive_target") != target
     # A new archive target has none of our files yet: re-send every transcript
     # instead of waiting for the next periodic full pass.
     full = (
@@ -323,7 +326,7 @@ def plan(env):
                     continue
                 effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
                 prev = sqlite_state.get(path)
-                stamp = sqlite_stamp(path, src, rel, env)
+                stamp = sqlite_stamp(path, src, rel, target)
                 changed = (
                     prev is None
                     or int(prev.get("effective_mtime_ms", -1)) != effective
@@ -343,9 +346,10 @@ def plan(env):
             changed = files_state.get(path) != stamp
             if full or changed:
                 files.append((path, rel, stamp))
-            if changed:
+            if changed or target_changed:
                 # A full sweep re-checks unchanged files too; only new bytes
-                # count against SESS_PUSH_MAX_BATCH_BYTES.
+                # (and every transcript sent to a new target) count against
+                # SESS_PUSH_MAX_BATCH_BYTES.
                 batch_bytes += stamp[0]
 
     roots = {
@@ -360,8 +364,8 @@ def plan(env):
     os.makedirs(os.path.join(stage, "ext"))
     with open(os.path.join(stage, ".sess-meta", "roots.json"), "w") as f:
         f.write(roots_text)
-    for link, target in links.items():
-        os.symlink(target, os.path.join(stage, link))
+    for link, link_target in links.items():
+        os.symlink(link_target, os.path.join(stage, link))
     try:
         with open(os.path.join(state_dir, "roots.json")) as f:
             roots_changed = f.read() != roots_text
@@ -385,6 +389,9 @@ def plan(env):
         "prune": not incomplete,
         "inventory": sorted(seen),
         "files": {path: stamp for path, _, stamp in files},
+        "target": target,
+        "target_changed": target_changed,
+        "target_pending": target_changed and incomplete,
     })
 
     # Unique, strictly increasing backup-dir names: the hub refuses to reuse one.
@@ -412,6 +419,10 @@ def set_backup_ts(env, ts):
 def commit_files(env):
     state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
     pending = load(os.path.join(work, "pending-files.json"), None)
+    if pending.get("target_pending"):
+        # Leave the previous target's stamps intact until a complete inventory
+        # can finish the switch.
+        return
     path = os.path.join(state_dir, "files-state.json")
     state = load(path, {})
     if pending["prune"]:
@@ -429,13 +440,13 @@ def commit_files(env):
     meta = load(meta_path, {})
     if pending["full"]:
         meta["last_full_at"] = now
-        # A target switch is only complete after a full inventory scan; an
-        # incomplete scan leaves the old target pending for the next complete
-        # run, which then re-sends the agents this run had to omit.
-        meta["archive_target"] = archive_target(env)
+        meta["archive_target"] = pending["target"]
     save(meta_path, meta)
 
 def commit_sqlite(env, path, effective, stamp_json):
+    pending = load(os.path.join(env["WORK"], "pending-files.json"), {})
+    if pending.get("target_pending"):
+        return
     state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")
     state = load(state_path, {})
     entry = {"effective_mtime_ms": int(effective), "last_pushed_at": int(env["NOW"])}

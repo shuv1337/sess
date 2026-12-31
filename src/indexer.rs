@@ -810,9 +810,11 @@ impl Indexer {
         let mut observed_store_sessions: Option<(StoreSessionInventory, bool, HashSet<PathBuf>)> =
             None;
         let mut opencode_membership: Option<HashMap<String, HashSet<String>>> = None;
+        let mut opencode_store_baselines: Option<HashSet<String>> = None;
         let mut opencode_baseline_checked = false;
         let mut opencode_has_baseline = false;
         let mut opencode_force_full = false;
+        let mut opencode_scanned = false;
 
         let ingest = (|| -> Result<()> {
             let mut pass = 0;
@@ -854,9 +856,10 @@ impl Indexer {
                             opencode_baseline_checked = true;
                         }
                         // A retry pass replaces every earlier pass's observed
-                        // inventory; a full scan keeps earlier contributions
-                        // from being lost.
-                        if pass > 1 {
+                        // inventory only when OpenCode actually scanned in an
+                        // earlier pass; an unrelated connector's retry must
+                        // not widen this scan.
+                        if pass > 1 && opencode_scanned {
                             opencode_force_full = true;
                         }
                         if opencode_force_full {
@@ -883,17 +886,18 @@ impl Indexer {
                     // receipts after containment has cleared every root.
                     if agent == Agent::OpenCode && !opencode_force_full && !route.targets.is_empty()
                     {
-                        if opencode_membership.is_none() {
-                            opencode_membership = Some(self.storage.opencode_store_sessions(host)?);
+                        if opencode_store_baselines.is_none() {
+                            opencode_store_baselines =
+                                Some(self.storage.opencode_store_baselines(host)?);
                         }
-                        let memberships = opencode_membership.as_ref().expect("loaded above");
+                        let baselines = opencode_store_baselines.as_ref().expect("loaded above");
                         if opencode::targeted_store_needs_full_scan(
                             &roots,
                             &route.targets,
                             &|store| {
-                                context.logical_path(store).is_some_and(|logical| {
-                                    memberships.get(&logical).is_some_and(|ids| !ids.is_empty())
-                                })
+                                context
+                                    .logical_path(store)
+                                    .is_some_and(|logical| baselines.contains(&logical))
                             },
                         ) {
                             opencode_force_full = true;
@@ -969,6 +973,9 @@ impl Indexer {
                         summary
                     };
                     stats.files_scanned += summary.conversations;
+                    if agent == Agent::OpenCode {
+                        opencode_scanned = true;
+                    }
                     if !summary.complete || dropped {
                         complete = false;
                     }

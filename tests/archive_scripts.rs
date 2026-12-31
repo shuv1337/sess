@@ -1125,6 +1125,16 @@ fn target_change_resends_roots_manifest_and_transcripts() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(env.rsync_runs(), 1, "unchanged file needs no rsync");
 
+    // A target switch counts every transferred transcript byte against the
+    // batch cap even though the local file stamp is unchanged.
+    let cap = (fs::metadata(&file).unwrap().len() - 1).to_string();
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_MAX_BATCH_BYTES", &cap),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1, "capped target switch pushes nothing");
+
     // Changing the archive target re-sends roots.json and every unchanged
     // transcript to the new destination.
     let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
@@ -1802,4 +1812,179 @@ fn sqlite_backup_refuses_repositories_outside_the_archive_root() {
         stderr(&output)
     );
     assert!(env.log("borg.calls").is_empty());
+}
+
+#[test]
+fn target_switch_incomplete_then_complete_restores_from_target_b() {
+    if !(have("rsync") && have("sqlite3_rsync") && have("sqlite3") && have("python3")) {
+        eprintln!("skipping: rsync, sqlite3_rsync, sqlite3 or python3 is not installed");
+        return;
+    }
+    let env = PushEnv::new();
+    for tool in ["rsync", "sqlite3_rsync"] {
+        fs::remove_file(env.bin().join(tool)).unwrap();
+    }
+    let home = env.home();
+    let dest = env.root().join("hub");
+    fs::create_dir_all(dest.join("targethost-a")).unwrap();
+    fs::create_dir_all(dest.join("targethost-b")).unwrap();
+    let fake_ssh = env.root().join("ssh dir/fake-ssh");
+    write_exe(
+        &fake_ssh,
+        &format!(
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -e) shift 2 ;; --) shift ;; -*) shift ;; *) break ;; esac; done
+shift
+cd '{}'/"$SESS_PUSH_HOST" || exit 1
+for a in "$@"; do case "$a" in home/*.db) mkdir -p "$(dirname "$a")" ;; esac; done
+exec sh -c "$*"
+"#,
+            dest.display()
+        ),
+    );
+    let rsh = fake_ssh.to_str().unwrap();
+    let transcript = env.file(".claude/projects/-w/a.jsonl", "transcript from A and B\n");
+    let codex = env.file(".codex/sessions/r.jsonl", "codex transcript payload\n");
+    let store = home.join(".gemini/antigravity/conversations/a.db");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let sql = |path: &Path, statement: &str| {
+        let output = Command::new("sqlite3")
+            .arg(path)
+            .arg(statement)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    sql(&store, "CREATE TABLE t(x); INSERT INTO t VALUES (7);");
+    let inventory = |codex_incomplete: bool| {
+        let mtime = |path: &Path| {
+            fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        let mut archive_only = source(&store, &home, "sqlite", mtime(&store), None);
+        archive_only["role"] = json!("archive_only");
+        let mut codex_agent = agent(
+            "codex",
+            !codex_incomplete,
+            json!([home.join(".codex")]),
+            vec![source(&codex, &home, "file", mtime(&codex), None)],
+        );
+        if codex_incomplete {
+            codex_agent["error"] = json!("permission denied");
+        }
+        env.set_inventory(json!([
+            agent(
+                "claude_code",
+                true,
+                json!([home.join(".claude/projects")]),
+                vec![source(&transcript, &home, "file", mtime(&transcript), None)]
+            ),
+            agent(
+                "antigravity",
+                true,
+                json!([home.join(".gemini/antigravity")]),
+                vec![archive_only]
+            ),
+            codex_agent,
+        ]));
+    };
+
+    // Initial push to target A.
+    inventory(false);
+    let output = env.run(&[("SESS_PUSH_RSH", rsh), ("SESS_PUSH_HOST", "targethost-a")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let dest_a = dest.join("targethost-a");
+    assert_eq!(
+        read(&dest_a.join("home/.claude/projects/-w/a.jsonl")),
+        "transcript from A and B\n"
+    );
+    assert_eq!(
+        read(&dest_a.join("home/.codex/sessions/r.jsonl")),
+        "codex transcript payload\n"
+    );
+    assert_eq!(
+        sql(
+            &dest_a.join("home/.gemini/antigravity/conversations/a.db"),
+            "SELECT x FROM t;"
+        )
+        .trim(),
+        "7"
+    );
+    let roots_a: Value =
+        serde_json::from_str(&read(&dest_a.join(".sess-meta/roots.json"))).unwrap();
+    assert_eq!(roots_a["host"], "targethost-a");
+    let target_a = meta(&env)["archive_target"].clone();
+    let files_state_a = read(&env.state().join("files-state.json"));
+    let sqlite_state_a = read(&env.state().join("sqlite-state.json"));
+    let roots_state_a = read(&env.state().join("roots.json"));
+
+    // Switch to target B with an incomplete inventory: B stays pending and
+    // target A's state is not committed.
+    inventory(true);
+    let output = env.run(&[("SESS_PUSH_RSH", rsh), ("SESS_PUSH_HOST", "targethost-b")]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(
+        meta(&env)["archive_target"],
+        target_a,
+        "target B remains pending after an incomplete switch"
+    );
+    assert_eq!(
+        read(&env.state().join("files-state.json")),
+        files_state_a,
+        "target A file stamps stay intact"
+    );
+    assert_eq!(
+        read(&env.state().join("sqlite-state.json")),
+        sqlite_state_a,
+        "target A SQLite stamps stay intact"
+    );
+    assert_eq!(
+        read(&env.state().join("roots.json")),
+        roots_state_a,
+        "target A roots state stays intact"
+    );
+    let dest_b = dest.join("targethost-b");
+    assert!(
+        !dest_b.join("home/.codex/sessions/r.jsonl").exists(),
+        "the incomplete agent is not pushed to B yet"
+    );
+
+    // Recover a complete inventory on B: every unchanged transcript, roots,
+    // and the archive-only SQLite store arrive at B.
+    inventory(false);
+    let output = env.run(&[("SESS_PUSH_RSH", rsh), ("SESS_PUSH_HOST", "targethost-b")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(meta(&env)["archive_target"]["host"], "targethost-b");
+    assert_eq!(
+        read(&dest_b.join("home/.claude/projects/-w/a.jsonl")),
+        "transcript from A and B\n"
+    );
+    assert_eq!(
+        read(&dest_b.join("home/.codex/sessions/r.jsonl")),
+        "codex transcript payload\n"
+    );
+    let roots_b: Value =
+        serde_json::from_str(&read(&dest_b.join(".sess-meta/roots.json"))).unwrap();
+    assert_eq!(roots_b["host"], "targethost-b");
+    assert_eq!(
+        sql(
+            &dest_b.join("home/.gemini/antigravity/conversations/a.db"),
+            "SELECT x FROM t;"
+        )
+        .trim(),
+        "7"
+    );
+
+    // Verify and restore the transcript contents from target B.
+    let b_transcript = read(&dest_b.join("home/.claude/projects/-w/a.jsonl"));
+    assert_eq!(b_transcript, "transcript from A and B\n");
+    fs::remove_file(&transcript).unwrap();
+    fs::copy(dest_b.join("home/.claude/projects/-w/a.jsonl"), &transcript).unwrap();
+    assert_eq!(read(&transcript), "transcript from A and B\n");
 }
