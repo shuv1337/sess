@@ -43,7 +43,7 @@ Needs bash 3.2 or later, `python3` (standard library only), `rsync`, and
 | `SESS_PUSH_LOCK_MODE` | `auto` | `flock` where available, else an atomic `mkdir` lock |
 | `SESS_PUSH_MAX_BATCH_BYTES` | unset | refuse a run whose new or changed transcript bytes exceed this (unchanged files re-checked by a full pass do not count); leave unset for the first seed |
 | `SESS_PUSH_FULL_INTERVAL` | `86400` | seconds between passes that re-check every file with `--checksum` |
-| `SESS_PUSH_SQLITE_INTERVAL` | `3600` | re-push an unchanged SQLite store after this many seconds |
+| `SESS_PUSH_SQLITE_INTERVAL` | `3600` | re-push an unchanged indexable SQLite store after this many seconds (unchanged `archive_only` stores are not re-pushed) |
 | `SESS_BIN`, `RSYNC_BIN`, `SQLITE3_RSYNC_BIN`, `PYTHON3_BIN` | on `PATH` | tool overrides |
 
 Each run:
@@ -67,9 +67,10 @@ Each run:
    uses `--delete*`, `--append*`, `-a`, `-l`/`--links`, `--inplace` or
    `--itemize-changes` (which would send `--log-format` to the hub). Backup
    directory names strictly increase, even within one second.
-6. Pushes each SQLite store whose DB or `-wal` mtime changed, or that has not
-   been pushed for `SESS_PUSH_SQLITE_INTERVAL`, with `sqlite3_rsync`. A store's
-   entry in `sqlite-state.json` advances only after `sqlite3_rsync` exits 0.
+6. Pushes each SQLite store whose DB or `-wal` mtime changed, or (unless its
+   `role` is `archive_only`) that has not been pushed for
+   `SESS_PUSH_SQLITE_INTERVAL`, with `sqlite3_rsync`. A store's entry in
+   `sqlite-state.json` advances only after `sqlite3_rsync` exits 0.
 
 Exit status: 0 done, 1 a transfer failed, 2 misconfigured, 3 degraded (an
 incomplete inventory, an unsafe path, a missing `sqlite3_rsync`, or another

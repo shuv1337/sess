@@ -271,11 +271,15 @@ def plan(env):
                     continue
                 effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
                 prev = sqlite_state.get(path)
-                if (
-                    prev is None
-                    or int(prev.get("effective_mtime_ms", -1)) != effective
-                    or now - int(prev.get("last_pushed_at", 0)) >= sqlite_interval
-                ):
+                changed = prev is None or int(prev.get("effective_mtime_ms", -1)) != effective
+                # Archive-only stores (Antigravity conversations/*.db) are
+                # immutable archives: only a new or changed store is pushed.
+                # Indexable stores keep the periodic refresh as well.
+                due = changed or (
+                    src.get("role") != "archive_only"
+                    and now - int(prev.get("last_pushed_at", 0)) >= sqlite_interval
+                )
+                if due:
                     sqlites.append((path, rel, effective))
                 continue
             # The destination is part of the stamp, so a root remap re-sends.

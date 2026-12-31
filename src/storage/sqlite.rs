@@ -19,7 +19,7 @@ use crate::model::{
     S2CODE_PROVIDER_LINK_KIND, SourceDigest, SourceFile, UsageGrain, UsageMetadata, UsageRecord,
     validate_host,
 };
-use crate::receipts::ReceiptCursor;
+use crate::receipts::{FileIdentity, ReceiptCursor};
 use crate::usage::{ConversationLabel, SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
 /// A DB row whose backing source file is missing on disk.
@@ -81,6 +81,62 @@ pub struct HostScanState {
     pub last_scan_ts: Option<i64>,
     pub complete: bool,
 }
+
+/// A file digest verified against its receipt, keyed by `(host, logical_path)`.
+///
+/// Stored in the additive `verified_receipt_digests` table so a later receipt
+/// batch can accept an unchanged file without re-reading it. The identity
+/// fields must all match the file currently on disk and `sha256` must equal
+/// the receipt's digest for the row to count as a cache hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReceiptDigest {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub sha256: String,
+}
+
+impl VerifiedReceiptDigest {
+    pub fn from_identity(identity: &FileIdentity, sha256: String) -> Self {
+        let (dev, ino, size, mtime_sec, mtime_nsec) = identity.cache_fields();
+        Self {
+            dev,
+            ino,
+            size,
+            mtime_sec,
+            mtime_nsec,
+            sha256,
+        }
+    }
+
+    pub fn matches_identity(&self, identity: &FileIdentity) -> bool {
+        identity.matches_cache_fields(
+            self.dev,
+            self.ino,
+            self.size,
+            self.mtime_sec,
+            self.mtime_nsec,
+        )
+    }
+}
+
+/// Additive table for [`VerifiedReceiptDigest`]. It is created outside the
+/// versioned migrations so rolling back to an older build that only knows
+/// `schema_migrations` version 7 remains compatible.
+const VERIFIED_RECEIPT_DIGESTS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS verified_receipt_digests (
+        host         TEXT NOT NULL,
+        logical_path TEXT NOT NULL,
+        dev          INTEGER NOT NULL,
+        ino          INTEGER NOT NULL,
+        size         INTEGER NOT NULL,
+        mtime_sec    INTEGER NOT NULL,
+        mtime_nsec   INTEGER NOT NULL,
+        sha256       TEXT NOT NULL,
+        PRIMARY KEY (host, logical_path)
+    )";
 
 /// Settings `sess config` changes together.
 #[derive(Debug, Default, Clone)]
@@ -552,6 +608,7 @@ impl Storage {
         };
 
         storage.run_migrations()?;
+        storage.ensure_verified_receipt_digests_table()?;
 
         Ok(storage)
     }
@@ -664,6 +721,119 @@ impl Storage {
         }
 
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Create the additive digest-cache table on databases created before it
+    /// existed, without adding a schema migration. Checking first keeps
+    /// read-oriented opens from taking a writer lock when the table is
+    /// already present.
+    fn ensure_verified_receipt_digests_table(&self) -> Result<()> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'verified_receipt_digests')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            self.conn.execute_batch(VERIFIED_RECEIPT_DIGESTS_SCHEMA)?;
+        }
+        Ok(())
+    }
+
+    /// All persisted verified receipt digests for `host`, keyed by logical path.
+    pub fn verified_receipt_digests(
+        &self,
+        host: &str,
+    ) -> Result<HashMap<String, VerifiedReceiptDigest>> {
+        let mut statement = self.conn.prepare(
+            "SELECT logical_path, dev, ino, size, mtime_sec, mtime_nsec, sha256
+             FROM verified_receipt_digests WHERE host = ?",
+        )?;
+        let rows = statement.query_map([host], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                VerifiedReceiptDigest {
+                    dev: row.get::<_, i64>(1)? as u64,
+                    ino: row.get::<_, i64>(2)? as u64,
+                    size: row.get::<_, i64>(3)? as u64,
+                    mtime_sec: row.get::<_, i64>(4)?,
+                    mtime_nsec: row.get::<_, i64>(5)?,
+                    sha256: row.get::<_, String>(6)?,
+                },
+            ))
+        })?;
+        let mut digests = HashMap::new();
+        for row in rows {
+            let (logical_path, digest) = row?;
+            digests.insert(logical_path, digest);
+        }
+        Ok(digests)
+    }
+
+    /// Insert or update the cached digest for one `(host, logical_path)`.
+    pub fn upsert_verified_receipt_digest(
+        &self,
+        host: &str,
+        logical_path: &str,
+        identity: &FileIdentity,
+        sha256: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.write_verified_receipt_digest(&tx, host, logical_path, identity, sha256)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batch version of [`Self::upsert_verified_receipt_digest`] in one
+    /// transaction, so verifying many files does not commit per file.
+    pub fn upsert_verified_receipt_digests(
+        &self,
+        host: &str,
+        entries: &[(String, FileIdentity, String)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (logical_path, identity, sha256) in entries {
+            self.write_verified_receipt_digest(&tx, host, logical_path, identity, sha256)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_verified_receipt_digest(
+        &self,
+        tx: &Transaction<'_>,
+        host: &str,
+        logical_path: &str,
+        identity: &FileIdentity,
+        sha256: &str,
+    ) -> Result<()> {
+        let (dev, ino, size, mtime_sec, mtime_nsec) = identity.cache_fields();
+        tx.execute(
+            "INSERT INTO verified_receipt_digests
+                 (host, logical_path, dev, ino, size, mtime_sec, mtime_nsec, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (host, logical_path) DO UPDATE SET
+                 dev = excluded.dev,
+                 ino = excluded.ino,
+                 size = excluded.size,
+                 mtime_sec = excluded.mtime_sec,
+                 mtime_nsec = excluded.mtime_nsec,
+                 sha256 = excluded.sha256",
+            rusqlite::params![
+                host,
+                logical_path,
+                dev as i64,
+                ino as i64,
+                size as i64,
+                mtime_sec,
+                mtime_nsec,
+                sha256,
+            ],
+        )?;
         Ok(())
     }
 

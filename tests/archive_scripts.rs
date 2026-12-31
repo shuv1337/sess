@@ -913,6 +913,73 @@ fn sqlite_wal_only_change_pushes_and_failure_keeps_state() {
 }
 
 #[test]
+fn archive_only_sqlite_is_not_periodically_re_pushed_but_changes_are() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let agy_root = home.join(".gemini/antigravity");
+    let agy = env.file(".gemini/antigravity/conversations/a.db", "archive-only-db");
+    let oc_root = home.join(".local/share/opencode");
+    let opencode = env.file(".local/share/opencode/opencode.db", "indexable-db");
+
+    let archive_only = |mtime: i64| {
+        let mut entry = source(&agy, &home, "sqlite", mtime, None);
+        entry["role"] = json!("archive_only");
+        entry
+    };
+    let set = |agy_mtime: i64| {
+        env.set_inventory(json!([
+            agent(
+                "antigravity",
+                true,
+                json!([agy_root]),
+                vec![archive_only(agy_mtime)]
+            ),
+            agent(
+                "opencode",
+                true,
+                json!([oc_root]),
+                vec![source(&opencode, &home, "sqlite", 1000, None)]
+            ),
+        ]));
+    };
+    let pushes = |calls: &[String], base: &str| {
+        calls
+            .iter()
+            .filter(|line| line.split('|').nth(2) == Some(base))
+            .count()
+    };
+
+    // A new archive-only store is pushed immediately, like any other store.
+    set(2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 1);
+    assert_eq!(pushes(&calls, "opencode.db"), 1);
+
+    // Once the SQLite refresh interval elapses, only the indexable store is
+    // re-pushed; the unchanged archive-only store stays idle.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 1);
+    assert_eq!(pushes(&calls, "opencode.db"), 2);
+
+    // A modified archive-only store is still pushed without waiting for the
+    // interval.
+    set(3000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 2);
+    assert_eq!(pushes(&calls, "opencode.db"), 2);
+    assert_eq!(
+        env.sqlite_state()[agy.to_str().unwrap()]["effective_mtime_ms"],
+        3000
+    );
+}
+
+#[test]
 fn push_rsh_runs_ssh_with_the_dedicated_key_only() {
     let temp = TempDir::new().unwrap();
     let fake_ssh = temp.path().join("ssh");

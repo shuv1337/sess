@@ -50,10 +50,14 @@ fn pi(id: &str, text: &str) -> String {
 }
 
 fn opencode_db(path: &Path, session_id: &str, text: &str) {
+    opencode_db_sessions(path, &[(session_id, text)]);
+}
+
+fn opencode_db_sessions(path: &Path, sessions: &[(&str, &str)]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = Connection::open(path).unwrap();
     connection
-        .execute_batch(&format!(
+        .execute_batch(
             r#"CREATE TABLE session (
                 id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL,
                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, model TEXT
@@ -62,13 +66,30 @@ fn opencode_db(path: &Path, session_id: &str, text: &str) {
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
                 seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
                 time_updated INTEGER NOT NULL, data TEXT NOT NULL
-            );
-            INSERT INTO session VALUES ('{session_id}', '/work/oc', 'OpenCode', 1000, 2000, NULL);
-            INSERT INTO session_message VALUES
-                ('m1', '{session_id}', 'assistant', 1, 2000, 2000,
-                 '{{"time":{{"created":2000}},"content":[{{"type":"text","text":"{text}"}}]}}');"#
-        ))
+            );"#,
+        )
         .unwrap();
+    for (session_id, text) in sessions {
+        connection
+            .execute(
+                "INSERT INTO session VALUES (?1, '/work/oc', 'OpenCode', 1000, 2000, NULL)",
+                [session_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_message VALUES
+                    (?1, ?2, 'assistant', 1, 2000, 2000, ?3)",
+                rusqlite::params![
+                    format!("{session_id}-m1"),
+                    session_id,
+                    format!(
+                        r#"{{"time":{{"created":2000}},"content":[{{"type":"text","text":"{text}"}}]}}"#
+                    ),
+                ],
+            )
+            .unwrap();
+    }
 }
 
 fn antigravity_db(path: &Path, id: &str, title: &str) {
@@ -1586,4 +1607,211 @@ fn a_raw_file_emptied_without_a_receipt_after_verification_fails_closed() {
     );
     assert_eq!(hub.cursor_offset("h"), None);
     assert!(hub.rows().is_empty());
+}
+
+#[test]
+fn opencode_receipt_scans_only_its_store_and_merges_shared_sessions() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(
+        &view.join(db_a),
+        &[
+            ("only-a", "alphaonlymarker"),
+            ("shared", "sharedalphamarker"),
+        ],
+    );
+    opencode_db_sessions(
+        &view.join(db_b),
+        &[("only-b", "betaonlymarker"), ("shared", "sharedbetamarker")],
+    );
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let stats = indexer.full_index().unwrap();
+    assert_eq!(stats.conversations_inserted, 3);
+    assert_eq!(search(&indexer, "sharedbetamarker", None).len(), 1);
+
+    // DB B changes without a receipt. A receipt for DB A only may rescan DB
+    // A and the shared session, never DB B's unique session.
+    Connection::open(view.join(db_b))
+        .unwrap()
+        .execute(
+            "UPDATE session_message SET data = replace(data, 'betaonlymarker', 'betachangedmarker')",
+            [],
+        )
+        .unwrap();
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &digest_a, 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.receipts, report.files), (1, 1));
+    assert_eq!(
+        report.stats.files_scanned, 2,
+        "only DB A's unique session and the merged shared session are emitted"
+    );
+    assert_eq!(
+        (
+            report.stats.conversations_inserted,
+            report.stats.conversations_updated
+        ),
+        (0, 0)
+    );
+    assert_eq!(search(&indexer, "alphaonlymarker", None).len(), 1);
+    assert_eq!(search(&indexer, "sharedalphamarker", None).len(), 1);
+    assert_eq!(search(&indexer, "sharedbetamarker", None).len(), 1);
+    assert_eq!(search(&indexer, "betaonlymarker", None).len(), 1);
+    assert!(
+        search(&indexer, "betachangedmarker", None).is_empty(),
+        "an untouched database's unique session must not be rescanned"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+}
+
+#[test]
+fn verified_receipt_digests_cache_hits_across_runs_and_rehashes_on_change() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let hub = Hub::new();
+    let logical = "home/unrouted.bin";
+    let file = hub.path("view/h").join(logical);
+    let original = b"original cache payload";
+    write(&file, original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let original_digest = sha256(original);
+    let first = receipt("h", logical, &original_digest, 1);
+    write(&log, &first);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 1));
+
+    let cached = |hub: &Hub, logical: &str| -> (i64, i64, i64, i64, i64, String) {
+        hub.db()
+            .query_row(
+                "SELECT dev, ino, size, mtime_sec, mtime_nsec, sha256
+                 FROM verified_receipt_digests WHERE host = 'h' AND logical_path = ?1",
+                [logical],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let metadata = fs::metadata(&file).unwrap();
+    let row = cached(&hub, logical);
+    assert_eq!(row.0, metadata.dev() as i64);
+    assert_eq!(row.1, metadata.ino() as i64);
+    assert_eq!(row.2, metadata.len() as i64);
+    assert_eq!(row.5, original_digest);
+
+    // A fresh indexer (and fresh in-memory known map) uses the persistent
+    // cache: the file is made unreadable, so a re-hash would fail, but the
+    // receipt matching the cached identity and digest succeeds.
+    drop(indexer);
+    let mut indexer = hub.indexer();
+    let second = receipt("h", logical, &original_digest, 2);
+    append(&log, &second);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = indexer.index_receipts("h", &log).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 1));
+    let second_offset = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(hub.cursor_offset("h"), Some(second_offset));
+
+    // A different receipt digest misses the cache, re-hashes the file, and
+    // fails closed without advancing the cursor or changing the cache.
+    append(&log, &receipt("h", logical, &"0".repeat(64), 3));
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(second_offset));
+    assert_eq!(cached(&hub, logical).5, original_digest);
+
+    // A modified file misses the cache by identity, re-hashes, updates the
+    // cache, and indexes the receipted bytes.
+    let updated = b"updated cache payload with more bytes";
+    write(&file, updated);
+    let updated_digest = sha256(updated);
+    append(&log, &receipt("h", logical, &updated_digest, 4));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(
+        hub.cursor_offset("h"),
+        Some(fs::metadata(&log).unwrap().len() as i64)
+    );
+    let row = cached(&hub, logical);
+    assert_eq!(row.2, updated.len() as i64);
+    assert_eq!(row.5, updated_digest);
+}
+
+#[test]
+fn archive_only_antigravity_store_skips_hashing_but_not_containment_checks() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let logical = "home/.gemini/antigravity/conversations/corrupt.db";
+    write(&view.join(logical), b"not a sqlite database");
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", logical, &"1".repeat(64), 1);
+    write(&log, &line);
+
+    // Archive-only stores are never parsed or digested, so their receipt is
+    // accepted by identity without hashing the store.
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 0));
+    assert_eq!(report.stats.files_scanned, 0);
+    assert!(hub.rows().is_empty());
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+    let cached: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM verified_receipt_digests WHERE host = 'h'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached, 0);
+
+    // A missing store still fails closed even without hashing.
+    let missing = "home/.gemini/antigravity/conversations/missing.db";
+    append(&log, &receipt("h", missing, &"2".repeat(64), 2));
+    let offset = hub.cursor_offset("h");
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("missing.db")
+            && error.contains("cannot be read")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), offset);
+
+    // An escaped symlink still fails containment before its identity is used.
+    let escaped = "home/.gemini/antigravity/conversations/escape.db";
+    let outside = hub.path("outside/real.db");
+    write(&outside, b"outside");
+    symlink(&outside, &view.join(escaped));
+    let escaped_log = hub.path("receipts/h-escape.jsonl");
+    write(&escaped_log, receipt("h", escaped, &"3".repeat(64), 3));
+    let error = format!(
+        "{:#}",
+        indexer.index_receipts("h", &escaped_log).unwrap_err()
+    );
+    assert!(
+        error.contains("cannot be read") && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), offset);
 }
