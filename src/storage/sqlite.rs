@@ -943,46 +943,93 @@ impl Storage {
         Ok(())
     }
 
-    /// Previous OpenCode store-to-session membership for `host`.
-    pub fn opencode_store_sessions(&self, host: &str) -> Result<HashMap<PathBuf, HashSet<String>>> {
+    /// Whether `host` has an OpenCode store/session membership baseline.
+    pub fn has_opencode_store_sessions(&self, host: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM opencode_store_sessions WHERE host = ? LIMIT 1
+             )",
+            [host],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether `host` already has any indexed OpenCode conversation.
+    pub fn has_opencode_conversations(&self, host: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM conversations
+                 WHERE host = ? AND agent = 'opencode' LIMIT 1
+             )",
+            [host],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Previous OpenCode store-to-session membership for `host`, keyed by
+    /// archive-relative logical store path.
+    pub fn opencode_store_sessions(&self, host: &str) -> Result<HashMap<String, HashSet<String>>> {
         let mut statement = self
             .conn
             .prepare("SELECT store_path, session_id FROM opencode_store_sessions WHERE host = ?")?;
         let rows = statement.query_map([host], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut stores: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        let mut stores: HashMap<String, HashSet<String>> = HashMap::new();
         for row in rows {
             let (store_path, session_id) = row?;
-            stores
-                .entry(PathBuf::from(store_path))
-                .or_default()
-                .insert(session_id);
+            stores.entry(store_path).or_default().insert(session_id);
         }
         Ok(stores)
     }
 
+    fn insert_opencode_store_sessions(
+        &self,
+        tx: &Transaction<'_>,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let mut insert = tx.prepare(
+            "INSERT INTO opencode_store_sessions (host, store_path, session_id)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (store_path, session_ids) in stores {
+            for session_id in session_ids {
+                insert.execute(rusqlite::params![host, store_path, session_id])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Replace all OpenCode store-to-session membership for `host` with a
-    /// successful scan's freshly inventoried stores.
+    /// successful full scan's freshly inventoried logical stores.
     pub fn replace_opencode_store_sessions(
         &self,
         host: &str,
-        stores: &HashMap<PathBuf, HashSet<String>>,
+        stores: &HashMap<String, HashSet<String>>,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM opencode_store_sessions WHERE host = ?", [host])?;
-        {
-            let mut insert = tx.prepare(
-                "INSERT INTO opencode_store_sessions (host, store_path, session_id)
-                 VALUES (?1, ?2, ?3)",
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace membership only for the given logical stores, leaving every
+    /// untargeted store's recorded membership untouched.
+    pub fn update_opencode_store_sessions(
+        &self,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for store_path in stores.keys() {
+            tx.execute(
+                "DELETE FROM opencode_store_sessions WHERE host = ? AND store_path = ?",
+                rusqlite::params![host, store_path],
             )?;
-            for (store_path, session_ids) in stores {
-                let store_path = store_path.to_string_lossy();
-                for session_id in session_ids {
-                    insert.execute(rusqlite::params![host, store_path.as_ref(), session_id])?;
-                }
-            }
         }
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
         tx.commit()?;
         Ok(())
     }

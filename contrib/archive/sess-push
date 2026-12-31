@@ -63,7 +63,7 @@ esac
 case "$RSH" in
   *"'"* | *'"'* | *'\'*) die "SESS_PUSH_RSH path must not contain quotes or backslashes" 2 ;;
 esac
-export SESS_PUSH_HOST SESS_PUSH_RSH_MODE=$MODE
+export SESS_PUSH_HOST SESS_PUSH_MODE="$MODE" SESS_PUSH_RSH_MODE=$MODE
 
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
@@ -183,12 +183,16 @@ def under(path, root):
 def root_id(root):
     return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
 
-def sqlite_stamp(path, src, rel):
+def sqlite_stamp(path, src, rel, env):
     try:
         wal_size = int(os.stat(path + "-wal").st_size)
     except OSError:
         wal_size = 0
     return {
+        "host": env.get("SESS_PUSH_HOST") or "",
+        "mode": env.get("SESS_PUSH_MODE") or "",
+        "remote": env.get("SESS_PUSH_REMOTE") or "",
+        "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
         "rel": rel,
         "size": int(src.get("size") or 0),
         "mtime_ms": int(src.get("mtime_ms") or 0),
@@ -207,6 +211,7 @@ def plan(env):
     meta = load(os.path.join(state_dir, "meta.json"), {})
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
+    archive_only_interval = int(env.get("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL") or 2592000)
     full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
     prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
 
@@ -284,19 +289,18 @@ def plan(env):
                     continue
                 effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
                 prev = sqlite_state.get(path)
-                stamp = sqlite_stamp(path, src, rel)
+                stamp = sqlite_stamp(path, src, rel, env)
                 changed = (
                     prev is None
                     or int(prev.get("effective_mtime_ms", -1)) != effective
                     or any(prev.get(k) != v for k, v in stamp.items())
                 )
-                # Archive-only stores (Antigravity conversations/*.db) are
-                # immutable archives: only a new or changed store is pushed.
-                # Indexable stores keep the periodic refresh as well.
-                due = changed or (
-                    src.get("role") != "archive_only"
-                    and now - int(prev.get("last_pushed_at", 0)) >= sqlite_interval
-                )
+                # Archive-only stores (Antigravity conversations/*.db) only
+                # refresh on change, target/remap, or a slow recovery interval.
+                # Indexable stores keep the hourly periodic refresh.
+                role = src.get("role")
+                periodic_interval = archive_only_interval if role == "archive_only" else sqlite_interval
+                due = changed or now - int(prev.get("last_pushed_at", 0)) >= periodic_interval
                 if due:
                     sqlites.append((path, rel, effective, json.dumps(stamp, sort_keys=True, separators=(",", ":"))))
                 continue

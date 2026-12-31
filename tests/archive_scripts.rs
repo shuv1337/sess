@@ -1062,6 +1062,42 @@ fn archive_only_sqlite_stamp_tracks_remaps_and_db_and_wal_changes() {
     let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(pushes(), 6);
+
+    // Changing archive target host or receive binary re-pushes.
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 7);
+    let alt_receive = env.bin().join("sess-archive-receive-alt");
+    fs::copy(env.bin().join("sess-archive-receive"), &alt_receive).unwrap();
+    let alt_receive = alt_receive.to_str().unwrap();
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 8);
+    let state = env.sqlite_state();
+    let entry = &state[db.to_str().unwrap()];
+    assert_eq!(entry["host"], "otherhost");
+    assert_eq!(entry["mode"], "local");
+    assert_eq!(entry["receive_bin"], alt_receive);
+
+    // The archive-only slow recovery interval defaults to 30 days, so the
+    // ordinary hourly interval still does not re-push; overriding the slow
+    // interval forces one recovery refresh.
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 8);
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+        ("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL", "0"),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 9);
 }
 
 #[test]

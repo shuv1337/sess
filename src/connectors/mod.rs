@@ -289,11 +289,16 @@ pub trait Connector: Send + Sync {
         })
     }
 
-    /// Session IDs currently held by each physical store under `roots`.
-    /// Connectors whose conversations do not span multiple stores return
-    /// `None`.
-    fn store_session_inventory(&self, _roots: &[PathBuf]) -> Result<Option<StoreSessionInventory>> {
-        Ok(None)
+    /// Streaming scan that also returns the per-store session inventory
+    /// observed while scanning. Connectors without multi-store sessions
+    /// return `None`.
+    fn scan_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        Ok((self.scan_streaming(roots, since_ts, visitor)?, None))
     }
 
     /// Targeted scan that also receives prior store membership for sessions

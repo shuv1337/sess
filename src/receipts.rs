@@ -5,6 +5,7 @@
 //! durable cursor and re-indexes just those files. Only complete lines are
 //! read; a partially written last line waits for the next run.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
@@ -81,11 +82,14 @@ impl ReceiptBatch {
 
     /// Latest receipt per logical path, in log order of their last receipt.
     pub fn latest_by_path(&self) -> Vec<&ReceiptRecord> {
-        let mut latest: Vec<&ReceiptRecord> = Vec::new();
-        for record in &self.records {
-            latest.retain(|kept| kept.logical_path != record.logical_path);
-            latest.push(record);
+        let mut seen = HashSet::new();
+        let mut latest = Vec::new();
+        for record in self.records.iter().rev() {
+            if seen.insert(record.logical_path.as_str()) {
+                latest.push(record);
+            }
         }
+        latest.reverse();
         latest
     }
 }

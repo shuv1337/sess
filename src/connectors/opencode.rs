@@ -174,6 +174,22 @@ impl Connector for OpenCodeConnector {
         scan_opencode_roots_streaming(roots, since_ts, self.recover_orphans, visitor)
     }
 
+    fn scan_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        scan_opencode_roots_streaming_inner(
+            roots,
+            since_ts,
+            None,
+            None,
+            self.recover_orphans,
+            visitor,
+        )
+    }
+
     fn scan_paths_streaming(
         &self,
         roots: &[PathBuf],
@@ -209,52 +225,6 @@ impl Connector for OpenCodeConnector {
         audited.sort();
         audited.dedup();
         audited
-    }
-
-    fn store_session_inventory(&self, roots: &[PathBuf]) -> Result<Option<StoreSessionInventory>> {
-        if self.recover_orphans {
-            return Ok(None);
-        }
-        let mut inventory = StoreSessionInventory {
-            complete: true,
-            ..Default::default()
-        };
-        for (_, family) in discover_opencode_families(roots, self.recover_orphans) {
-            for database in family.databases {
-                match inventory_database_session_ids(&database) {
-                    Ok(ids) => {
-                        inventory.stores.insert(database, ids);
-                    }
-                    Err(error) => {
-                        inventory.complete = false;
-                        tracing::debug!(
-                            agent = Agent::OpenCode.slug(),
-                            database = %database.display(),
-                            error = %format!("{error:#}"),
-                            "Failed to inventory OpenCode database sessions"
-                        );
-                    }
-                }
-            }
-            for storage in family.legacy_roots {
-                match inventory_legacy_session_ids(&storage) {
-                    Ok((ids, complete)) => {
-                        inventory.complete &= complete;
-                        inventory.stores.insert(storage, ids);
-                    }
-                    Err(error) => {
-                        inventory.complete = false;
-                        tracing::debug!(
-                            agent = Agent::OpenCode.slug(),
-                            root = %storage.display(),
-                            error = %format!("{error:#}"),
-                            "Failed to inventory legacy OpenCode sessions"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(Some(inventory))
     }
 
     fn scan_unindexed_sources(
@@ -351,17 +321,33 @@ struct OpenCodeFamily {
     databases: Vec<PathBuf>,
 }
 
+/// Whether `path` names an OpenCode SQLite database by extension.
+pub(crate) fn is_database_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension, "db" | "sqlite" | "sqlite3"))
+}
+
 /// The family directory a configured root widens to: a file-valued root
 /// (`OPENCODE_DB`) or a `storage` root shares its parent directory with
 /// sibling databases and legacy stores.
 pub(crate) fn family_virtual_root(root: &Path) -> PathBuf {
-    if root.is_file() {
+    if root.is_file() || (!root.is_dir() && is_database_file(root)) {
         root.parent().unwrap_or(Path::new(".")).to_path_buf()
     } else if root.file_name().is_some_and(|name| name == "storage") {
         root.parent().unwrap_or(root).to_path_buf()
     } else {
         root.to_path_buf()
     }
+}
+
+/// Whether `path` is an OpenCode store that belongs to `virtual_root`'s
+/// widened family: a database directly in the family directory, or any file
+/// under its legacy `storage/` tree.
+pub(crate) fn is_family_store_path(virtual_root: &Path, path: &Path) -> bool {
+    let storage = virtual_root.join("storage");
+    (path.parent() == Some(virtual_root) && is_database_file(path))
+        || (path.starts_with(&storage) && path != storage)
 }
 
 fn discover_opencode_families(
@@ -1818,7 +1804,7 @@ fn recover_orphan_sessions(
 
 fn discover_databases(root: &Path) -> Vec<PathBuf> {
     if root.is_file() {
-        return (root.extension().is_some_and(|extension| extension == "db"))
+        return is_database_file(root)
             .then(|| root.to_path_buf())
             .into_iter()
             .collect();
@@ -1829,9 +1815,7 @@ fn discover_databases(root: &Path) -> Vec<PathBuf> {
     let mut databases: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file() && path.extension().is_some_and(|extension| extension == "db")
-        })
+        .filter(|path| path.is_file() && is_database_file(path))
         .collect();
     databases.sort();
     databases
@@ -4839,6 +4823,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(calls, 1);
         assert_eq!(error.to_string(), "sqlite write failed");
+    }
+
+    #[test]
+    fn family_virtual_root_widens_database_paths_lexically_and_filters_stores() {
+        let missing_db = Path::new("/view/home/opencode.db");
+        assert_eq!(family_virtual_root(missing_db), Path::new("/view/home"));
+        let missing_sqlite = Path::new("/view/home/opencode.sqlite");
+        assert_eq!(family_virtual_root(missing_sqlite), Path::new("/view/home"));
+        let missing_sqlite3 = Path::new("/view/home/opencode.sqlite3");
+        assert_eq!(
+            family_virtual_root(missing_sqlite3),
+            Path::new("/view/home")
+        );
+        assert!(is_database_file(missing_db));
+        assert!(is_family_store_path(
+            Path::new("/view/home"),
+            Path::new("/view/home/sibling.sqlite3")
+        ));
+        assert!(is_family_store_path(
+            Path::new("/view/home"),
+            Path::new("/view/home/storage/session/proj/s.json")
+        ));
+        assert!(!is_family_store_path(
+            Path::new("/view/home"),
+            Path::new("/view/home/.claude/projects/-w/s.jsonl")
+        ));
     }
 
     #[test]

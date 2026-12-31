@@ -156,7 +156,7 @@ Schema tables:
 - `conversation_links`
 - `conversation_source_digests` (per-host source file SHA-256s)
 - `verified_receipt_digests` (additive cache of full-identity-matched receipt digests; not a schema migration)
-- `opencode_store_sessions` (additive OpenCode store/session membership for targeted receipt rescans)
+- `opencode_store_sessions` (additive OpenCode logical store/session membership for targeted receipt rescans)
 - `host_scan_state`, `receipt_cursors` (multi-host archive cursors)
 - `meta`
 - `schema_migrations`
