@@ -67,9 +67,9 @@ Each run:
    uses `--delete*`, `--append*`, `-a`, `-l`/`--links`, `--inplace` or
    `--itemize-changes` (which would send `--log-format` to the hub). Backup
    directory names strictly increase, even within one second.
-6. Pushes each SQLite store whose DB or `-wal` mtime changed, or (unless its
-   `role` is `archive_only`) that has not been pushed for
-   `SESS_PUSH_SQLITE_INTERVAL`, with `sqlite3_rsync`. A store's entry in
+6. Pushes each SQLite store whose archive destination or DB/WAL size/mtime
+   changed, or (unless its `role` is `archive_only`) that has not been pushed
+   for `SESS_PUSH_SQLITE_INTERVAL`, with `sqlite3_rsync`. A store's entry in
    `sqlite-state.json` advances only after `sqlite3_rsync` exits 0.
 
 Exit status: 0 done, 1 a transfer failed, 2 misconfigured, 3 degraded (an

@@ -9,8 +9,8 @@ use crate::connectors::source_home::{
     DigestCache, Normalized, SourceHomeConfig, SourceHomeContext, apply_source_digests,
     is_sqlite_store, warn_containment,
 };
-use crate::connectors::{Connector, ScanSummary, all_connectors};
-use crate::connectors::{cursor, parse_database_source_path};
+use crate::connectors::{Connector, ScanSummary, StoreSessionInventory, all_connectors};
+use crate::connectors::{cursor, opencode, parse_database_source_path};
 use crate::model::{Agent, Conversation};
 use crate::receipts;
 use crate::redaction::{
@@ -565,6 +565,12 @@ impl Indexer {
             )?;
             stats.files_scanned += summary.conversations;
             if summary.complete && !dropped {
+                if let Some(inventory) = connector.store_session_inventory(&roots)?
+                    && inventory.complete
+                {
+                    self.storage
+                        .replace_opencode_store_sessions(&host, &inventory.stores)?;
+                }
                 scanned_completely.insert(agent);
                 outcome.completed.insert(
                     agent,
@@ -748,22 +754,37 @@ impl Indexer {
         // not re-read an unchanged (possibly very large) store. The
         // persistent cache carries the same digests across runs.
         let mut known = HashMap::new();
-        let mut verified_digests = self.storage.verified_receipt_digests(host)?;
-        let connectors = context.connectors();
+
+        // Read the batch first, then load cached digests only for its paths.
+        let mut batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
+        let mut loaded_cache_paths = HashSet::new();
+        let mut verified_digests = HashMap::new();
+        load_receipt_digest_cache(
+            &self.storage,
+            host,
+            &batch,
+            &mut loaded_cache_paths,
+            &mut verified_digests,
+        )?;
 
         // Verify every received file before parsing anything.
-        let mut batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
         let mut verified = verify_receipt_batch(
             &context,
             &log,
-            &connectors,
             &mut batch,
             &mut budget,
             &mut self.receipt_verify_hook,
             &mut known,
             &mut verified_digests,
+            &mut loaded_cache_paths,
             &self.storage,
         )?;
+
+        // Discover connectors only after verification completes, so a root
+        // that arrived alongside a receipt in that window is routed.
+        let connectors = context.connectors();
+        let previous_store_sessions = self.storage.opencode_store_sessions(host)?;
+        let mut observed_store_sessions: Option<StoreSessionInventory> = None;
 
         // A batch that began writing but never advanced the cursor may have
         // left rows in SQLite without Tantivy documents (a crash between the
@@ -836,11 +857,32 @@ impl Indexer {
                         Ok(())
                     };
                     let summary = if route.rescan {
-                        connector.scan_streaming(&roots, None, &mut visit)
+                        connector
+                            .scan_streaming(&roots, None, &mut visit)
+                            .context("Receipt batch failed; receipt cursor not advanced")?
                     } else {
-                        connector.scan_paths_streaming(&roots, &route.targets, &mut visit)
-                    }
-                    .context("Receipt batch failed; receipt cursor not advanced")?;
+                        let previous: HashMap<PathBuf, HashSet<String>> = previous_store_sessions
+                            .iter()
+                            .filter(|(store, _)| {
+                                route.targets.iter().any(|target| {
+                                    target.as_path() == store.as_path() || target.starts_with(store)
+                                })
+                            })
+                            .map(|(store, ids)| (store.clone(), ids.clone()))
+                            .collect();
+                        let (summary, inventory) = connector
+                            .scan_paths_streaming_tracked(
+                                &roots,
+                                &route.targets,
+                                &previous,
+                                &mut visit,
+                            )
+                            .context("Receipt batch failed; receipt cursor not advanced")?;
+                        if let Some(inventory) = inventory {
+                            observed_store_sessions = Some(inventory);
+                        }
+                        summary
+                    };
                     stats.files_scanned += summary.conversations;
                     if !summary.complete || dropped {
                         complete = false;
@@ -869,15 +911,22 @@ impl Indexer {
                 // The replacements' receipts extend this batch, and their
                 // files are verified against them before the next pass.
                 batch.extend(receipts::read_appended(receipts_path, host, &batch)?);
+                load_receipt_digest_cache(
+                    &self.storage,
+                    host,
+                    &batch,
+                    &mut loaded_cache_paths,
+                    &mut verified_digests,
+                )?;
                 verified = verify_receipt_batch(
                     &context,
                     &log,
-                    &connectors,
                     &mut batch,
                     &mut budget,
                     &mut self.receipt_verify_hook,
                     &mut known,
                     &mut verified_digests,
+                    &mut loaded_cache_paths,
                     &self.storage,
                 )?;
             }
@@ -904,6 +953,12 @@ impl Indexer {
             anyhow::bail!(
                 "Receipt batch for {host} was only partly indexed; receipt cursor not advanced"
             );
+        }
+        if let Some(inventory) = observed_store_sessions
+            && inventory.complete
+        {
+            self.storage
+                .replace_opencode_store_sessions(host, &inventory.stores)?;
         }
         // The batch is durable in SQLite and Tantivy; only now may the
         // cursor move past it.
@@ -1709,6 +1764,16 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
                 if path.file_name().is_some_and(|name| name == "meta.json") {
                     route.rescan = true;
                 }
+            } else if agent == Agent::OpenCode
+                && roots
+                    .iter()
+                    .any(|root| path.starts_with(opencode::family_virtual_root(root)))
+            {
+                // A file-valued or `storage` OpenCode root widens to its
+                // parent family directory; sibling stores belong to it.
+                route.routed.push(path.clone());
+                route.targets.insert(path.clone());
+                route.also_read.push(path.clone());
             }
             continue;
         };
@@ -1727,7 +1792,6 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
                 // stores, so containment still covers every OpenCode root.
                 route.targets.insert(path.clone());
                 route.also_read.push(path.clone());
-                route.also_read.extend(roots.iter().cloned());
             }
             Agent::Cursor => {
                 let chat_dir = if is_jsonl(path) {
@@ -1762,6 +1826,9 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
                 route.also_read.push(path.clone());
             }
         }
+    }
+    if agent == Agent::OpenCode && !route.routed.is_empty() {
+        route.also_read.extend(roots.iter().cloned());
     }
     route
 }
@@ -1830,6 +1897,27 @@ impl ReceiptLog<'_> {
     }
 }
 
+/// Load persistent verified digests for any logical paths in `batch` not
+/// loaded yet into `verified_digests`.
+fn load_receipt_digest_cache(
+    storage: &Storage,
+    host: &str,
+    batch: &receipts::ReceiptBatch,
+    loaded_paths: &mut HashSet<String>,
+    verified_digests: &mut HashMap<String, VerifiedReceiptDigest>,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for record in batch.latest_by_path() {
+        if loaded_paths.insert(record.logical_path.clone()) {
+            missing.push(record.logical_path.clone());
+        }
+    }
+    if !missing.is_empty() {
+        verified_digests.extend(storage.verified_receipt_digests_for(host, &missing)?);
+    }
+    Ok(())
+}
+
 /// Verify that every file `batch` names matches its latest receipt.
 ///
 /// A file that does not match may be mid-receive: the receiver updates a
@@ -1842,17 +1930,18 @@ impl ReceiptLog<'_> {
 fn verify_receipt_batch(
     context: &SourceHomeContext,
     log: &ReceiptLog,
-    connectors: &[Box<dyn Connector>],
     batch: &mut receipts::ReceiptBatch,
     budget: &mut receipts::SettleBudget,
     hook: &mut Option<ReceiptVerifyHook>,
     known: &mut HashMap<PathBuf, (receipts::FileIdentity, String)>,
     verified_digests: &mut HashMap<String, VerifiedReceiptDigest>,
+    loaded_cache_paths: &mut HashSet<String>,
     storage: &Storage,
 ) -> Result<Vec<VerifiedReceipt>> {
     let host = log.host;
     let mut pending_digests: Vec<(String, receipts::FileIdentity, String)> = Vec::new();
     'verify: loop {
+        load_receipt_digest_cache(storage, host, batch, loaded_cache_paths, verified_digests)?;
         if let Some(hook) = hook.as_mut() {
             hook(receipts::VerifyHookPoint::BeforeHashing);
         }
@@ -1876,54 +1965,41 @@ fn verify_receipt_batch(
                 .logical_path(&path)
                 .unwrap_or_else(|| record.logical_path.clone());
             let current = receipts::FileIdentity::of_path(&path).with_context(unreadable)?;
-            let archive_only = is_archive_only_antigravity_store(context, connectors, &path);
-            let (actual, identity) = if archive_only {
-                // Antigravity `conversations/*.db` stores are archived but
-                // never parsed or digested. Containment and identity above
-                // still fail closed on missing, escaped, or changed files;
-                // the receipt digest is accepted without reading the store.
-                (record.sha256.clone(), Some(current))
-            } else {
-                let known_hit = known
-                    .get(&path)
-                    .filter(|(identity, sha256)| *identity == current && *sha256 == record.sha256)
-                    .cloned();
-                let persistent_hit = verified_digests
-                    .get(&logical_path)
-                    .filter(|cached| {
-                        cached.sha256 == record.sha256 && cached.matches_identity(&current)
-                    })
-                    .map(|cached| cached.sha256.clone());
-                match known_hit {
-                    Some((identity, sha256)) => (sha256, Some(identity)),
-                    None => match persistent_hit {
-                        Some(sha256) => (sha256, Some(current)),
-                        None => {
-                            let (sha256, identity) =
-                                receipts::sha256_stable(&path).with_context(unreadable)?;
-                            if let Some(identity) = identity {
-                                known.insert(path.clone(), (identity, sha256.clone()));
-                                if sha256 == record.sha256 {
-                                    pending_digests.push((
-                                        logical_path.clone(),
-                                        identity,
-                                        sha256.clone(),
-                                    ));
-                                    verified_digests.insert(
-                                        logical_path.clone(),
-                                        VerifiedReceiptDigest::from_identity(
-                                            &identity,
-                                            sha256.clone(),
-                                        ),
-                                    );
-                                }
-                            }
-                            (sha256, identity)
+            let known_hit = known
+                .get(&path)
+                .filter(|(identity, _)| *identity == current)
+                .cloned();
+            let persistent_hit = verified_digests
+                .get(&logical_path)
+                .filter(|cached| {
+                    cached.sha256 == record.sha256 && cached.matches_identity(&current)
+                })
+                .map(|cached| cached.sha256.clone());
+            let (actual, identity) = match known_hit {
+                Some((identity, sha256)) => (sha256, Some(identity)),
+                None => match persistent_hit {
+                    Some(sha256) => (sha256, Some(current)),
+                    None => {
+                        let (sha256, identity) =
+                            receipts::sha256_stable(&path).with_context(unreadable)?;
+                        if let Some(identity) = identity {
+                            known.insert(path.clone(), (identity, sha256.clone()));
                         }
-                    },
-                }
+                        (sha256, identity)
+                    }
+                },
             };
             if let Some(identity) = identity.filter(|_| actual == record.sha256) {
+                let already_cached = verified_digests.get(&logical_path).is_some_and(|cached| {
+                    cached.sha256 == actual && cached.matches_identity(&identity)
+                });
+                if !already_cached {
+                    verified_digests.insert(
+                        logical_path.clone(),
+                        VerifiedReceiptDigest::from_identity(&identity, actual.clone()),
+                    );
+                    pending_digests.push((logical_path.clone(), identity, actual.clone()));
+                }
                 verified.push(VerifiedReceipt {
                     sqlite: is_sqlite_store(&path),
                     path,
@@ -1977,30 +2053,6 @@ fn verify_receipt_batch(
         storage.upsert_verified_receipt_digests(host, &pending_digests)?;
         return Ok(verified);
     }
-}
-
-/// Whether `path` is an Antigravity `conversations/*.db` store: archived for
-/// provenance but never read by any connector or recorded in
-/// `conversation_source_digests`.
-fn is_archive_only_antigravity_store(
-    context: &SourceHomeContext,
-    connectors: &[Box<dyn Connector>],
-    path: &Path,
-) -> bool {
-    if path.extension().is_none_or(|extension| extension != "db") {
-        return false;
-    }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    connectors
-        .iter()
-        .filter(|connector| connector.agent() == Agent::Antigravity)
-        .flat_map(|connector| context.scan_roots(connector.as_ref()))
-        .any(|root| {
-            let conversations = root.join("conversations");
-            parent == conversations.as_path()
-        })
 }
 
 /// One pass's check that conversations are written only from verified bytes.

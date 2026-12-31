@@ -12,9 +12,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::connectors::{
-    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, database_source_path,
-    file_modified_since, flatten_json_content, json_f64, json_u64, normalized_token_total,
-    parse_database_source_path, root_paths, source_file,
+    Connector, ConnectorScan, RootOrigin, ScanSummary, SourceRoot, StoreSessionInventory,
+    database_source_path, file_modified_since, flatten_json_content, json_f64, json_u64,
+    normalized_token_total, parse_database_source_path, root_paths, source_file,
 };
 use crate::model::{
     Agent, Conversation, ConversationMetadata, Message, Role, SourceFile, UsageGrain,
@@ -183,6 +183,80 @@ impl Connector for OpenCodeConnector {
         scan_opencode_roots_targeted_streaming(roots, targets, self.recover_orphans, visitor)
     }
 
+    fn scan_paths_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        previous_store_sessions: &HashMap<PathBuf, HashSet<String>>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        scan_opencode_roots_targeted_streaming_tracked(
+            roots,
+            targets,
+            previous_store_sessions,
+            self.recover_orphans,
+            visitor,
+        )
+    }
+
+    fn auxiliary_read_roots(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        // A file-valued root or a root named `storage` widens to its parent
+        // family directory, where sibling databases and legacy stores live.
+        let mut audited = roots
+            .iter()
+            .map(|root| family_virtual_root(root))
+            .collect::<Vec<_>>();
+        audited.sort();
+        audited.dedup();
+        audited
+    }
+
+    fn store_session_inventory(&self, roots: &[PathBuf]) -> Result<Option<StoreSessionInventory>> {
+        if self.recover_orphans {
+            return Ok(None);
+        }
+        let mut inventory = StoreSessionInventory {
+            complete: true,
+            ..Default::default()
+        };
+        for (_, family) in discover_opencode_families(roots, self.recover_orphans) {
+            for database in family.databases {
+                match inventory_database_session_ids(&database) {
+                    Ok(ids) => {
+                        inventory.stores.insert(database, ids);
+                    }
+                    Err(error) => {
+                        inventory.complete = false;
+                        tracing::debug!(
+                            agent = Agent::OpenCode.slug(),
+                            database = %database.display(),
+                            error = %format!("{error:#}"),
+                            "Failed to inventory OpenCode database sessions"
+                        );
+                    }
+                }
+            }
+            for storage in family.legacy_roots {
+                match inventory_legacy_session_ids(&storage) {
+                    Ok((ids, complete)) => {
+                        inventory.complete &= complete;
+                        inventory.stores.insert(storage, ids);
+                    }
+                    Err(error) => {
+                        inventory.complete = false;
+                        tracing::debug!(
+                            agent = Agent::OpenCode.slug(),
+                            root = %storage.display(),
+                            error = %format!("{error:#}"),
+                            "Failed to inventory legacy OpenCode sessions"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Some(inventory))
+    }
+
     fn scan_unindexed_sources(
         &self,
         roots: &[PathBuf],
@@ -277,6 +351,19 @@ struct OpenCodeFamily {
     databases: Vec<PathBuf>,
 }
 
+/// The family directory a configured root widens to: a file-valued root
+/// (`OPENCODE_DB`) or a `storage` root shares its parent directory with
+/// sibling databases and legacy stores.
+pub(crate) fn family_virtual_root(root: &Path) -> PathBuf {
+    if root.is_file() {
+        root.parent().unwrap_or(Path::new(".")).to_path_buf()
+    } else if root.file_name().is_some_and(|name| name == "storage") {
+        root.parent().unwrap_or(root).to_path_buf()
+    } else {
+        root.to_path_buf()
+    }
+}
+
 fn discover_opencode_families(
     roots: &[PathBuf],
     recover_orphans: bool,
@@ -284,13 +371,7 @@ fn discover_opencode_families(
     let mut families: HashMap<PathBuf, OpenCodeFamily> = HashMap::new();
 
     for root in roots {
-        let virtual_root = if root.is_file() {
-            root.parent().unwrap_or(Path::new(".")).to_path_buf()
-        } else if root.file_name().is_some_and(|name| name == "storage") {
-            root.parent().unwrap_or(root).to_path_buf()
-        } else {
-            root.clone()
-        };
+        let virtual_root = family_virtual_root(root);
         let family = families.entry(virtual_root.clone()).or_default();
         if let Some(storage) = legacy_storage_root(root, recover_orphans) {
             family.legacy_roots.push(storage);
@@ -440,7 +521,8 @@ fn scan_opencode_roots_streaming(
     recover_orphans: bool,
     visitor: &mut dyn FnMut(Conversation) -> Result<()>,
 ) -> Result<ScanSummary> {
-    scan_opencode_roots_streaming_inner(roots, since_ts, None, recover_orphans, visitor)
+    scan_opencode_roots_streaming_inner(roots, since_ts, None, None, recover_orphans, visitor)
+        .map(|(summary, _)| summary)
 }
 
 /// Targeted streaming scan for receipt paths. Single-copy sessions are
@@ -452,20 +534,47 @@ fn scan_opencode_roots_targeted_streaming(
     recover_orphans: bool,
     visitor: &mut dyn FnMut(Conversation) -> Result<()>,
 ) -> Result<ScanSummary> {
-    scan_opencode_roots_streaming_inner(roots, None, Some(targets), recover_orphans, visitor)
+    let previous = HashMap::new();
+    scan_opencode_roots_targeted_streaming_tracked(
+        roots,
+        targets,
+        &previous,
+        recover_orphans,
+        visitor,
+    )
+    .map(|(summary, _)| summary)
+}
+
+fn scan_opencode_roots_targeted_streaming_tracked(
+    roots: &[PathBuf],
+    targets: &HashSet<PathBuf>,
+    previous_store_sessions: &HashMap<PathBuf, HashSet<String>>,
+    recover_orphans: bool,
+    visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+    scan_opencode_roots_streaming_inner(
+        roots,
+        None,
+        Some(targets),
+        Some(previous_store_sessions),
+        recover_orphans,
+        visitor,
+    )
 }
 
 fn scan_opencode_roots_streaming_inner(
     roots: &[PathBuf],
     since_ts: Option<i64>,
     targets: Option<&HashSet<PathBuf>>,
+    previous_store_sessions: Option<&HashMap<PathBuf, HashSet<String>>>,
     recover_orphans: bool,
     visitor: &mut dyn FnMut(Conversation) -> Result<()>,
-) -> Result<ScanSummary> {
+) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
     // Orphan recovery synthesizes sessions no inventory can list; it is an
     // explicit opt-in, so it keeps the buffered scan.
     if recover_orphans {
-        return scan_opencode_roots(roots, since_ts, recover_orphans)?.visit(visitor);
+        let summary = scan_opencode_roots(roots, since_ts, recover_orphans)?.visit(visitor)?;
+        return Ok((summary, None));
     }
     let families = discover_opencode_families(roots, recover_orphans);
     let database_count = families
@@ -482,10 +591,13 @@ fn scan_opencode_roots_streaming_inner(
             parse_errors = 0,
             "Completed OpenCode session scan"
         );
-        return Ok(ScanSummary {
-            conversations: 0,
-            complete: true,
-        });
+        return Ok((
+            ScanSummary {
+                conversations: 0,
+                complete: true,
+            },
+            None,
+        ));
     }
 
     // Stores in the order the buffered scan reads them.
@@ -507,7 +619,14 @@ fn scan_opencode_roots_streaming_inner(
             if !matched {
                 // An unexpected target layout could belong to any store;
                 // fall back to scanning every store.
-                return scan_opencode_roots_streaming(roots, None, recover_orphans, visitor);
+                return scan_opencode_roots_streaming_inner(
+                    roots,
+                    None,
+                    None,
+                    None,
+                    recover_orphans,
+                    visitor,
+                );
             }
         }
         Some(
@@ -552,7 +671,8 @@ fn scan_opencode_roots_streaming_inner(
         );
         let mut scan = scan_opencode_roots(roots, since_ts, recover_orphans)?;
         scan.complete = false;
-        return scan.visit(visitor);
+        let summary = scan.visit(visitor)?;
+        return Ok((summary, None));
     }
     let mut copies: HashMap<&str, usize> = HashMap::new();
     for ids in &inventories {
@@ -625,11 +745,14 @@ fn scan_opencode_roots_streaming_inner(
     }
 
     // Sessions copied into several stores, merged a batch at a time. When
-    // targeting, use only shared sessions with a copy in a targeted store;
+    // targeting, use shared sessions with a copy in a targeted store, plus
+    // sessions that used to belong to a targeted store and still exist in a
+    // sibling (so removing one copy rebuilds the session from survivors);
     // read copies from every store that holds them to preserve merging.
     let selected_shared: HashSet<String> = match &targeted {
         Some(flags) => {
             let mut selected = HashSet::new();
+            let mut targeted_single = HashSet::new();
             for (index, ids) in inventories.iter().enumerate() {
                 if !flags[index] {
                     continue;
@@ -637,6 +760,30 @@ fn scan_opencode_roots_streaming_inner(
                 for id in ids {
                     if shared_ids.contains(id) {
                         selected.insert(id.clone());
+                    } else {
+                        targeted_single.insert(id.clone());
+                    }
+                }
+            }
+            if let Some(previous) = previous_store_sessions {
+                let previously_targeted: HashSet<String> = sources.iter().enumerate().fold(
+                    HashSet::new(),
+                    |mut ids, (index, (_, source))| {
+                        if flags[index]
+                            && let Some(store_ids) = previous.get(source.path())
+                        {
+                            ids.extend(store_ids.iter().cloned());
+                        }
+                        ids
+                    },
+                );
+                let current_ids: HashSet<&str> = inventories
+                    .iter()
+                    .flat_map(|ids| ids.iter().map(String::as_str))
+                    .collect();
+                for id in previously_targeted {
+                    if current_ids.contains(id.as_str()) && !targeted_single.contains(&id) {
+                        selected.insert(id);
                     }
                 }
             }
@@ -695,10 +842,21 @@ fn scan_opencode_roots_streaming_inner(
         parse_errors,
         "Completed OpenCode session scan"
     );
-    Ok(ScanSummary {
-        conversations: emitted.get(),
-        complete: parse_errors == 0,
-    })
+    let stores = sources
+        .iter()
+        .zip(&inventories)
+        .map(|((_, source), ids)| (source.path().to_path_buf(), ids.clone()))
+        .collect();
+    Ok((
+        ScanSummary {
+            conversations: emitted.get(),
+            complete: parse_errors == 0,
+        },
+        Some(StoreSessionInventory {
+            complete: true,
+            stores,
+        }),
+    ))
 }
 
 fn warn_source_scan_failed(source: &OpenCodeSource, error: &anyhow::Error) {

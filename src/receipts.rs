@@ -268,42 +268,27 @@ impl FileIdentity {
         Ok(Self::of(&metadata))
     }
 
-    /// The subset of the identity stored in the persistent verified-digest
-    /// cache: device, inode, size, and mtime split into signed seconds and
+    /// The full identity stored in the persistent verified-digest cache:
+    /// device, inode, size, and mtime/ctime split into signed seconds and
     /// non-negative nanoseconds.
-    pub(crate) fn cache_fields(&self) -> (u64, u64, u64, i64, i64) {
-        let secs = self.mtime_ns.div_euclid(1_000_000_000);
-        let nanos = self.mtime_ns.rem_euclid(1_000_000_000);
+    pub(crate) fn cache_fields(&self) -> (u64, u64, u64, i64, i64, i64, i64) {
+        let (mtime_sec, mtime_nsec) = split_timestamp_ns(self.mtime_ns);
+        let (ctime_sec, ctime_nsec) = split_timestamp_ns(self.ctime_ns);
         (
-            self.dev,
-            self.ino,
-            self.len,
-            i64::try_from(secs).unwrap_or(if secs.is_negative() {
-                i64::MIN
-            } else {
-                i64::MAX
-            }),
-            i64::try_from(nanos).unwrap_or(0),
+            self.dev, self.ino, self.len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec,
         )
     }
+}
 
-    /// Whether the cache columns describe this identity. Mirrors
-    /// [`Self::cache_fields`], comparing the exact persisted values.
-    pub(crate) fn matches_cache_fields(
-        &self,
-        dev: u64,
-        ino: u64,
-        len: u64,
-        mtime_sec: i64,
-        mtime_nsec: i64,
-    ) -> bool {
-        let (self_dev, self_ino, self_len, self_sec, self_nsec) = self.cache_fields();
-        self_dev == dev
-            && self_ino == ino
-            && self_len == len
-            && self_sec == mtime_sec
-            && self_nsec == mtime_nsec
-    }
+fn split_timestamp_ns(ns: i128) -> (i64, i64) {
+    let secs = ns.div_euclid(1_000_000_000);
+    let nanos = ns.rem_euclid(1_000_000_000);
+    let secs = i64::try_from(secs).unwrap_or(if secs.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    (secs, i64::try_from(nanos).unwrap_or(0))
 }
 
 /// SHA-256 of the file at `path`, with its identity when the file stayed the

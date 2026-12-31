@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,6 +43,15 @@ impl ConnectorScan {
 pub struct ScanSummary {
     pub conversations: usize,
     pub complete: bool,
+}
+
+/// Session IDs currently held by each physical store under a connector's
+/// roots. Used by receipt indexing to notice sessions removed from a
+/// targeted store but still present in a sibling store.
+#[derive(Debug, Default, Clone)]
+pub struct StoreSessionInventory {
+    pub complete: bool,
+    pub stores: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl std::ops::Deref for ConnectorScan {
@@ -278,6 +287,26 @@ pub trait Connector: Send + Sync {
             conversations,
             complete: summary.complete,
         })
+    }
+
+    /// Session IDs currently held by each physical store under `roots`.
+    /// Connectors whose conversations do not span multiple stores return
+    /// `None`.
+    fn store_session_inventory(&self, _roots: &[PathBuf]) -> Result<Option<StoreSessionInventory>> {
+        Ok(None)
+    }
+
+    /// Targeted scan that also receives prior store membership for sessions
+    /// that may have been removed from a targeted store since the last scan.
+    /// Returns the freshly observed store inventory when tracked.
+    fn scan_paths_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        _previous_store_sessions: &HashMap<PathBuf, HashSet<String>>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        Ok((self.scan_paths_streaming(roots, targets, visitor)?, None))
     }
 
     /// Revision of the connector's normalized output format. Bumping this

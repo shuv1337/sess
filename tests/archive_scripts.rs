@@ -980,6 +980,91 @@ fn archive_only_sqlite_is_not_periodically_re_pushed_but_changes_are() {
 }
 
 #[test]
+fn archive_only_sqlite_stamp_tracks_remaps_and_db_and_wal_changes() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let root = home.join(".gemini/antigravity");
+    let db = env.file(".gemini/antigravity/conversations/a.db", "db");
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
+
+    let set = |rel_override: Option<&str>, mtime: i64, wal_mtime: i64| {
+        let mut entry = source(&db, &home, "sqlite", mtime, Some(wal_mtime));
+        entry["role"] = json!("archive_only");
+        if let Some(rel) = rel_override {
+            entry["home_relative"] = json!(rel);
+        }
+        env.set_inventory(json!([agent(
+            "antigravity",
+            true,
+            json!([root]),
+            vec![entry]
+        )]));
+    };
+    let pushes = || env.sqlite_calls().len();
+
+    set(None, 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 1);
+
+    // Nothing changed: not re-pushed even after the interval elapses.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 1);
+
+    // Destination remap alone re-pushes.
+    let moved = ".gemini/antigravity/conversations/moved.db";
+    set(Some(moved), 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 2);
+    assert_eq!(
+        env.sqlite_state()[db.to_str().unwrap()]["rel"],
+        format!("home/{moved}")
+    );
+
+    // DB size changes independently of timestamps.
+    fs::write(&db, "db with larger size").unwrap();
+    set(Some(moved), 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 3);
+
+    // DB mtime changes while the WAL's later mtime keeps `effective` fixed.
+    set(Some(moved), 1500, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 4);
+
+    // WAL mtime changes.
+    set(Some(moved), 1500, 2500);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 5);
+
+    // WAL size changes while its mtime and `effective` stay fixed.
+    write(&wal, "wal payload");
+    set(Some(moved), 1500, 2500);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 6);
+    let state = env.sqlite_state();
+    let entry = &state[db.to_str().unwrap()];
+    assert_eq!(entry["rel"], format!("home/{moved}"));
+    assert_eq!(entry["size"], fs::metadata(&db).unwrap().len());
+    assert_eq!(entry["mtime_ms"], 1500);
+    assert_eq!(entry["wal_size"], fs::metadata(&wal).unwrap().len());
+    assert_eq!(entry["wal_mtime_ms"], 2500);
+
+    // Unchanged once more.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 6);
+}
+
+#[test]
 fn push_rsh_runs_ssh_with_the_dedicated_key_only() {
     let temp = TempDir::new().unwrap();
     let fake_ssh = temp.path().join("ssh");
