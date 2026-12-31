@@ -183,12 +183,21 @@ def under(path, root):
 def root_id(root):
     return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
 
+def normalized_path(value):
+    return os.path.normpath(value) if value else ""
+
 def archive_target(env):
+    # The local receiver's storage destination is part of the target too:
+    # changing its replica/NAS location must invalidate every transfer stamp.
     return {
         "host": env.get("SESS_PUSH_HOST") or "",
         "mode": env.get("SESS_PUSH_MODE") or "",
         "remote": env.get("SESS_PUSH_REMOTE") or "",
         "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
+        "archive_state_dir": normalized_path(env.get("SESS_ARCHIVE_STATE_DIR")),
+        "archive_nas_root": normalized_path(env.get("SESS_ARCHIVE_NAS_ROOT")),
+        "archive_nas_mount": normalized_path(env.get("SESS_ARCHIVE_NAS_MOUNT")),
+        "archive_config": normalized_path(env.get("SESS_ARCHIVE_CONFIG")),
     }
 
 def sqlite_stamp(path, src, rel, env):
@@ -218,7 +227,14 @@ def plan(env):
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
     archive_only_interval = int(env.get("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL") or 2592000)
-    full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
+    target_changed = meta.get("archive_target") != archive_target(env)
+    # A new archive target has none of our files yet: re-send every transcript
+    # instead of waiting for the next periodic full pass.
+    full = (
+        not files_state
+        or target_changed
+        or now - int(meta.get("last_full_at", 0)) >= full_interval
+    )
     prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
 
     degraded = []
@@ -339,7 +355,7 @@ def plan(env):
             roots_changed = f.read() != roots_text
     except FileNotFoundError:
         roots_changed = True
-    if meta.get("archive_target") != archive_target(env):
+    if target_changed:
         roots_changed = True
 
     entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]

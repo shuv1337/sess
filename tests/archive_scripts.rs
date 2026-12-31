@@ -1101,7 +1101,7 @@ fn archive_only_sqlite_stamp_tracks_remaps_and_db_and_wal_changes() {
 }
 
 #[test]
-fn target_change_resends_roots_manifest() {
+fn target_change_resends_roots_manifest_and_transcripts() {
     let env = PushEnv::new();
     let home = env.home();
     let file = env.file(".claude/projects/-w/a.jsonl", "{}\n");
@@ -1124,17 +1124,135 @@ fn target_change_resends_roots_manifest() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(env.rsync_runs(), 1, "unchanged file needs no rsync");
 
-    // Changing the archive target re-sends roots.json to the new destination.
+    // Changing the archive target re-sends roots.json and every unchanged
+    // transcript to the new destination.
     let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(env.rsync_runs(), 2);
-    assert_eq!(env.rsync_list(1), [".sess-meta/roots.json"]);
+    assert_eq!(
+        env.rsync_list(1),
+        [".sess-meta/roots.json", "home/.claude/projects/-w/a.jsonl"]
+    );
     let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
     assert_eq!(meta["archive_target"]["host"], "otherhost");
 
     let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(env.rsync_runs(), 2);
+}
+
+#[test]
+fn local_receiver_storage_change_repushes_stores_roots_and_transcripts() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let store = env.file(".gemini/antigravity/conversations/a.db", "archive-only-db");
+    let transcript = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    let mut archive_only = source(&store, &home, "sqlite", 1000, None);
+    archive_only["role"] = json!("archive_only");
+    env.set_inventory(json!([
+        agent(
+            "antigravity",
+            true,
+            json!([home.join(".gemini/antigravity")]),
+            vec![archive_only]
+        ),
+        agent(
+            "claude_code",
+            true,
+            json!([home.join(".claude/projects")]),
+            vec![source(&transcript, &home, "file", 1000, None)]
+        ),
+    ]));
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert_eq!(env.sqlite_calls().len(), 1);
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    let target = &meta["archive_target"];
+    assert_eq!(target["archive_state_dir"], "");
+    assert_eq!(target["archive_nas_root"], "");
+    assert_eq!(target["archive_nas_mount"], "");
+    assert_eq!(target["archive_config"], "");
+
+    // Nothing changed: no rsync and no SQLite refresh.
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert_eq!(env.sqlite_calls().len(), 1);
+
+    // Changing the local receiver's state destination invalidates every
+    // stamp, including the slow archive-only SQLite store.
+    let state = env.root().join("receiver-state");
+    let state_arg = format!("{}/./", state.display());
+    let state_norm = state.to_string_lossy().into_owned();
+    let output = env.run(&[("SESS_ARCHIVE_STATE_DIR", &state_arg)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    let files = env.rsync_list(1);
+    assert!(
+        files.contains(&".sess-meta/roots.json".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"home/.claude/projects/-w/a.jsonl".to_string()),
+        "{files:?}"
+    );
+    assert_eq!(env.sqlite_calls().len(), 2);
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    assert_eq!(meta["archive_target"]["archive_state_dir"], state_norm);
+    let entry = &env.sqlite_state()[store.to_str().unwrap()];
+    assert_eq!(entry["archive_state_dir"], state_norm);
+
+    // A repeated run with the same destination is idle again.
+    let output = env.run(&[("SESS_ARCHIVE_STATE_DIR", &state_arg)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    assert_eq!(env.sqlite_calls().len(), 2);
+
+    // Changing the NAS root triggers the same re-send.
+    let nas_root = env.root().join("receiver-nas");
+    let nas_root_arg = nas_root.to_string_lossy().into_owned();
+    let output = env.run(&[
+        ("SESS_ARCHIVE_STATE_DIR", &state_arg),
+        ("SESS_ARCHIVE_NAS_ROOT", &nas_root_arg),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 3);
+    let files = env.rsync_list(2);
+    assert!(
+        files.contains(&".sess-meta/roots.json".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"home/.claude/projects/-w/a.jsonl".to_string()),
+        "{files:?}"
+    );
+    assert_eq!(env.sqlite_calls().len(), 3);
+    let entry = &env.sqlite_state()[store.to_str().unwrap()];
+    assert_eq!(entry["archive_nas_root"], nas_root_arg);
+
+    // Mount and receiver config are part of the same identity too.
+    let nas_mount = env.root().join("receiver-mount");
+    let config = env.root().join("receiver.toml");
+    let output = env.run(&[
+        ("SESS_ARCHIVE_STATE_DIR", &state_arg),
+        ("SESS_ARCHIVE_NAS_ROOT", &nas_root_arg),
+        ("SESS_ARCHIVE_NAS_MOUNT", nas_mount.to_str().unwrap()),
+        ("SESS_ARCHIVE_CONFIG", config.to_str().unwrap()),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 4);
+    assert_eq!(env.sqlite_calls().len(), 4);
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    assert_eq!(
+        meta["archive_target"]["archive_nas_mount"],
+        nas_mount.to_str().unwrap()
+    );
+    assert_eq!(
+        meta["archive_target"]["archive_config"],
+        config.to_str().unwrap()
+    );
 }
 
 #[test]

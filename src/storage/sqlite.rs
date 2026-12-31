@@ -1001,6 +1001,14 @@ impl Storage {
         Ok(())
     }
 
+    /// Drop all OpenCode store-to-session membership for `host` so the next
+    /// receipt scan rebuilds it with a full scan.
+    pub fn clear_opencode_store_sessions(&self, host: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM opencode_store_sessions WHERE host = ?", [host])?;
+        Ok(())
+    }
+
     /// Replace all OpenCode store-to-session membership for `host` with a
     /// successful full scan's freshly inventoried logical stores.
     pub fn replace_opencode_store_sessions(

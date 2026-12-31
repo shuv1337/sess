@@ -92,6 +92,53 @@ fn opencode_db_sessions(path: &Path, sessions: &[(&str, &str)]) {
     }
 }
 
+/// One legacy OpenCode JSON session tree at `storage`: `session/` directly
+/// under it, with a single message and part file.
+fn opencode_legacy_tree(storage: &Path, session_id: &str, text: &str) {
+    write(
+        &storage
+            .join("session/proj1")
+            .join(format!("{session_id}.json")),
+        json!({
+            "id": session_id,
+            "projectID": "proj1",
+            "directory": "/work/oc-legacy",
+            "title": "Legacy session",
+            "time": {"created": 1000, "updated": 2000}
+        })
+        .to_string(),
+    );
+    let message_id = format!("{session_id}-msg1");
+    let part_id = format!("{session_id}-part1");
+    write(
+        &storage
+            .join("message")
+            .join(session_id)
+            .join(format!("{message_id}.json")),
+        json!({
+            "id": message_id,
+            "sessionID": session_id,
+            "role": "assistant",
+            "time": {"created": 2000},
+            "model": {"modelID": "gpt-legacy"}
+        })
+        .to_string(),
+    );
+    write(
+        &storage
+            .join("part")
+            .join(&message_id)
+            .join(format!("{part_id}.json")),
+        json!({
+            "id": part_id,
+            "messageID": message_id,
+            "type": "text",
+            "text": text
+        })
+        .to_string(),
+    );
+}
+
 fn antigravity_db(path: &Path, id: &str, title: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = Connection::open(path).unwrap();
@@ -2251,4 +2298,330 @@ fn opencode_storage_root_audits_sibling_symlink_outside_view() {
     assert_eq!(hub.scan_complete("h", "opencode"), Some(false));
     assert!(search(&indexer, "CANARYTOKEN", None).is_empty());
     assert!(hub.rows().iter().all(|row| row.1 != "opencode"));
+}
+
+#[test]
+fn opencode_new_file_root_recovers_previously_unrouted_sibling_legacy_sessions() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    fs::create_dir_all(view.join("home")).unwrap();
+    write(
+        &view.join(".sess-meta/roots.json"),
+        json!({
+            "schema": "sess-roots.v1",
+            "host": "h",
+            "sender_home": "/home/sender",
+            "extra_roots": [opencode_extra_root(
+                "ocdb",
+                "/srv/opencode/custom.db",
+                "ext/ocdb/custom.db"
+            )],
+        })
+        .to_string(),
+    );
+    // The sibling legacy tree is directly beside the not-yet-present
+    // file-valued root, so the first receipt cannot be routed yet.
+    opencode_legacy_tree(
+        &view.join("ext/ocdb"),
+        "legacy-session",
+        "legacyrecoveredsessionmarker",
+    );
+    let legacy_logical = "ext/ocdb/session/proj1/legacy-session.json";
+    let legacy_file = view.join(legacy_logical);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let first = receipt(
+        "h",
+        legacy_logical,
+        &sha256(&fs::read(&legacy_file).unwrap()),
+        1,
+    );
+    write(&log, &first);
+    let first_report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(first_report.files, 1);
+    assert_eq!(
+        first_report.unrouted, 1,
+        "the missing file-valued root does not yet widen to its sibling"
+    );
+    assert!(search(&indexer, "legacyrecoveredsessionmarker", None).is_empty());
+    assert_eq!(hub.cursor_offset("h"), Some(first.len() as i64));
+
+    // The file-valued root appears with its own database and receipt.
+    let db = view.join("ext/ocdb/custom.db");
+    opencode_db(&db, "db-live", "newcustomdbmarker");
+    append(
+        &log,
+        &receipt(
+            "h",
+            "ext/ocdb/custom.db",
+            &sha256(&fs::read(&db).unwrap()),
+            2,
+        ),
+    );
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.stats.conversations_inserted, 2);
+    assert_eq!(
+        search(&indexer, "legacyrecoveredsessionmarker", None).len(),
+        1
+    );
+    assert_eq!(search(&indexer, "newcustomdbmarker", None).len(), 1);
+    let baseline: Vec<(String, String)> = {
+        let db = hub.db();
+        let mut statement = db
+            .prepare(
+                "SELECT store_path, session_id FROM opencode_store_sessions
+                 WHERE host = 'h' ORDER BY store_path, session_id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert!(
+        baseline.contains(&("ext/ocdb".to_string(), "legacy-session".to_string())),
+        "{baseline:?}"
+    );
+    assert!(
+        baseline.contains(&("ext/ocdb/custom.db".to_string(), "db-live".to_string())),
+        "{baseline:?}"
+    );
+    assert_eq!(
+        hub.cursor_offset("h"),
+        Some(fs::metadata(&log).unwrap().len() as i64)
+    );
+}
+
+#[test]
+fn opencode_incremental_recovery_clears_store_baseline_for_later_receipts() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("seed-a", "seedaMarker")]);
+    opencode_db_sessions(&view.join(db_b), &[("seed-b", "seedbMarker")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    let baseline_count: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions WHERE host = 'h'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(baseline_count, 2);
+
+    // Add a shared session to both stores and age them below the incremental
+    // watermark. Only the inventory fallback can recover it, without
+    // returning a fresh store inventory.
+    for (db, text) in [
+        (db_a, "recoveredacopymarker"),
+        (db_b, "recoveredbcopymarker"),
+    ] {
+        let path = view.join(db);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO session VALUES
+                    ('recovered', '/work/oc', 'Recovered', 1000, 2000, NULL)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_message VALUES
+                    (?1, 'recovered', 'assistant', 1, 2000, 2000, ?2)",
+                rusqlite::params![
+                    format!("{db}-m1"),
+                    format!(
+                        r#"{{"time":{{"created":2000}},"content":[{{"type":"text","text":"{text}"}}]}}"#
+                    ),
+                ],
+            )
+            .unwrap();
+        drop(connection);
+        set_old_mtime(&path);
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        if wal.exists() {
+            set_old_mtime(&wal);
+        }
+    }
+    indexer.incremental_index().unwrap();
+    assert_eq!(search(&indexer, "recoveredacopymarker", None).len(), 1);
+    assert_eq!(search(&indexer, "recoveredbcopymarker", None).len(), 1);
+    let baseline_after_recovery: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions WHERE host = 'h'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        baseline_after_recovery, 0,
+        "inventory-free recovery invalidates the store/session baseline"
+    );
+
+    // Remove the recovered session from A; a receipt for A alone must rebuild
+    // it from B's surviving copy instead of leaving A's stale content behind.
+    let connection = Connection::open(view.join(db_a)).unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_message WHERE session_id = 'recovered'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM session WHERE id = 'recovered'", [])
+        .unwrap();
+    drop(connection);
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &sha256(&fs::read(view.join(db_a)).unwrap()), 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert!(report.stats.files_scanned >= 1);
+    assert!(
+        search(&indexer, "recoveredacopymarker", None).is_empty(),
+        "the removed store's content must not stay in the rebuilt session"
+    );
+    assert_eq!(search(&indexer, "recoveredbcopymarker", None).len(), 1);
+    let rebuilt_membership: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h' AND store_path = ?1 AND session_id = 'recovered'",
+            [db_b],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rebuilt_membership, 1);
+}
+
+#[test]
+fn opencode_receipt_retry_pass_rescans_every_store() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let storage = view.join("home/.local/share/opencode/storage");
+    opencode_legacy_tree(&storage, "shared", "legacystorepart");
+    let session_file = storage.join("session/proj1/shared.json");
+    let logical = "home/.local/share/opencode/storage/session/proj1/shared.json";
+    let db = view.join("home/.local/share/opencode/opencode.db");
+    opencode_db_sessions(&db, &[("shared", "databasesurvivormarker")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    write(
+        &log,
+        receipt("h", logical, &sha256(&fs::read(&session_file).unwrap()), 1),
+    );
+
+    // After the first verification the targeted legacy file is replaced by
+    // a version that drops the shared session, forcing a retry pass. Its new
+    // receipt extends the batch.
+    let replacement = json!({
+        "id": "a-only",
+        "projectID": "proj1",
+        "directory": "/work/oc-legacy",
+        "title": "Replaced",
+        "time": {"created": 3000, "updated": 4000}
+    })
+    .to_string();
+    let (hook_file, hook_log, hook_replacement) = (session_file, log.clone(), replacement);
+    let mut replaced = false;
+    indexer.set_receipt_verify_hook(move |point| {
+        if point == VerifyHookPoint::Verified && !replaced {
+            replaced = true;
+            replace(&hook_file, &hook_replacement);
+            append(
+                &hook_log,
+                &receipt("h", logical, &sha256(hook_replacement.as_bytes()), 2),
+            );
+        }
+    });
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.receipts, 2);
+    assert_eq!(search(&indexer, "databasesurvivormarker", None).len(), 1);
+    let membership: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h'
+               AND store_path = 'home/.local/share/opencode/opencode.db'
+               AND session_id = 'shared'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(membership, 1);
+    assert_eq!(
+        hub.cursor_offset("h"),
+        Some(fs::metadata(&log).unwrap().len() as i64)
+    );
+}
+
+#[test]
+fn opencode_db_receipt_beside_legacy_store_does_not_target_or_scan_legacy_sessions() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let root_rel = "home/.local/share/opencode";
+    let root = view.join(root_rel);
+    opencode_legacy_tree(&root, "legacy-only", "legacyonlymarker");
+    let db = root.join("opencode.db");
+    opencode_db(&db, "db-only", "dbonlymarker");
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let stats = indexer.full_index().unwrap();
+    assert_eq!(stats.conversations_inserted, 2);
+
+    // The legacy store shares the database's directory. Mark it with a
+    // sentinel membership row; targeting the database must not overwrite or
+    // scan the legacy store.
+    hub.db()
+        .execute(
+            "INSERT INTO opencode_store_sessions (host, store_path, session_id)
+             VALUES ('h', ?1, 'sentinel')",
+            [root_rel],
+        )
+        .unwrap();
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt(
+        "h",
+        "home/.local/share/opencode/opencode.db",
+        &sha256(&fs::read(&db).unwrap()),
+        1,
+    );
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(
+        report.stats.files_scanned, 1,
+        "only the database's own session is scanned"
+    );
+    assert_eq!(search(&indexer, "legacyonlymarker", None).len(), 1);
+    assert_eq!(search(&indexer, "dbonlymarker", None).len(), 1);
+    let sentinel: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h' AND store_path = ?1 AND session_id = 'sentinel'",
+            [root_rel],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sentinel, 1);
+    let legacy_membership: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h' AND store_path = ?1 AND session_id = 'legacy-only'",
+            [root_rel],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_membership, 1);
 }
