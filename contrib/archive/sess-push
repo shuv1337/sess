@@ -63,6 +63,10 @@ esac
 case "$RSH" in
   *"'"* | *'"'* | *'\'*) die "SESS_PUSH_RSH path must not contain quotes or backslashes" 2 ;;
 esac
+if [ -n "${SESS_ARCHIVE_CONFIG:-}" ]; then
+  SESS_ARCHIVE_CONFIG=$("$PYTHON3_BIN" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$SESS_ARCHIVE_CONFIG")
+  export SESS_ARCHIVE_CONFIG
+fi
 export SESS_PUSH_HOST SESS_PUSH_MODE="$MODE" SESS_PUSH_RSH_MODE=$MODE
 
 mkdir -p "$STATE_DIR"
@@ -196,21 +200,36 @@ def receiver_config_hash(env):
     except OSError:
         return ""
 
+CORE_TARGET_KEYS = ("host", "mode", "remote", "receive_bin")
+
 def archive_target(env):
-    # The local receiver's storage destination is part of the target too:
-    # changing its replica/NAS location or effective receiver config file
-    # invalidates every transfer stamp.
-    return {
+    target = {
         "host": env.get("SESS_PUSH_HOST") or "",
         "mode": env.get("SESS_PUSH_MODE") or "",
         "remote": env.get("SESS_PUSH_REMOTE") or "",
         "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
-        "archive_state_dir": normalized_path(env.get("SESS_ARCHIVE_STATE_DIR")),
-        "archive_nas_root": normalized_path(env.get("SESS_ARCHIVE_NAS_ROOT")),
-        "archive_nas_mount": normalized_path(env.get("SESS_ARCHIVE_NAS_MOUNT")),
-        "archive_config": normalized_path(env.get("SESS_ARCHIVE_CONFIG")),
-        "archive_config_sha256": receiver_config_hash(env),
     }
+    if target["mode"] == "local":
+        # The local receiver's storage destination and effective config file
+        # are part of the target; changing them invalidates transfer stamps.
+        target.update({
+            "archive_state_dir": normalized_path(env.get("SESS_ARCHIVE_STATE_DIR")),
+            "archive_nas_root": normalized_path(env.get("SESS_ARCHIVE_NAS_ROOT")),
+            "archive_nas_mount": normalized_path(env.get("SESS_ARCHIVE_NAS_MOUNT")),
+            "archive_config": normalized_path(env.get("SESS_ARCHIVE_CONFIG")),
+            "archive_config_sha256": receiver_config_hash(env),
+        })
+    return target
+
+def target_schema_backfill(prev_target, target):
+    # PR #42 stamped only the four remote-identity keys. Upgrading that stamp
+    # must not look like a destination change and resend the whole corpus.
+    return (
+        target.get("mode") == "local"
+        and isinstance(prev_target, dict)
+        and set(prev_target.keys()) == set(CORE_TARGET_KEYS)
+        and all(prev_target.get(key) == target.get(key) for key in CORE_TARGET_KEYS)
+    )
 
 def sqlite_stamp(path, src, rel, target):
     try:
@@ -242,7 +261,11 @@ def plan(env):
     # Snapshot the destination identity once: the config file hash must not
     # change between planning and committing the push.
     target = archive_target(env)
-    target_changed = meta.get("archive_target") != target
+    prev_target = meta.get("archive_target")
+    target_changed = prev_target != target
+    upgrade_backfill = target_changed and target_schema_backfill(prev_target, target)
+    if upgrade_backfill:
+        target_changed = False
     # A new archive target has none of our files yet: re-send every transcript
     # instead of waiting for the next periodic full pass.
     full = (
@@ -371,7 +394,7 @@ def plan(env):
             roots_changed = f.read() != roots_text
     except FileNotFoundError:
         roots_changed = True
-    if target_changed:
+    if target_changed or upgrade_backfill:
         roots_changed = True
 
     entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]
@@ -382,6 +405,10 @@ def plan(env):
         for path, rel, effective, stamp in sqlites:
             for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective), stamp):
                 f.write(field.encode("utf-8", "surrogateescape") + b"\0")
+    save(os.path.join(work, "target.json"), {
+        "target": target,
+        "pending": target_changed and incomplete,
+    })
     # An incomplete inventory is not evidence that files are gone or that a
     # full sweep covered everything.
     save(os.path.join(work, "pending-files.json"), {
@@ -389,9 +416,6 @@ def plan(env):
         "prune": not incomplete,
         "inventory": sorted(seen),
         "files": {path: stamp for path, _, stamp in files},
-        "target": target,
-        "target_changed": target_changed,
-        "target_pending": target_changed and incomplete,
     })
 
     # Unique, strictly increasing backup-dir names: the hub refuses to reuse one.
@@ -418,11 +442,12 @@ def set_backup_ts(env, ts):
 
 def commit_files(env):
     state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
-    pending = load(os.path.join(work, "pending-files.json"), None)
-    if pending.get("target_pending"):
+    target_state = load(os.path.join(work, "target.json"), {})
+    if target_state.get("pending"):
         # Leave the previous target's stamps intact until a complete inventory
         # can finish the switch.
         return
+    pending = load(os.path.join(work, "pending-files.json"), None)
     path = os.path.join(state_dir, "files-state.json")
     state = load(path, {})
     if pending["prune"]:
@@ -440,12 +465,12 @@ def commit_files(env):
     meta = load(meta_path, {})
     if pending["full"]:
         meta["last_full_at"] = now
-        meta["archive_target"] = pending["target"]
+    meta["archive_target"] = target_state["target"]
     save(meta_path, meta)
 
 def commit_sqlite(env, path, effective, stamp_json):
-    pending = load(os.path.join(env["WORK"], "pending-files.json"), {})
-    if pending.get("target_pending"):
+    target_state = load(os.path.join(env["WORK"], "target.json"), {})
+    if target_state.get("pending"):
         return
     state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")
     state = load(state_path, {})

@@ -1153,6 +1153,92 @@ fn target_change_resends_roots_manifest_and_transcripts() {
 }
 
 #[test]
+fn upgrading_pr42_local_target_does_not_resend_corpus_or_trip_batch_cap() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let file = env.file(
+        ".claude/projects/-w/a.jsonl",
+        "corpus payload longer than the tight cap\n",
+    );
+    env.set_inventory(json!([agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude/projects")]),
+        vec![source(&file, &home, "file", 1000, None)]
+    )]));
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+
+    // Rewrite meta.json to PR #42's old 4-key local target shape.
+    let meta_path = env.state().join("meta.json");
+    let mut old_meta: Value = serde_json::from_str(&read(&meta_path)).unwrap();
+    let receive_bin = old_meta["archive_target"]["receive_bin"].clone();
+    old_meta["archive_target"] = json!({
+        "host": "testhost",
+        "mode": "local",
+        "remote": "",
+        "receive_bin": receive_bin,
+    });
+    write(&meta_path, &old_meta.to_string());
+
+    // The schema backfill must not charge the whole corpus against the cap
+    // or resend transcripts.
+    let cap = (fs::metadata(&file).unwrap().len() - 1).to_string();
+    let output = env.run(&[("SESS_PUSH_MAX_BATCH_BYTES", &cap)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    assert_eq!(env.rsync_list(1), [".sess-meta/roots.json"]);
+    let upgraded: Value = serde_json::from_str(&read(&meta_path)).unwrap();
+    assert_eq!(upgraded["archive_target"]["host"], "testhost");
+    assert!(
+        upgraded["archive_target"]
+            .get("archive_config_sha256")
+            .is_some()
+    );
+    assert!(
+        upgraded["archive_target"]
+            .get("archive_state_dir")
+            .is_some()
+    );
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2, "backfilled target is idle next run");
+}
+
+#[test]
+fn ssh_archive_target_keeps_only_remote_identity_keys() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let file = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    env.set_inventory(json!([agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude/projects")]),
+        vec![source(&file, &home, "file", 1000, None)]
+    )]));
+    let key = env.root().join("push-key");
+    write(&key, "dummy key");
+    let output = env.run(&[
+        ("SESS_PUSH_MODE", "ssh"),
+        ("SESS_PUSH_REMOTE", "shuv@hub"),
+        ("SESS_PUSH_SSH_KEY", key.to_str().unwrap()),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    let mut keys: Vec<_> = meta["archive_target"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["host", "mode", "receive_bin", "remote"]);
+}
+
+#[test]
 fn incomplete_target_switch_keeps_target_pending() {
     let env = PushEnv::new();
     let home = env.home();
