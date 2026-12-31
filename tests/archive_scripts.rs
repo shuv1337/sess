@@ -1101,6 +1101,43 @@ fn archive_only_sqlite_stamp_tracks_remaps_and_db_and_wal_changes() {
 }
 
 #[test]
+fn target_change_resends_roots_manifest() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let file = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    env.set_inventory(json!([agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude/projects")]),
+        vec![source(&file, &home, "file", 1000, None)]
+    )]));
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert!(
+        env.rsync_list(0)
+            .contains(&".sess-meta/roots.json".to_string())
+    );
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1, "unchanged file needs no rsync");
+
+    // Changing the archive target re-sends roots.json to the new destination.
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    assert_eq!(env.rsync_list(1), [".sess-meta/roots.json"]);
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    assert_eq!(meta["archive_target"]["host"], "otherhost");
+
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+}
+
+#[test]
 fn push_rsh_runs_ssh_with_the_dedicated_key_only() {
     let temp = TempDir::new().unwrap();
     let fake_ssh = temp.path().join("ssh");

@@ -52,6 +52,9 @@ pub struct ScanSummary {
 pub struct StoreSessionInventory {
     pub complete: bool,
     pub stores: HashMap<PathBuf, HashSet<String>>,
+    /// Untargeted stores that contributed copies to targeted shared-session
+    /// merges; their membership is added positively without deleting history.
+    pub contributed: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl std::ops::Deref for ConnectorScan {

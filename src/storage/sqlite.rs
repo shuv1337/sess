@@ -990,7 +990,7 @@ impl Storage {
         stores: &HashMap<String, HashSet<String>>,
     ) -> Result<()> {
         let mut insert = tx.prepare(
-            "INSERT INTO opencode_store_sessions (host, store_path, session_id)
+            "INSERT OR IGNORE INTO opencode_store_sessions (host, store_path, session_id)
              VALUES (?1, ?2, ?3)",
         )?;
         for (store_path, session_ids) in stores {
@@ -1029,6 +1029,22 @@ impl Storage {
                 rusqlite::params![host, store_path],
             )?;
         }
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Add positive membership rows for untargeted sibling stores without
+    /// deleting any of their existing recorded membership.
+    pub fn add_opencode_store_sessions(
+        &self,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        if stores.values().all(HashSet::is_empty) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
         self.insert_opencode_store_sessions(&tx, host, stores)?;
         tx.commit()?;
         Ok(())

@@ -1987,6 +1987,63 @@ fn opencode_receipt_rebuilds_shared_session_removed_from_targeted_store() {
 }
 
 #[test]
+fn opencode_receipt_only_cold_start_records_untargeted_sibling_contribution() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    write(&log, receipt("h", db_a, &digest_a, 1));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.conversations_inserted, 1);
+    assert_eq!(search(&indexer, "alphastorepart", None).len(), 1);
+    assert_eq!(search(&indexer, "betastorepart", None).len(), 1);
+    let membership = |store: &str| -> i64 {
+        hub.db()
+            .query_row(
+                "SELECT COUNT(*) FROM opencode_store_sessions
+                 WHERE host = 'h' AND store_path = ?1 AND session_id = 'shared'",
+                [store],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(membership(db_a), 1);
+    assert_eq!(membership(db_b), 1);
+
+    // Remove sess1 from B and send only a B receipt; the recorded positive
+    // sibling contribution makes the merge rebuild sess1 from A alone.
+    let connection = Connection::open(view.join(db_b)).unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_message WHERE session_id = 'shared'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM session WHERE id = 'shared'", [])
+        .unwrap();
+    drop(connection);
+    let digest_b = sha256(&fs::read(view.join(db_b)).unwrap());
+    append(&log, &receipt("h", db_b, &digest_b, 2));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.conversations_updated, 1);
+    assert_eq!(search(&indexer, "alphastorepart", None).len(), 1);
+    assert!(
+        search(&indexer, "betastorepart", None).is_empty(),
+        "removed B copy must not remain in the merged session"
+    );
+    assert_eq!(membership(db_a), 1);
+    assert_eq!(membership(db_b), 0);
+}
+
+#[test]
 fn opencode_cold_start_without_baseline_falls_back_to_full_scan_and_seeds() {
     let hub = Hub::new();
     let view = hub.path("view/h");

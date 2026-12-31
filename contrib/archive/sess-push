@@ -183,22 +183,28 @@ def under(path, root):
 def root_id(root):
     return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
 
-def sqlite_stamp(path, src, rel, env):
-    try:
-        wal_size = int(os.stat(path + "-wal").st_size)
-    except OSError:
-        wal_size = 0
+def archive_target(env):
     return {
         "host": env.get("SESS_PUSH_HOST") or "",
         "mode": env.get("SESS_PUSH_MODE") or "",
         "remote": env.get("SESS_PUSH_REMOTE") or "",
         "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
+    }
+
+def sqlite_stamp(path, src, rel, env):
+    try:
+        wal_size = int(os.stat(path + "-wal").st_size)
+    except OSError:
+        wal_size = 0
+    stamp = archive_target(env)
+    stamp.update({
         "rel": rel,
         "size": int(src.get("size") or 0),
         "mtime_ms": int(src.get("mtime_ms") or 0),
         "wal_size": wal_size,
         "wal_mtime_ms": int(src.get("wal_mtime_ms") or 0),
-    }
+    })
+    return stamp
 
 def plan(env):
     state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
@@ -333,6 +339,8 @@ def plan(env):
             roots_changed = f.read() != roots_text
     except FileNotFoundError:
         roots_changed = True
+    if meta.get("archive_target") != archive_target(env):
+        roots_changed = True
 
     entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]
     with open(os.path.join(work, "files.list"), "wb") as f:
@@ -389,11 +397,12 @@ def commit_files(env):
     with open(tmp, "w") as f:
         f.write(roots_text)
     os.replace(tmp, os.path.join(state_dir, "roots.json"))
+    meta_path = os.path.join(state_dir, "meta.json")
+    meta = load(meta_path, {})
     if pending["full"]:
-        meta_path = os.path.join(state_dir, "meta.json")
-        meta = load(meta_path, {})
         meta["last_full_at"] = now
-        save(meta_path, meta)
+    meta["archive_target"] = archive_target(env)
+    save(meta_path, meta)
 
 def commit_sqlite(env, path, effective, stamp_json):
     state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")

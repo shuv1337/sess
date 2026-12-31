@@ -1008,8 +1008,12 @@ impl Indexer {
         if let Some((inventory, replace_all, targets)) = observed_store_sessions
             && inventory.complete
         {
-            let stores: HashMap<PathBuf, HashSet<String>> = inventory
-                .stores
+            let StoreSessionInventory {
+                stores: observed_stores,
+                contributed,
+                ..
+            } = inventory;
+            let stores: HashMap<PathBuf, HashSet<String>> = observed_stores
                 .into_iter()
                 .filter(|(store, _)| {
                     replace_all
@@ -1024,6 +1028,9 @@ impl Indexer {
                     .replace_opencode_store_sessions(host, &stores)?;
             } else {
                 self.storage.update_opencode_store_sessions(host, &stores)?;
+                let contributed = logical_store_sessions(&context, contributed);
+                self.storage
+                    .add_opencode_store_sessions(host, &contributed)?;
             }
         }
         // The batch is durable in SQLite and Tantivy; only now may the
