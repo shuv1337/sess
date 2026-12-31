@@ -913,6 +913,231 @@ fn sqlite_wal_only_change_pushes_and_failure_keeps_state() {
 }
 
 #[test]
+fn archive_only_sqlite_is_not_periodically_re_pushed_but_changes_are() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let agy_root = home.join(".gemini/antigravity");
+    let agy = env.file(".gemini/antigravity/conversations/a.db", "archive-only-db");
+    let oc_root = home.join(".local/share/opencode");
+    let opencode = env.file(".local/share/opencode/opencode.db", "indexable-db");
+
+    let archive_only = |mtime: i64| {
+        let mut entry = source(&agy, &home, "sqlite", mtime, None);
+        entry["role"] = json!("archive_only");
+        entry
+    };
+    let set = |agy_mtime: i64| {
+        env.set_inventory(json!([
+            agent(
+                "antigravity",
+                true,
+                json!([agy_root]),
+                vec![archive_only(agy_mtime)]
+            ),
+            agent(
+                "opencode",
+                true,
+                json!([oc_root]),
+                vec![source(&opencode, &home, "sqlite", 1000, None)]
+            ),
+        ]));
+    };
+    let pushes = |calls: &[String], base: &str| {
+        calls
+            .iter()
+            .filter(|line| line.split('|').nth(2) == Some(base))
+            .count()
+    };
+
+    // A new archive-only store is pushed immediately, like any other store.
+    set(2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 1);
+    assert_eq!(pushes(&calls, "opencode.db"), 1);
+
+    // Once the SQLite refresh interval elapses, only the indexable store is
+    // re-pushed; the unchanged archive-only store stays idle.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 1);
+    assert_eq!(pushes(&calls, "opencode.db"), 2);
+
+    // A modified archive-only store is still pushed without waiting for the
+    // interval.
+    set(3000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let calls = env.sqlite_calls();
+    assert_eq!(pushes(&calls, "a.db"), 2);
+    assert_eq!(pushes(&calls, "opencode.db"), 2);
+    assert_eq!(
+        env.sqlite_state()[agy.to_str().unwrap()]["effective_mtime_ms"],
+        3000
+    );
+}
+
+#[test]
+fn archive_only_sqlite_stamp_tracks_remaps_and_db_and_wal_changes() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let root = home.join(".gemini/antigravity");
+    let db = env.file(".gemini/antigravity/conversations/a.db", "db");
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
+
+    let set = |rel_override: Option<&str>, mtime: i64, wal_mtime: i64| {
+        let mut entry = source(&db, &home, "sqlite", mtime, Some(wal_mtime));
+        entry["role"] = json!("archive_only");
+        if let Some(rel) = rel_override {
+            entry["home_relative"] = json!(rel);
+        }
+        env.set_inventory(json!([agent(
+            "antigravity",
+            true,
+            json!([root]),
+            vec![entry]
+        )]));
+    };
+    let pushes = || env.sqlite_calls().len();
+
+    set(None, 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 1);
+
+    // Nothing changed: not re-pushed even after the interval elapses.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 1);
+
+    // Destination remap alone re-pushes.
+    let moved = ".gemini/antigravity/conversations/moved.db";
+    set(Some(moved), 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 2);
+    assert_eq!(
+        env.sqlite_state()[db.to_str().unwrap()]["rel"],
+        format!("home/{moved}")
+    );
+
+    // DB size changes independently of timestamps.
+    fs::write(&db, "db with larger size").unwrap();
+    set(Some(moved), 1000, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 3);
+
+    // DB mtime changes while the WAL's later mtime keeps `effective` fixed.
+    set(Some(moved), 1500, 2000);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 4);
+
+    // WAL mtime changes.
+    set(Some(moved), 1500, 2500);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 5);
+
+    // WAL size changes while its mtime and `effective` stay fixed.
+    write(&wal, "wal payload");
+    set(Some(moved), 1500, 2500);
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 6);
+    let state = env.sqlite_state();
+    let entry = &state[db.to_str().unwrap()];
+    assert_eq!(entry["rel"], format!("home/{moved}"));
+    assert_eq!(entry["size"], fs::metadata(&db).unwrap().len());
+    assert_eq!(entry["mtime_ms"], 1500);
+    assert_eq!(entry["wal_size"], fs::metadata(&wal).unwrap().len());
+    assert_eq!(entry["wal_mtime_ms"], 2500);
+
+    // Unchanged once more.
+    let output = env.run(&[("SESS_PUSH_SQLITE_INTERVAL", "0")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 6);
+
+    // Changing archive target host or receive binary re-pushes.
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 7);
+    let alt_receive = env.bin().join("sess-archive-receive-alt");
+    fs::copy(env.bin().join("sess-archive-receive"), &alt_receive).unwrap();
+    let alt_receive = alt_receive.to_str().unwrap();
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 8);
+    let state = env.sqlite_state();
+    let entry = &state[db.to_str().unwrap()];
+    assert_eq!(entry["host"], "otherhost");
+    assert_eq!(entry["mode"], "local");
+    assert_eq!(entry["receive_bin"], alt_receive);
+
+    // The archive-only slow recovery interval defaults to 30 days, so the
+    // ordinary hourly interval still does not re-push; overriding the slow
+    // interval forces one recovery refresh.
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 8);
+    let output = env.run(&[
+        ("SESS_PUSH_HOST", "otherhost"),
+        ("SESS_PUSH_RECEIVE_BIN", alt_receive),
+        ("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL", "0"),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(pushes(), 9);
+}
+
+#[test]
+fn target_change_resends_roots_manifest() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let file = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    env.set_inventory(json!([agent(
+        "claude_code",
+        true,
+        json!([home.join(".claude/projects")]),
+        vec![source(&file, &home, "file", 1000, None)]
+    )]));
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert!(
+        env.rsync_list(0)
+            .contains(&".sess-meta/roots.json".to_string())
+    );
+
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1, "unchanged file needs no rsync");
+
+    // Changing the archive target re-sends roots.json to the new destination.
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    assert_eq!(env.rsync_list(1), [".sess-meta/roots.json"]);
+    let meta: Value = serde_json::from_str(&read(&env.state().join("meta.json"))).unwrap();
+    assert_eq!(meta["archive_target"]["host"], "otherhost");
+
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+}
+
+#[test]
 fn push_rsh_runs_ssh_with_the_dedicated_key_only() {
     let temp = TempDir::new().unwrap();
     let fake_ssh = temp.path().join("ssh");

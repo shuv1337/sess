@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,6 +43,20 @@ impl ConnectorScan {
 pub struct ScanSummary {
     pub conversations: usize,
     pub complete: bool,
+}
+
+/// Session IDs currently held by each physical store under a connector's
+/// roots. Used by receipt indexing to notice sessions removed from a
+/// targeted store but still present in a sibling store.
+#[derive(Debug, Default, Clone)]
+pub struct StoreSessionInventory {
+    pub complete: bool,
+    /// True when this inventory came from a full scan of every store.
+    pub full_scan: bool,
+    pub stores: HashMap<PathBuf, HashSet<String>>,
+    /// Untargeted stores that contributed copies to targeted shared-session
+    /// merges; their membership is added positively without deleting history.
+    pub contributed: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl std::ops::Deref for ConnectorScan {
@@ -278,6 +292,31 @@ pub trait Connector: Send + Sync {
             conversations,
             complete: summary.complete,
         })
+    }
+
+    /// Streaming scan that also returns the per-store session inventory
+    /// observed while scanning. Connectors without multi-store sessions
+    /// return `None`.
+    fn scan_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        since_ts: Option<i64>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        Ok((self.scan_streaming(roots, since_ts, visitor)?, None))
+    }
+
+    /// Targeted scan that also receives prior store membership for sessions
+    /// that may have been removed from a targeted store since the last scan.
+    /// Returns the freshly observed store inventory when tracked.
+    fn scan_paths_streaming_tracked(
+        &self,
+        roots: &[PathBuf],
+        targets: &HashSet<PathBuf>,
+        _previous_store_sessions: &HashMap<PathBuf, HashSet<String>>,
+        visitor: &mut dyn FnMut(Conversation) -> Result<()>,
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        Ok((self.scan_paths_streaming(roots, targets, visitor)?, None))
     }
 
     /// Revision of the connector's normalized output format. Bumping this

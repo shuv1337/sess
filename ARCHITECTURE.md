@@ -155,6 +155,8 @@ Schema tables:
 - `embeddings`
 - `conversation_links`
 - `conversation_source_digests` (per-host source file SHA-256s)
+- `verified_receipt_digests` (additive cache of full-identity-matched receipt digests; not a schema migration)
+- `opencode_store_sessions` (additive OpenCode logical store/session membership for targeted receipt rescans)
 - `host_scan_state`, `receipt_cursors` (multi-host archive cursors)
 - `meta`
 - `schema_migrations`
@@ -207,10 +209,14 @@ each host's archived view instead of the local home:
 - Scan cursors are per `(host, agent)` in `host_scan_state`, and stale cleanup
   runs per available host. An unavailable host is skipped and keeps its rows.
 - `index_receipts` reads complete `sess-receipt.v1` lines past
-  `receipt_cursors` and verifies each file's SHA-256. It routes files to
-  targeted `Connector::scan_paths_streaming` parses, or to root rescans for
-  OpenCode, Antigravity and Cursor chat metadata. It advances the cursor only
-  after the Tantivy commit and only when every routed scan was complete.
+  `receipt_cursors` and verifies each file's SHA-256 on first sight, reusing
+  `verified_receipt_digests` only when the cached full `FileIdentity`
+  (including mtime and ctime) and digest still match. It loads cached digests
+  only for the batch's logical paths and routes files to targeted
+  `Connector::scan_paths_streaming` parses (including per-store OpenCode
+  receipt scans with prior store/session membership), or to root rescans for
+  Antigravity and Cursor chat metadata. It advances the cursor only after the
+  Tantivy commit and only when every routed scan was complete.
   Advancing the cursor also clears a `receipt_in_flight:<host>` meta marker in
   the same transaction. A run that finds the marker treats its batch as a
   replay and re-adds unchanged rows to Tantivy.

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use assert_cmd::cargo::CommandCargoExt;
 use base64::Engine;
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 use session_search::connectors::source_home::SourceHomeConfig;
 use session_search::indexer::Indexer;
 use session_search::receipts::{ReceiptSettle, VerifyHookPoint};
@@ -50,10 +50,14 @@ fn pi(id: &str, text: &str) -> String {
 }
 
 fn opencode_db(path: &Path, session_id: &str, text: &str) {
+    opencode_db_sessions(path, &[(session_id, text)]);
+}
+
+fn opencode_db_sessions(path: &Path, sessions: &[(&str, &str)]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = Connection::open(path).unwrap();
     connection
-        .execute_batch(&format!(
+        .execute_batch(
             r#"CREATE TABLE session (
                 id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL,
                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, model TEXT
@@ -62,13 +66,30 @@ fn opencode_db(path: &Path, session_id: &str, text: &str) {
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
                 seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
                 time_updated INTEGER NOT NULL, data TEXT NOT NULL
-            );
-            INSERT INTO session VALUES ('{session_id}', '/work/oc', 'OpenCode', 1000, 2000, NULL);
-            INSERT INTO session_message VALUES
-                ('m1', '{session_id}', 'assistant', 1, 2000, 2000,
-                 '{{"time":{{"created":2000}},"content":[{{"type":"text","text":"{text}"}}]}}');"#
-        ))
+            );"#,
+        )
         .unwrap();
+    for (session_id, text) in sessions {
+        connection
+            .execute(
+                "INSERT INTO session VALUES (?1, '/work/oc', 'OpenCode', 1000, 2000, NULL)",
+                [session_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_message VALUES
+                    (?1, ?2, 'assistant', 1, 2000, 2000, ?3)",
+                rusqlite::params![
+                    format!("{session_id}-m1"),
+                    session_id,
+                    format!(
+                        r#"{{"time":{{"created":2000}},"content":[{{"type":"text","text":"{text}"}}]}}"#
+                    ),
+                ],
+            )
+            .unwrap();
+    }
 }
 
 fn antigravity_db(path: &Path, id: &str, title: &str) {
@@ -1149,6 +1170,16 @@ fn a_raw_receipt_superseded_during_verification_indexes_the_newer_bytes() {
     assert_eq!(search(&indexer, "secondlivemarker", None).len(), 1);
     assert!(search(&indexer, "firstlivemarker", None).is_empty());
     assert_eq!(hub.digests(logical), [sha256(second.as_bytes())]);
+    let cached: String = hub
+        .db()
+        .query_row(
+            "SELECT sha256 FROM verified_receipt_digests
+             WHERE host = 'h' AND logical_path = ?1",
+            [logical],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached, sha256(second.as_bytes()));
     assert_eq!(hub.cursor_offset("h"), Some(eof));
 }
 
@@ -1586,4 +1617,638 @@ fn a_raw_file_emptied_without_a_receipt_after_verification_fails_closed() {
     );
     assert_eq!(hub.cursor_offset("h"), None);
     assert!(hub.rows().is_empty());
+}
+
+#[test]
+fn opencode_receipt_scans_only_its_store_and_merges_shared_sessions() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(
+        &view.join(db_a),
+        &[
+            ("only-a", "alphaonlymarker"),
+            ("shared", "sharedalphamarker"),
+        ],
+    );
+    opencode_db_sessions(
+        &view.join(db_b),
+        &[("only-b", "betaonlymarker"), ("shared", "sharedbetamarker")],
+    );
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let stats = indexer.full_index().unwrap();
+    assert_eq!(stats.conversations_inserted, 3);
+    assert_eq!(search(&indexer, "sharedbetamarker", None).len(), 1);
+
+    // DB B changes without a receipt. A receipt for DB A only may rescan DB
+    // A and the shared session, never DB B's unique session.
+    Connection::open(view.join(db_b))
+        .unwrap()
+        .execute(
+            "UPDATE session_message SET data = replace(data, 'betaonlymarker', 'betachangedmarker')",
+            [],
+        )
+        .unwrap();
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &digest_a, 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.receipts, report.files), (1, 1));
+    assert_eq!(
+        report.stats.files_scanned, 2,
+        "only DB A's unique session and the merged shared session are emitted"
+    );
+    assert_eq!(
+        (
+            report.stats.conversations_inserted,
+            report.stats.conversations_updated
+        ),
+        (0, 0)
+    );
+    assert_eq!(search(&indexer, "alphaonlymarker", None).len(), 1);
+    assert_eq!(search(&indexer, "sharedalphamarker", None).len(), 1);
+    assert_eq!(search(&indexer, "sharedbetamarker", None).len(), 1);
+    assert_eq!(search(&indexer, "betaonlymarker", None).len(), 1);
+    assert!(
+        search(&indexer, "betachangedmarker", None).is_empty(),
+        "an untouched database's unique session must not be rescanned"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+}
+
+#[test]
+fn verified_receipt_digests_cache_hits_across_runs_and_rehashes_on_change() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let hub = Hub::new();
+    let logical = "home/unrouted.bin";
+    let file = hub.path("view/h").join(logical);
+    let original = b"original cache payload";
+    write(&file, original);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let original_digest = sha256(original);
+    let first = receipt("h", logical, &original_digest, 1);
+    write(&log, &first);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 1));
+
+    let cached = |hub: &Hub, logical: &str| -> (i64, i64, i64, i64, i64, i64, i64, String) {
+        hub.db()
+            .query_row(
+                "SELECT dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, sha256
+                 FROM verified_receipt_digests WHERE host = 'h' AND logical_path = ?1",
+                [logical],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let metadata = fs::metadata(&file).unwrap();
+    let row = cached(&hub, logical);
+    assert_eq!(row.0, metadata.dev() as i64);
+    assert_eq!(row.1, metadata.ino() as i64);
+    assert_eq!(row.2, metadata.len() as i64);
+    assert_eq!(row.3, metadata.mtime());
+    assert_eq!(row.4, metadata.mtime_nsec());
+    assert_eq!(row.5, metadata.ctime());
+    assert_eq!(row.6, metadata.ctime_nsec());
+    assert_eq!(row.7, original_digest);
+
+    // A fresh indexer (and fresh in-memory known map) uses the persistent
+    // cache: rewriting the cached digest and sending it as the receipt would
+    // fail a real hash, so success proves the cached digest was used.
+    drop(indexer);
+    let mut indexer = hub.indexer();
+    let synthetic = "a".repeat(64);
+    hub.db()
+        .execute(
+            "UPDATE verified_receipt_digests SET sha256 = ?1
+             WHERE host = 'h' AND logical_path = ?2",
+            rusqlite::params![synthetic, logical],
+        )
+        .unwrap();
+    append(&log, &receipt("h", logical, &synthetic, 2));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 1));
+    let second_offset = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(hub.cursor_offset("h"), Some(second_offset));
+    assert_eq!(cached(&hub, logical).7, synthetic);
+
+    // A different receipt digest misses the cache, re-hashes the file, and
+    // fails closed without advancing the cursor or changing the cache.
+    append(&log, &receipt("h", logical, &"0".repeat(64), 3));
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(second_offset));
+    assert_eq!(cached(&hub, logical).7, synthetic);
+
+    // Restoring the true cached digest and changing permissions changes
+    // ctime, so the cache misses and an unreadable file fails closed.
+    // Root ignores mode 000, so skip that assertion when running as root.
+    if unsafe { libc::geteuid() } != 0 {
+        hub.db()
+            .execute(
+                "UPDATE verified_receipt_digests SET sha256 = ?1
+                 WHERE host = 'h' AND logical_path = ?2",
+                rusqlite::params![original_digest, logical],
+            )
+            .unwrap();
+        append(&log, &receipt("h", logical, &original_digest, 4));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            error.contains("missing or unreadable")
+                && error.contains("receipt cursor not advanced"),
+            "{error}"
+        );
+        assert_eq!(hub.cursor_offset("h"), Some(second_offset));
+    }
+
+    // A modified file misses the cache by identity, re-hashes, updates the
+    // cache, and indexes the receipted bytes.
+    let updated = b"updated cache payload with more bytes";
+    write(&file, updated);
+    let updated_digest = sha256(updated);
+    append(&log, &receipt("h", logical, &updated_digest, 5));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(
+        hub.cursor_offset("h"),
+        Some(fs::metadata(&log).unwrap().len() as i64)
+    );
+    let row = cached(&hub, logical);
+    assert_eq!(row.2, updated.len() as i64);
+    assert_eq!(row.7, updated_digest);
+}
+
+#[test]
+fn archive_only_antigravity_store_hashes_first_sight_then_uses_cache() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let logical = "home/.gemini/antigravity/conversations/corrupt.db";
+    let content = b"not a sqlite database";
+    write(&view.join(logical), content);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let actual = sha256(content);
+
+    // First sight is genuinely SHA-256 verified: a wrong receipt fails
+    // closed and leaves no cache row.
+    let wrong = receipt("h", logical, &"1".repeat(64), 1);
+    write(&log, &wrong);
+    let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+    assert!(
+        error.contains("changed since its receipt")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), None);
+    let cached_count: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM verified_receipt_digests WHERE host = 'h'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached_count, 0);
+
+    // The correct receipt succeeds and persists the verified digest + full
+    // identity (including ctime) for later receipts.
+    let correct = receipt("h", logical, &actual, 2);
+    append(&log, &correct);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 0));
+    assert_eq!(report.stats.files_scanned, 0);
+    assert!(hub.rows().is_empty());
+    let offset = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(hub.cursor_offset("h"), Some(offset));
+    let metadata = fs::metadata(view.join(logical)).unwrap();
+    let cached_row = |hub: &Hub| -> (i64, i64, i64, i64, i64, i64, i64, String) {
+        hub.db()
+            .query_row(
+                "SELECT dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, sha256
+                     FROM verified_receipt_digests WHERE host = 'h' AND logical_path = ?1",
+                [logical],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let row = cached_row(&hub);
+    assert_eq!(row.0, metadata.dev() as i64);
+    assert_eq!(row.1, metadata.ino() as i64);
+    assert_eq!(row.2, metadata.len() as i64);
+    assert_eq!(row.3, metadata.mtime());
+    assert_eq!(row.4, metadata.mtime_nsec());
+    assert_eq!(row.5, metadata.ctime());
+    assert_eq!(row.6, metadata.ctime_nsec());
+    assert_eq!(row.7, actual);
+
+    // A second receipt for the unchanged identity+digest hits the cache.
+    let synthetic = "b".repeat(64);
+    hub.db()
+        .execute(
+            "UPDATE verified_receipt_digests SET sha256 = ?1
+             WHERE host = 'h' AND logical_path = ?2",
+            rusqlite::params![synthetic, logical],
+        )
+        .unwrap();
+    append(&log, &receipt("h", logical, &synthetic, 3));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.files, 1);
+    let offset3 = fs::metadata(&log).unwrap().len() as i64;
+    assert_eq!(hub.cursor_offset("h"), Some(offset3));
+
+    // A corrupted/unreadable store whose identity changed fails closed even
+    // when the receipt digest matches the cached digest: ctime changed, so
+    // the cache misses and the re-hash cannot read the file. Root ignores
+    // mode 000, so skip this assertion when running as root.
+    if unsafe { libc::geteuid() } != 0 {
+        append(&log, &receipt("h", logical, &synthetic, 4));
+        fs::set_permissions(view.join(logical), fs::Permissions::from_mode(0o000)).unwrap();
+        let error = format!("{:#}", indexer.index_receipts("h", &log).unwrap_err());
+        fs::set_permissions(view.join(logical), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            error.contains("missing or unreadable")
+                && error.contains("receipt cursor not advanced"),
+            "{error}"
+        );
+        assert_eq!(hub.cursor_offset("h"), Some(offset3));
+    }
+
+    // Missing and escaped stores still fail containment before hashing.
+    let missing = "home/.gemini/antigravity/conversations/missing.db";
+    let missing_log = hub.path("receipts/h-missing.jsonl");
+    write(&missing_log, receipt("h", missing, &"2".repeat(64), 5));
+    let error = format!(
+        "{:#}",
+        indexer.index_receipts("h", &missing_log).unwrap_err()
+    );
+    assert!(
+        error.contains("missing.db")
+            && error.contains("cannot be read")
+            && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(offset3));
+
+    let escaped = "home/.gemini/antigravity/conversations/escape.db";
+    let outside = hub.path("outside/real.db");
+    write(&outside, b"outside");
+    symlink(&outside, &view.join(escaped));
+    let escaped_log = hub.path("receipts/h-escape.jsonl");
+    write(&escaped_log, receipt("h", escaped, &"3".repeat(64), 6));
+    let error = format!(
+        "{:#}",
+        indexer.index_receipts("h", &escaped_log).unwrap_err()
+    );
+    assert!(
+        error.contains("cannot be read") && error.contains("receipt cursor not advanced"),
+        "{error}"
+    );
+    assert_eq!(hub.cursor_offset("h"), Some(offset3));
+}
+
+#[test]
+fn opencode_receipt_rebuilds_shared_session_removed_from_targeted_store() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let stats = indexer.full_index().unwrap();
+    assert_eq!(stats.conversations_inserted, 1);
+    assert_eq!(search(&indexer, "alphastorepart", None).len(), 1);
+    assert_eq!(search(&indexer, "betastorepart", None).len(), 1);
+
+    // Remove the session from DB A; it survives only in DB B.
+    let connection = Connection::open(view.join(db_a)).unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_message WHERE session_id = 'shared'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM session WHERE id = 'shared'", [])
+        .unwrap();
+    drop(connection);
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &digest_a, 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.receipts, report.files), (1, 1));
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.conversations_updated, 1);
+    assert!(
+        search(&indexer, "alphastorepart", None).is_empty(),
+        "removed targeted-store content must not stay stale"
+    );
+    assert_eq!(search(&indexer, "betastorepart", None).len(), 1);
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+}
+
+#[test]
+fn opencode_receipt_only_cold_start_records_untargeted_sibling_contribution() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    let log = hub.path("receipts/h.jsonl");
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    write(&log, receipt("h", db_a, &digest_a, 1));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.conversations_inserted, 1);
+    assert_eq!(search(&indexer, "alphastorepart", None).len(), 1);
+    assert_eq!(search(&indexer, "betastorepart", None).len(), 1);
+    let membership = |store: &str| -> i64 {
+        hub.db()
+            .query_row(
+                "SELECT COUNT(*) FROM opencode_store_sessions
+                 WHERE host = 'h' AND store_path = ?1 AND session_id = 'shared'",
+                [store],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(membership(db_a), 1);
+    assert_eq!(membership(db_b), 1);
+
+    // Remove sess1 from B and send only a B receipt; the recorded positive
+    // sibling contribution makes the merge rebuild sess1 from A alone.
+    let connection = Connection::open(view.join(db_b)).unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_message WHERE session_id = 'shared'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM session WHERE id = 'shared'", [])
+        .unwrap();
+    drop(connection);
+    let digest_b = sha256(&fs::read(view.join(db_b)).unwrap());
+    append(&log, &receipt("h", db_b, &digest_b, 2));
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.conversations_updated, 1);
+    assert_eq!(search(&indexer, "alphastorepart", None).len(), 1);
+    assert!(
+        search(&indexer, "betastorepart", None).is_empty(),
+        "removed B copy must not remain in the merged session"
+    );
+    assert_eq!(membership(db_a), 1);
+    assert_eq!(membership(db_b), 0);
+}
+
+#[test]
+fn opencode_cold_start_without_baseline_falls_back_to_full_scan_and_seeds() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+
+    // Simulate an upgraded index: installed conversations but no store/session
+    // baseline table yet.
+    hub.db()
+        .execute("DELETE FROM opencode_store_sessions WHERE host = 'h'", [])
+        .unwrap();
+    let connection = Connection::open(view.join(db_a)).unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_message WHERE session_id = 'shared'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM session WHERE id = 'shared'", [])
+        .unwrap();
+    drop(connection);
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &digest_a, 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.conversations_updated, 1);
+    assert!(search(&indexer, "alphastorepart", None).is_empty());
+    assert_eq!(search(&indexer, "betastorepart", None).len(), 1);
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+
+    // Baseline was seeded from the full-scan inventory, keyed logically.
+    let rows: Vec<(String, String)> = {
+        let db = hub.db();
+        let mut statement = db
+            .prepare(
+                "SELECT store_path, session_id FROM opencode_store_sessions
+                 WHERE host = 'h' ORDER BY store_path, session_id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rows,
+        [(
+            "home/.local/share/opencode/opencode-local.db".to_string(),
+            "shared".to_string()
+        )]
+    );
+}
+
+#[test]
+fn opencode_targeted_receipt_preserves_untargeted_store_membership() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    let db_a = "home/.local/share/opencode/opencode.db";
+    let db_b = "home/.local/share/opencode/opencode-local.db";
+    opencode_db_sessions(&view.join(db_a), &[("shared", "alphastorepart")]);
+    opencode_db_sessions(&view.join(db_b), &[("shared", "betastorepart")]);
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+
+    // Record a sentinel membership for untargeted DB B that its current
+    // inventory does not contain; a targeted DB A scan must not overwrite it.
+    hub.db()
+        .execute(
+            "INSERT INTO opencode_store_sessions (host, store_path, session_id)
+             VALUES ('h', ?1, 'sentinel-b')",
+            [db_b],
+        )
+        .unwrap();
+    let digest_a = sha256(&fs::read(view.join(db_a)).unwrap());
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", db_a, &digest_a, 1);
+    write(&log, &line);
+    indexer.index_receipts("h", &log).unwrap();
+    let membership = |store: &str, session: &str| -> i64 {
+        hub.db()
+            .query_row(
+                "SELECT COUNT(*) FROM opencode_store_sessions
+                 WHERE host = 'h' AND store_path = ?1 AND session_id = ?2",
+                [store, session],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(membership(db_b, "sentinel-b"), 1);
+    assert_eq!(membership(db_b, "shared"), 1);
+    assert_eq!(membership(db_a, "shared"), 1);
+    let physical_keys: i64 = hub
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM opencode_store_sessions
+             WHERE host = 'h' AND store_path LIKE '%/view/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(physical_keys, 0);
+}
+
+fn opencode_extra_root(id: &str, sender_path: &str, view_rel: &str) -> Value {
+    json!({
+        "id": id,
+        "agent": "opencode",
+        "origin": "env",
+        "sender_path": sender_path,
+        "view_rel": view_rel,
+    })
+}
+
+#[test]
+fn opencode_widened_family_root_audits_sibling_symlink_and_routes_receipts() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    write(
+        &view.join(".sess-meta/roots.json"),
+        json!({
+            "schema": "sess-roots.v1",
+            "host": "h",
+            "sender_home": "/home/sender",
+            "extra_roots": [opencode_extra_root(
+                "ocdb",
+                "/srv/opencode/custom.db",
+                "ext/ocdb/custom.db"
+            )],
+        })
+        .to_string(),
+    );
+    opencode_db(
+        &view.join("ext/ocdb/custom.db"),
+        "inside",
+        "insidefilemarker",
+    );
+    opencode_db(&hub.path("outside/canary.db"), "canary", "CANARYTOKEN");
+    symlink(
+        &hub.path("outside/canary.db"),
+        &view.join("ext/ocdb/sibling.db"),
+    );
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    assert_eq!(hub.scan_complete("h", "opencode"), Some(false));
+    assert!(search(&indexer, "CANARYTOKEN", None).is_empty());
+    assert!(hub.rows().iter().all(|row| row.1 != "opencode"));
+
+    // Remove the escaping sibling. A legitimate sibling store is matched by
+    // the widened family root, routed, and indexed from its own receipt.
+    fs::remove_file(view.join("ext/ocdb/sibling.db")).unwrap();
+    opencode_db(
+        &view.join("ext/ocdb/sibling-good.db"),
+        "sibling",
+        "siblinggoodmarker",
+    );
+    let bytes = fs::read(view.join("ext/ocdb/sibling-good.db")).unwrap();
+    let log = hub.path("receipts/h.jsonl");
+    let line = receipt("h", "ext/ocdb/sibling-good.db", &sha256(&bytes), 1);
+    write(&log, &line);
+    let report = indexer.index_receipts("h", &log).unwrap();
+    assert_eq!((report.files, report.unrouted), (1, 0));
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(search(&indexer, "siblinggoodmarker", None).len(), 1);
+    assert_eq!(hub.cursor_offset("h"), Some(line.len() as i64));
+}
+
+#[test]
+fn opencode_storage_root_audits_sibling_symlink_outside_view() {
+    let hub = Hub::new();
+    let view = hub.path("view/h");
+    write(
+        &view.join(".sess-meta/roots.json"),
+        json!({
+            "schema": "sess-roots.v1",
+            "host": "h",
+            "sender_home": "/home/sender",
+            "extra_roots": [opencode_extra_root(
+                "ocstorage",
+                "/srv/opencode/storage",
+                "ext/ocstorage/storage"
+            )],
+        })
+        .to_string(),
+    );
+    fs::create_dir_all(view.join("ext/ocstorage/storage")).unwrap();
+    opencode_db(&hub.path("outside/canary.db"), "canary", "CANARYTOKEN");
+    symlink(
+        &hub.path("outside/canary.db"),
+        &view.join("ext/ocstorage/escape.db"),
+    );
+    let mut indexer = hub.indexer();
+    hub.configure(&indexer, &[("h", "view/h", &[])]);
+    indexer.full_index().unwrap();
+    assert_eq!(hub.scan_complete("h", "opencode"), Some(false));
+    assert!(search(&indexer, "CANARYTOKEN", None).is_empty());
+    assert!(hub.rows().iter().all(|row| row.1 != "opencode"));
 }

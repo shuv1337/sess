@@ -63,7 +63,7 @@ esac
 case "$RSH" in
   *"'"* | *'"'* | *'\'*) die "SESS_PUSH_RSH path must not contain quotes or backslashes" 2 ;;
 esac
-export SESS_PUSH_HOST SESS_PUSH_RSH_MODE=$MODE
+export SESS_PUSH_HOST SESS_PUSH_MODE="$MODE" SESS_PUSH_RSH_MODE=$MODE
 
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
@@ -183,6 +183,29 @@ def under(path, root):
 def root_id(root):
     return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
 
+def archive_target(env):
+    return {
+        "host": env.get("SESS_PUSH_HOST") or "",
+        "mode": env.get("SESS_PUSH_MODE") or "",
+        "remote": env.get("SESS_PUSH_REMOTE") or "",
+        "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
+    }
+
+def sqlite_stamp(path, src, rel, env):
+    try:
+        wal_size = int(os.stat(path + "-wal").st_size)
+    except OSError:
+        wal_size = 0
+    stamp = archive_target(env)
+    stamp.update({
+        "rel": rel,
+        "size": int(src.get("size") or 0),
+        "mtime_ms": int(src.get("mtime_ms") or 0),
+        "wal_size": wal_size,
+        "wal_mtime_ms": int(src.get("wal_mtime_ms") or 0),
+    })
+    return stamp
+
 def plan(env):
     state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
     host = env["SESS_PUSH_HOST"]
@@ -194,6 +217,7 @@ def plan(env):
     meta = load(os.path.join(state_dir, "meta.json"), {})
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
+    archive_only_interval = int(env.get("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL") or 2592000)
     full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
     prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
 
@@ -271,12 +295,20 @@ def plan(env):
                     continue
                 effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
                 prev = sqlite_state.get(path)
-                if (
+                stamp = sqlite_stamp(path, src, rel, env)
+                changed = (
                     prev is None
                     or int(prev.get("effective_mtime_ms", -1)) != effective
-                    or now - int(prev.get("last_pushed_at", 0)) >= sqlite_interval
-                ):
-                    sqlites.append((path, rel, effective))
+                    or any(prev.get(k) != v for k, v in stamp.items())
+                )
+                # Archive-only stores (Antigravity conversations/*.db) only
+                # refresh on change, target/remap, or a slow recovery interval.
+                # Indexable stores keep the hourly periodic refresh.
+                role = src.get("role")
+                periodic_interval = archive_only_interval if role == "archive_only" else sqlite_interval
+                due = changed or now - int(prev.get("last_pushed_at", 0)) >= periodic_interval
+                if due:
+                    sqlites.append((path, rel, effective, json.dumps(stamp, sort_keys=True, separators=(",", ":"))))
                 continue
             # The destination is part of the stamp, so a root remap re-sends.
             stamp = [int(src.get("size") or 0), int(src.get("mtime_ms") or 0), rel]
@@ -307,14 +339,16 @@ def plan(env):
             roots_changed = f.read() != roots_text
     except FileNotFoundError:
         roots_changed = True
+    if meta.get("archive_target") != archive_target(env):
+        roots_changed = True
 
     entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]
     with open(os.path.join(work, "files.list"), "wb") as f:
         for rel in entries:
             f.write(rel.encode("utf-8", "surrogateescape") + b"\0")
     with open(os.path.join(work, "sqlite.list"), "wb") as f:
-        for path, rel, effective in sqlites:
-            for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective)):
+        for path, rel, effective, stamp in sqlites:
+            for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective), stamp):
                 f.write(field.encode("utf-8", "surrogateescape") + b"\0")
     # An incomplete inventory is not evidence that files are gone or that a
     # full sweep covered everything.
@@ -363,16 +397,19 @@ def commit_files(env):
     with open(tmp, "w") as f:
         f.write(roots_text)
     os.replace(tmp, os.path.join(state_dir, "roots.json"))
+    meta_path = os.path.join(state_dir, "meta.json")
+    meta = load(meta_path, {})
     if pending["full"]:
-        meta_path = os.path.join(state_dir, "meta.json")
-        meta = load(meta_path, {})
         meta["last_full_at"] = now
-        save(meta_path, meta)
+    meta["archive_target"] = archive_target(env)
+    save(meta_path, meta)
 
-def commit_sqlite(env, path, effective):
+def commit_sqlite(env, path, effective, stamp_json):
     state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")
     state = load(state_path, {})
-    state[path] = {"effective_mtime_ms": int(effective), "last_pushed_at": int(env["NOW"])}
+    entry = {"effective_mtime_ms": int(effective), "last_pushed_at": int(env["NOW"])}
+    entry.update(json.loads(stamp_json))
+    state[path] = entry
     save(state_path, state)
 
 cmd = sys.argv[1]
@@ -383,7 +420,7 @@ elif cmd == "set-backup-ts":
 elif cmd == "commit-files":
     commit_files(os.environ)
 elif cmd == "commit-sqlite":
-    commit_sqlite(os.environ, sys.argv[2], sys.argv[3])
+    commit_sqlite(os.environ, sys.argv[2], sys.argv[3], sys.argv[4])
 else:
     sys.exit("unknown planner command %s" % cmd)
 PY
@@ -452,11 +489,12 @@ if [ "$SQLITES" -gt 0 ]; then
   else
     pushed=0
     while IFS= read -r -d '' dir && IFS= read -r -d '' base && IFS= read -r -d '' rel \
-        && IFS= read -r -d '' src && IFS= read -r -d '' effective; do
+        && IFS= read -r -d '' src && IFS= read -r -d '' effective \
+        && IFS= read -r -d '' stamp; do
       # sqlite3_rsync hands the origin name to the hub, which only accepts a
       # bare file name, so run it from the database's directory.
       if (cd "$dir" && "$SQLITE3_RSYNC_BIN" --ssh "$RSH" "$base" "$DEST_HOST:$rel") </dev/null; then
-        planner commit-sqlite "$src" "$effective"
+        planner commit-sqlite "$src" "$effective" "$stamp"
         pushed=$((pushed + 1))
       else
         log "error: sqlite3_rsync failed for $src; its state not advanced"

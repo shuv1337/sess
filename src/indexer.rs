@@ -9,8 +9,8 @@ use crate::connectors::source_home::{
     DigestCache, Normalized, SourceHomeConfig, SourceHomeContext, apply_source_digests,
     is_sqlite_store, warn_containment,
 };
-use crate::connectors::{Connector, ScanSummary, all_connectors};
-use crate::connectors::{cursor, parse_database_source_path};
+use crate::connectors::{Connector, ScanSummary, StoreSessionInventory, all_connectors};
+use crate::connectors::{cursor, opencode, parse_database_source_path};
 use crate::model::{Agent, Conversation};
 use crate::receipts;
 use crate::redaction::{
@@ -19,6 +19,7 @@ use crate::redaction::{
 use crate::search::{SemanticIndex, TantivyIndex};
 use crate::storage::sqlite::{
     HostScanState, MissingSource, StaleDeletionSummary, TANTIVY_DOC_VERSION_KEY,
+    VerifiedReceiptDigest,
 };
 use crate::storage::{Storage, UpsertOutcome};
 
@@ -241,7 +242,7 @@ impl Indexer {
                 // These callbacks share a connection; each borrows it only
                 // for the duration of a lookup or a conversation write.
                 let storage = RefCell::new(&mut self.storage);
-                let summary = Self::scan_connector(
+                let (summary, _) = Self::scan_connector(
                     connector.as_ref(),
                     &roots,
                     plan.since_ts,
@@ -531,7 +532,7 @@ impl Indexer {
             };
             let mut dropped = false;
             let storage = RefCell::new(&mut self.storage);
-            let summary = Self::scan_connector(
+            let (summary, store_sessions) = Self::scan_connector(
                 connector.as_ref(),
                 &roots,
                 since_ts,
@@ -564,6 +565,13 @@ impl Indexer {
             )?;
             stats.files_scanned += summary.conversations;
             if summary.complete && !dropped {
+                if let Some(inventory) = store_sessions
+                    && inventory.complete
+                {
+                    let stores = logical_store_sessions(context, inventory.stores);
+                    self.storage
+                        .replace_opencode_store_sessions(&host, &stores)?;
+                }
                 scanned_completely.insert(agent);
                 outcome.completed.insert(
                     agent,
@@ -730,7 +738,7 @@ impl Indexer {
             .into_iter()
             .find(|home| home.host == host)
             .with_context(|| format!("No source home is configured for host {host}"))?;
-        let context = SourceHomeContext::open(&config)?;
+        let mut context = SourceHomeContext::open(&config)?;
         if !context.is_available() {
             anyhow::bail!(
                 "Source home for {host} is unavailable ({}); receipt cursor not advanced",
@@ -744,11 +752,23 @@ impl Indexer {
         };
         let mut budget = receipts::SettleBudget::new(self.receipt_settle);
         // Digests of files already hashed, by identity, so a re-check does
-        // not re-read an unchanged (possibly very large) store.
+        // not re-read an unchanged (possibly very large) store. The
+        // persistent cache carries the same digests across runs.
         let mut known = HashMap::new();
 
-        // Verify every received file before parsing anything.
+        // Read the batch first, then load cached digests only for its paths.
         let mut batch = receipts::read_batch(receipts_path, host, cursor.as_ref())?;
+        let mut loaded_cache_paths = HashSet::new();
+        let mut verified_digests = HashMap::new();
+        load_receipt_digest_cache(
+            &self.storage,
+            host,
+            &batch,
+            &mut loaded_cache_paths,
+            &mut verified_digests,
+        )?;
+
+        // Verify every received file before parsing anything.
         let mut verified = verify_receipt_batch(
             &context,
             &log,
@@ -756,12 +776,16 @@ impl Indexer {
             &mut budget,
             &mut self.receipt_verify_hook,
             &mut known,
+            &mut verified_digests,
+            &mut loaded_cache_paths,
+            &self.storage,
         )?;
 
         // A batch that began writing but never advanced the cursor may have
         // left rows in SQLite without Tantivy documents (a crash between the
         // two commits). Its replay re-adds unchanged rows to Tantivy.
-        let unchanged = if self.storage.receipt_batch_in_flight(host)? {
+        let interrupted_replay = self.storage.receipt_batch_in_flight(host)?;
+        let unchanged = if interrupted_replay {
             UnchangedRows::Reindex
         } else {
             UnchangedRows::Skip
@@ -769,17 +793,32 @@ impl Indexer {
         self.storage.mark_receipt_batch_in_flight(host)?;
 
         self.tantivy.start_writer()?;
-        let connectors = context.connectors();
         let mut stats = IndexStats::default();
         let mut changed_ids = Vec::new();
         let mut complete = true;
         let mut routed = HashSet::new();
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut observed_store_sessions: Option<(StoreSessionInventory, bool, HashSet<PathBuf>)> =
+            None;
+        let mut opencode_membership: Option<HashMap<String, HashSet<String>>> = None;
+        let mut opencode_baseline_checked = false;
+        let mut opencode_has_baseline = false;
+        let mut opencode_force_full = false;
 
         let ingest = (|| -> Result<()> {
             let mut pass = 0;
             loop {
                 pass += 1;
+                // Re-open roots and connectors for every pass, after receipt
+                // verification, so roots that landed mid-batch are routed.
+                context = SourceHomeContext::open(&config)?;
+                if !context.is_available() {
+                    anyhow::bail!(
+                        "Source home for {host} is unavailable ({}); receipt cursor not advanced",
+                        context.view_root.display()
+                    );
+                }
+                let connectors = context.connectors();
                 paths = verified.iter().map(|file| file.path.clone()).collect();
                 let mut digests = DigestCache::default();
                 for file in &verified {
@@ -788,10 +827,27 @@ impl Indexer {
                 let mut guard = ReceiptGuard::new(&verified);
                 complete = true;
                 routed.clear();
+                observed_store_sessions = None;
                 for connector in &connectors {
                     let agent = connector.agent();
                     let roots = context.scan_roots(connector.as_ref());
-                    let route = route_receipts(agent, &roots, &paths);
+                    let mut route = route_receipts(agent, &roots, &paths);
+                    if agent == Agent::OpenCode
+                        && (!route.routed.is_empty() || !route.targets.is_empty())
+                    {
+                        if !opencode_baseline_checked {
+                            opencode_has_baseline =
+                                self.storage.has_opencode_store_sessions(host)?;
+                            let has_conversations =
+                                self.storage.has_opencode_conversations(host)?;
+                            opencode_force_full =
+                                interrupted_replay || (!opencode_has_baseline && has_conversations);
+                            opencode_baseline_checked = true;
+                        }
+                        if opencode_force_full {
+                            route.rescan = true;
+                        }
+                    }
                     routed.extend(route.routed.iter().cloned());
                     if !route.rescan && route.targets.is_empty() {
                         continue;
@@ -808,6 +864,30 @@ impl Indexer {
                         complete = false;
                         continue;
                     }
+                    let previous: HashMap<PathBuf, HashSet<String>> = if route.rescan
+                        || agent != Agent::OpenCode
+                    {
+                        HashMap::new()
+                    } else {
+                        if opencode_membership.is_none() {
+                            opencode_membership = Some(self.storage.opencode_store_sessions(host)?);
+                        }
+                        let memberships = opencode_membership.as_ref().expect("loaded above");
+                        memberships
+                            .iter()
+                            .filter_map(|(logical, ids)| {
+                                let store = context.view_path(logical).ok()?;
+                                route
+                                    .targets
+                                    .iter()
+                                    .any(|target| {
+                                        target.as_path() == store.as_path()
+                                            || target.starts_with(&store)
+                                    })
+                                    .then(|| (store, ids.clone()))
+                            })
+                            .collect()
+                    };
                     let mut dropped = false;
                     let mut visit = |conv: Conversation| -> Result<()> {
                         // Nothing is written unless the receipted files it
@@ -830,11 +910,31 @@ impl Indexer {
                         Ok(())
                     };
                     let summary = if route.rescan {
-                        connector.scan_streaming(&roots, None, &mut visit)
+                        let (summary, inventory) = connector
+                            .scan_streaming_tracked(&roots, None, &mut visit)
+                            .context("Receipt batch failed; receipt cursor not advanced")?;
+                        if let Some(inventory) = inventory {
+                            observed_store_sessions = Some((inventory, true, HashSet::new()));
+                        }
+                        summary
                     } else {
-                        connector.scan_paths_streaming(&roots, &route.targets, &mut visit)
-                    }
-                    .context("Receipt batch failed; receipt cursor not advanced")?;
+                        let (summary, inventory) = connector
+                            .scan_paths_streaming_tracked(
+                                &roots,
+                                &route.targets,
+                                &previous,
+                                &mut visit,
+                            )
+                            .context("Receipt batch failed; receipt cursor not advanced")?;
+                        if let Some(inventory) = inventory {
+                            // Targeted scans update only their targeted stores;
+                            // a fallback full scan replaces the host baseline.
+                            let full_scan = inventory.full_scan;
+                            observed_store_sessions =
+                                Some((inventory, full_scan, route.targets.clone()));
+                        }
+                        summary
+                    };
                     stats.files_scanned += summary.conversations;
                     if !summary.complete || dropped {
                         complete = false;
@@ -863,6 +963,13 @@ impl Indexer {
                 // The replacements' receipts extend this batch, and their
                 // files are verified against them before the next pass.
                 batch.extend(receipts::read_appended(receipts_path, host, &batch)?);
+                load_receipt_digest_cache(
+                    &self.storage,
+                    host,
+                    &batch,
+                    &mut loaded_cache_paths,
+                    &mut verified_digests,
+                )?;
                 verified = verify_receipt_batch(
                     &context,
                     &log,
@@ -870,6 +977,9 @@ impl Indexer {
                     &mut budget,
                     &mut self.receipt_verify_hook,
                     &mut known,
+                    &mut verified_digests,
+                    &mut loaded_cache_paths,
+                    &self.storage,
                 )?;
             }
         })();
@@ -895,6 +1005,34 @@ impl Indexer {
             anyhow::bail!(
                 "Receipt batch for {host} was only partly indexed; receipt cursor not advanced"
             );
+        }
+        if let Some((inventory, replace_all, targets)) = observed_store_sessions
+            && inventory.complete
+        {
+            let StoreSessionInventory {
+                stores: observed_stores,
+                contributed,
+                ..
+            } = inventory;
+            let stores: HashMap<PathBuf, HashSet<String>> = observed_stores
+                .into_iter()
+                .filter(|(store, _)| {
+                    replace_all
+                        || targets.iter().any(|target| {
+                            target.as_path() == store.as_path() || target.starts_with(store)
+                        })
+                })
+                .collect();
+            let stores = logical_store_sessions(&context, stores);
+            if replace_all {
+                self.storage
+                    .replace_opencode_store_sessions(host, &stores)?;
+            } else {
+                self.storage.update_opencode_store_sessions(host, &stores)?;
+                let contributed = logical_store_sessions(&context, contributed);
+                self.storage
+                    .add_opencode_store_sessions(host, &contributed)?;
+            }
         }
         // The batch is durable in SQLite and Tantivy; only now may the
         // cursor move past it.
@@ -942,8 +1080,9 @@ impl Indexer {
         since_ts: Option<i64>,
         is_indexed: &dyn Fn(&Path) -> Result<bool>,
         visitor: &mut dyn FnMut(Conversation) -> Result<()>,
-    ) -> Result<ScanSummary> {
-        let mut summary = connector.scan_streaming(roots, since_ts, visitor)?;
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+        let (mut summary, inventory) =
+            connector.scan_streaming_tracked(roots, since_ts, visitor)?;
         // A moved or newly discovered file can have an older mtime than the cursor.
         if since_ts.is_some() {
             let recovered =
@@ -951,7 +1090,7 @@ impl Indexer {
             summary.complete &= recovered.complete;
             summary.conversations += recovered.conversations;
         }
-        Ok(summary)
+        Ok((summary, inventory))
     }
 
     /// Rebuild Tantivy index from SQLite (no rescan)
@@ -1364,7 +1503,7 @@ impl Indexer {
                 )?
                 .since_ts
             };
-            let summary = Self::scan_connector(
+            let (summary, _) = Self::scan_connector(
                 connector.as_ref(),
                 &roots,
                 scan_since_ts,
@@ -1700,6 +1839,19 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
                 if path.file_name().is_some_and(|name| name == "meta.json") {
                     route.rescan = true;
                 }
+            } else if agent == Agent::OpenCode
+                && roots.iter().any(|root| {
+                    let virtual_root = opencode::family_virtual_root(root);
+                    path.starts_with(&virtual_root)
+                        && opencode::is_family_store_path(&virtual_root, path)
+                })
+            {
+                // A file-valued or `storage` OpenCode root widens to its
+                // parent family directory; only actual OpenCode stores there
+                // belong to it.
+                route.routed.push(path.clone());
+                route.targets.insert(path.clone());
+                route.also_read.push(path.clone());
             }
             continue;
         };
@@ -1712,7 +1864,13 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
                     .is_ok_and(|rel| rel.starts_with("conversations"));
                 route.rescan |= !archive_only;
             }
-            Agent::OpenCode => route.rescan = true,
+            Agent::OpenCode => {
+                // OpenCode target scanning picks just the received stores,
+                // but shared sessions may be merged with copies in peer
+                // stores, so containment still covers every OpenCode root.
+                route.targets.insert(path.clone());
+                route.also_read.push(path.clone());
+            }
             Agent::Cursor => {
                 let chat_dir = if is_jsonl(path) {
                     route.targets.insert(path.clone());
@@ -1747,7 +1905,21 @@ fn route_receipts(agent: Agent, roots: &[PathBuf], paths: &[PathBuf]) -> Receipt
             }
         }
     }
+    if agent == Agent::OpenCode && !route.routed.is_empty() {
+        route.also_read.extend(roots.iter().cloned());
+    }
     route
+}
+
+/// Re-key a physical store inventory by archive-relative logical path.
+fn logical_store_sessions(
+    context: &SourceHomeContext,
+    stores: HashMap<PathBuf, HashSet<String>>,
+) -> HashMap<String, HashSet<String>> {
+    stores
+        .into_iter()
+        .filter_map(|(store, ids)| context.logical_path(&store).map(|logical| (logical, ids)))
+        .collect()
 }
 
 /// Whether `conv`, read but not yet redacted, differs from its stored row.
@@ -1814,6 +1986,27 @@ impl ReceiptLog<'_> {
     }
 }
 
+/// Load persistent verified digests for any logical paths in `batch` not
+/// loaded yet into `verified_digests`.
+fn load_receipt_digest_cache(
+    storage: &Storage,
+    host: &str,
+    batch: &receipts::ReceiptBatch,
+    loaded_paths: &mut HashSet<String>,
+    verified_digests: &mut HashMap<String, VerifiedReceiptDigest>,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for record in batch.latest_by_path() {
+        if loaded_paths.insert(record.logical_path.clone()) {
+            missing.push(record.logical_path.clone());
+        }
+    }
+    if !missing.is_empty() {
+        verified_digests.extend(storage.verified_receipt_digests_for(host, &missing)?);
+    }
+    Ok(())
+}
+
 /// Verify that every file `batch` names matches its latest receipt.
 ///
 /// A file that does not match may be mid-receive: the receiver updates a
@@ -1822,6 +2015,7 @@ impl ReceiptLog<'_> {
 /// any) and every file is checked against its now-latest receipt. A file
 /// still unmatched when the batch's wait budget or re-checks run out fails
 /// the batch closed. A log replaced or truncated meanwhile fails it too.
+#[allow(clippy::too_many_arguments)]
 fn verify_receipt_batch(
     context: &SourceHomeContext,
     log: &ReceiptLog,
@@ -1829,9 +2023,14 @@ fn verify_receipt_batch(
     budget: &mut receipts::SettleBudget,
     hook: &mut Option<ReceiptVerifyHook>,
     known: &mut HashMap<PathBuf, (receipts::FileIdentity, String)>,
+    verified_digests: &mut HashMap<String, VerifiedReceiptDigest>,
+    loaded_cache_paths: &mut HashSet<String>,
+    storage: &Storage,
 ) -> Result<Vec<VerifiedReceipt>> {
     let host = log.host;
+    let mut pending_digests: Vec<(String, receipts::FileIdentity, String)> = Vec::new();
     'verify: loop {
+        load_receipt_digest_cache(storage, host, batch, loaded_cache_paths, verified_digests)?;
         if let Some(hook) = hook.as_mut() {
             hook(receipts::VerifyHookPoint::BeforeHashing);
         }
@@ -1851,24 +2050,45 @@ fn verify_receipt_batch(
                     record.logical_path
                 )
             };
+            let logical_path = context
+                .logical_path(&path)
+                .unwrap_or_else(|| record.logical_path.clone());
             let current = receipts::FileIdentity::of_path(&path).with_context(unreadable)?;
-            let (actual, identity) = match known.get(&path) {
-                Some((identity, sha256)) if *identity == current => {
-                    (sha256.clone(), Some(*identity))
-                }
-                _ => {
-                    let (sha256, identity) =
-                        receipts::sha256_stable(&path).with_context(unreadable)?;
-                    if let Some(identity) = identity {
-                        known.insert(path.clone(), (identity, sha256.clone()));
+            let known_hit = known
+                .get(&path)
+                .filter(|(identity, _)| *identity == current)
+                .cloned();
+            let persistent_hit = verified_digests
+                .get(&logical_path)
+                .filter(|cached| {
+                    cached.sha256 == record.sha256 && cached.matches_identity(&current)
+                })
+                .map(|cached| cached.sha256.clone());
+            let (actual, identity) = match known_hit {
+                Some((identity, sha256)) => (sha256, Some(identity)),
+                None => match persistent_hit {
+                    Some(sha256) => (sha256, Some(current)),
+                    None => {
+                        let (sha256, identity) =
+                            receipts::sha256_stable(&path).with_context(unreadable)?;
+                        if let Some(identity) = identity {
+                            known.insert(path.clone(), (identity, sha256.clone()));
+                        }
+                        (sha256, identity)
                     }
-                    (sha256, identity)
-                }
+                },
             };
             if let Some(identity) = identity.filter(|_| actual == record.sha256) {
-                let logical_path = context
-                    .logical_path(&path)
-                    .unwrap_or_else(|| record.logical_path.clone());
+                let already_cached = verified_digests.get(&logical_path).is_some_and(|cached| {
+                    cached.sha256 == actual && cached.matches_identity(&identity)
+                });
+                if !already_cached {
+                    verified_digests.insert(
+                        logical_path.clone(),
+                        VerifiedReceiptDigest::from_identity(&identity, actual.clone()),
+                    );
+                    pending_digests.push((logical_path.clone(), identity, actual.clone()));
+                }
                 verified.push(VerifiedReceipt {
                     sqlite: is_sqlite_store(&path),
                     path,
@@ -1919,6 +2139,7 @@ fn verify_receipt_batch(
         if let Some(hook) = hook.as_mut() {
             hook(receipts::VerifyHookPoint::Verified);
         }
+        storage.upsert_verified_receipt_digests(host, &pending_digests)?;
         return Ok(verified);
     }
 }
@@ -3477,6 +3698,20 @@ mod tests {
 
         let stats = indexer.rebuild().unwrap();
         assert_eq!(stats.conversations_indexed, 0);
+    }
+
+    #[test]
+    fn opencode_route_does_not_widen_missing_db_root() {
+        let root = PathBuf::from("/view/home/opencode.db");
+        let sibling = PathBuf::from("/view/home/sibling.db");
+        let route = route_receipts(
+            Agent::OpenCode,
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&sibling),
+        );
+        assert!(route.routed.is_empty());
+        assert!(route.targets.is_empty());
+        assert!(!route.rescan);
     }
 
     fn index_conversation(

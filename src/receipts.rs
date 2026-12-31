@@ -5,6 +5,7 @@
 //! durable cursor and re-indexes just those files. Only complete lines are
 //! read; a partially written last line waits for the next run.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
@@ -81,11 +82,14 @@ impl ReceiptBatch {
 
     /// Latest receipt per logical path, in log order of their last receipt.
     pub fn latest_by_path(&self) -> Vec<&ReceiptRecord> {
-        let mut latest: Vec<&ReceiptRecord> = Vec::new();
-        for record in &self.records {
-            latest.retain(|kept| kept.logical_path != record.logical_path);
-            latest.push(record);
+        let mut seen = HashSet::new();
+        let mut latest = Vec::new();
+        for record in self.records.iter().rev() {
+            if seen.insert(record.logical_path.as_str()) {
+                latest.push(record);
+            }
         }
+        latest.reverse();
         latest
     }
 }
@@ -267,6 +271,28 @@ impl FileIdentity {
             .with_context(|| format!("Could not stat {}", path.display()))?;
         Ok(Self::of(&metadata))
     }
+
+    /// The full identity stored in the persistent verified-digest cache:
+    /// device, inode, size, and mtime/ctime split into signed seconds and
+    /// non-negative nanoseconds.
+    pub(crate) fn cache_fields(&self) -> (u64, u64, u64, i64, i64, i64, i64) {
+        let (mtime_sec, mtime_nsec) = split_timestamp_ns(self.mtime_ns);
+        let (ctime_sec, ctime_nsec) = split_timestamp_ns(self.ctime_ns);
+        (
+            self.dev, self.ino, self.len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec,
+        )
+    }
+}
+
+fn split_timestamp_ns(ns: i128) -> (i64, i64) {
+    let secs = ns.div_euclid(1_000_000_000);
+    let nanos = ns.rem_euclid(1_000_000_000);
+    let secs = i64::try_from(secs).unwrap_or(if secs.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    (secs, i64::try_from(nanos).unwrap_or(0))
 }
 
 /// SHA-256 of the file at `path`, with its identity when the file stayed the

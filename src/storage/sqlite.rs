@@ -19,7 +19,7 @@ use crate::model::{
     S2CODE_PROVIDER_LINK_KIND, SourceDigest, SourceFile, UsageGrain, UsageMetadata, UsageRecord,
     validate_host,
 };
-use crate::receipts::ReceiptCursor;
+use crate::receipts::{FileIdentity, ReceiptCursor};
 use crate::usage::{ConversationLabel, SourceCoverage, TokenCounts, UsageDataset, UsageEventRow};
 
 /// A DB row whose backing source file is missing on disk.
@@ -81,6 +81,82 @@ pub struct HostScanState {
     pub last_scan_ts: Option<i64>,
     pub complete: bool,
 }
+
+/// A file digest verified against its receipt, keyed by `(host, logical_path)`.
+///
+/// Stored in the additive `verified_receipt_digests` table so a later receipt
+/// batch can accept an unchanged file without re-reading it. The identity
+/// fields must all match the file currently on disk and `sha256` must equal
+/// the receipt's digest for the row to count as a cache hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReceiptDigest {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub sha256: String,
+}
+
+impl VerifiedReceiptDigest {
+    pub fn from_identity(identity: &FileIdentity, sha256: String) -> Self {
+        let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) =
+            identity.cache_fields();
+        Self {
+            dev,
+            ino,
+            size,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
+            sha256,
+        }
+    }
+
+    pub fn matches_identity(&self, identity: &FileIdentity) -> bool {
+        (
+            self.dev,
+            self.ino,
+            self.size,
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+        ) == identity.cache_fields()
+    }
+}
+
+/// Additive table for [`VerifiedReceiptDigest`]. It is created outside the
+/// versioned migrations so rolling back to an older build that only knows
+/// `schema_migrations` version 7 remains compatible.
+const VERIFIED_RECEIPT_DIGESTS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS verified_receipt_digests (
+        host         TEXT NOT NULL,
+        logical_path TEXT NOT NULL,
+        dev          INTEGER NOT NULL,
+        ino          INTEGER NOT NULL,
+        size         INTEGER NOT NULL,
+        mtime_sec    INTEGER NOT NULL,
+        mtime_nsec   INTEGER NOT NULL,
+        ctime_sec    INTEGER NOT NULL,
+        ctime_nsec   INTEGER NOT NULL,
+        sha256       TEXT NOT NULL,
+        PRIMARY KEY (host, logical_path)
+    )";
+
+/// Additive table tracking which OpenCode session IDs each host's physical
+/// store held at the last successful scan, so targeted receipt rescans still
+/// rebuild sessions removed from the targeted store but present in a sibling.
+const OPENCODE_STORE_SESSIONS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS opencode_store_sessions (
+        host       TEXT NOT NULL,
+        store_path TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        PRIMARY KEY (host, store_path, session_id)
+    )";
 
 /// Settings `sess config` changes together.
 #[derive(Debug, Default, Clone)]
@@ -552,6 +628,7 @@ impl Storage {
         };
 
         storage.run_migrations()?;
+        storage.ensure_additive_tables()?;
 
         Ok(storage)
     }
@@ -663,6 +740,312 @@ impl Storage {
             )?;
         }
 
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create additive tables on databases created before they existed,
+    /// without adding a schema migration. Checking first keeps read-oriented
+    /// opens from taking a writer lock when the tables are already current.
+    fn ensure_additive_tables(&self) -> Result<()> {
+        self.ensure_verified_receipt_digests_table()?;
+        self.ensure_opencode_store_sessions_table()?;
+        Ok(())
+    }
+
+    fn verified_receipt_digests_table_compatible(&self) -> Result<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'verified_receipt_digests')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let columns: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('verified_receipt_digests')
+             WHERE name IN ('ctime_sec', 'ctime_nsec')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(columns == 2)
+    }
+
+    fn ensure_verified_receipt_digests_table(&self) -> Result<()> {
+        if self.verified_receipt_digests_table_compatible()? {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Recheck under the write lock: another opener may have replaced the
+        // older table already.
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'verified_receipt_digests')",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let columns: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('verified_receipt_digests')
+                 WHERE name IN ('ctime_sec', 'ctime_nsec')",
+                [],
+                |row| row.get(0),
+            )?;
+            if columns != 2 {
+                tx.execute_batch("DROP TABLE verified_receipt_digests")?;
+                tx.execute_batch(VERIFIED_RECEIPT_DIGESTS_SCHEMA)?;
+            }
+        } else {
+            tx.execute_batch(VERIFIED_RECEIPT_DIGESTS_SCHEMA)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ensure_opencode_store_sessions_table(&self) -> Result<()> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'opencode_store_sessions')",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(OPENCODE_STORE_SESSIONS_SCHEMA)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn verified_receipt_digest_from_row(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(String, VerifiedReceiptDigest)> {
+        Ok((
+            row.get::<_, String>(0)?,
+            VerifiedReceiptDigest {
+                dev: row.get::<_, i64>(1)? as u64,
+                ino: row.get::<_, i64>(2)? as u64,
+                size: row.get::<_, i64>(3)? as u64,
+                mtime_sec: row.get::<_, i64>(4)?,
+                mtime_nsec: row.get::<_, i64>(5)?,
+                ctime_sec: row.get::<_, i64>(6)?,
+                ctime_nsec: row.get::<_, i64>(7)?,
+                sha256: row.get::<_, String>(8)?,
+            },
+        ))
+    }
+
+    /// Persisted verified receipt digests for `host` and the given logical
+    /// paths, keyed by logical path. Loading only the batch's paths avoids
+    /// reading the host's whole cache history on every receipt poll.
+    pub fn verified_receipt_digests_for(
+        &self,
+        host: &str,
+        logical_paths: &[String],
+    ) -> Result<HashMap<String, VerifiedReceiptDigest>> {
+        let mut digests = HashMap::new();
+        for chunk in logical_paths.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT logical_path, dev, ino, size, mtime_sec, mtime_nsec,
+                        ctime_sec, ctime_nsec, sha256
+                 FROM verified_receipt_digests
+                 WHERE host = ? AND logical_path IN ({placeholders})"
+            );
+            let mut statement = self.conn.prepare(&sql)?;
+            let rows = statement.query_map(
+                rusqlite::params_from_iter(
+                    std::iter::once(host).chain(chunk.iter().map(String::as_str)),
+                ),
+                Self::verified_receipt_digest_from_row,
+            )?;
+            for row in rows {
+                let (logical_path, digest) = row?;
+                digests.insert(logical_path, digest);
+            }
+        }
+        Ok(digests)
+    }
+
+    /// Insert or update the cached digest for one `(host, logical_path)`.
+    pub fn upsert_verified_receipt_digest(
+        &self,
+        host: &str,
+        logical_path: &str,
+        identity: &FileIdentity,
+        sha256: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.write_verified_receipt_digest(&tx, host, logical_path, identity, sha256)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batch version of [`Self::upsert_verified_receipt_digest`] in one
+    /// transaction, so verifying many files does not commit per file.
+    pub fn upsert_verified_receipt_digests(
+        &self,
+        host: &str,
+        entries: &[(String, FileIdentity, String)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (logical_path, identity, sha256) in entries {
+            self.write_verified_receipt_digest(&tx, host, logical_path, identity, sha256)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_verified_receipt_digest(
+        &self,
+        tx: &Transaction<'_>,
+        host: &str,
+        logical_path: &str,
+        identity: &FileIdentity,
+        sha256: &str,
+    ) -> Result<()> {
+        let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) =
+            identity.cache_fields();
+        tx.execute(
+            "INSERT INTO verified_receipt_digests
+                 (host, logical_path, dev, ino, size, mtime_sec, mtime_nsec,
+                  ctime_sec, ctime_nsec, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (host, logical_path) DO UPDATE SET
+                 dev = excluded.dev,
+                 ino = excluded.ino,
+                 size = excluded.size,
+                 mtime_sec = excluded.mtime_sec,
+                 mtime_nsec = excluded.mtime_nsec,
+                 ctime_sec = excluded.ctime_sec,
+                 ctime_nsec = excluded.ctime_nsec,
+                 sha256 = excluded.sha256",
+            rusqlite::params![
+                host,
+                logical_path,
+                dev as i64,
+                ino as i64,
+                size as i64,
+                mtime_sec,
+                mtime_nsec,
+                ctime_sec,
+                ctime_nsec,
+                sha256,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `host` has an OpenCode store/session membership baseline.
+    pub fn has_opencode_store_sessions(&self, host: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM opencode_store_sessions WHERE host = ? LIMIT 1
+             )",
+            [host],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether `host` already has any indexed OpenCode conversation.
+    pub fn has_opencode_conversations(&self, host: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM conversations
+                 WHERE host = ? AND agent = 'opencode' LIMIT 1
+             )",
+            [host],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Previous OpenCode store-to-session membership for `host`, keyed by
+    /// archive-relative logical store path.
+    pub fn opencode_store_sessions(&self, host: &str) -> Result<HashMap<String, HashSet<String>>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT store_path, session_id FROM opencode_store_sessions WHERE host = ?")?;
+        let rows = statement.query_map([host], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut stores: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (store_path, session_id) = row?;
+            stores.entry(store_path).or_default().insert(session_id);
+        }
+        Ok(stores)
+    }
+
+    fn insert_opencode_store_sessions(
+        &self,
+        tx: &Transaction<'_>,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO opencode_store_sessions (host, store_path, session_id)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (store_path, session_ids) in stores {
+            for session_id in session_ids {
+                insert.execute(rusqlite::params![host, store_path, session_id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace all OpenCode store-to-session membership for `host` with a
+    /// successful full scan's freshly inventoried logical stores.
+    pub fn replace_opencode_store_sessions(
+        &self,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM opencode_store_sessions WHERE host = ?", [host])?;
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace membership only for the given logical stores, leaving every
+    /// untargeted store's recorded membership untouched.
+    pub fn update_opencode_store_sessions(
+        &self,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for store_path in stores.keys() {
+            tx.execute(
+                "DELETE FROM opencode_store_sessions WHERE host = ? AND store_path = ?",
+                rusqlite::params![host, store_path],
+            )?;
+        }
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Add positive membership rows for untargeted sibling stores without
+    /// deleting any of their existing recorded membership.
+    pub fn add_opencode_store_sessions(
+        &self,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        if stores.values().all(HashSet::is_empty) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        self.insert_opencode_store_sessions(&tx, host, stores)?;
         tx.commit()?;
         Ok(())
     }
@@ -4830,6 +5213,49 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn additive_tables_upgrade_without_schema_version_bump() {
+        let temp_file = NamedTempFile::new().unwrap();
+        drop(Storage::new(temp_file.path()).unwrap());
+        let legacy = Connection::open(temp_file.path()).unwrap();
+        legacy
+            .execute_batch(
+                "DROP TABLE verified_receipt_digests;
+                 CREATE TABLE verified_receipt_digests (
+                     host TEXT NOT NULL,
+                     logical_path TEXT NOT NULL,
+                     dev INTEGER NOT NULL,
+                     ino INTEGER NOT NULL,
+                     size INTEGER NOT NULL,
+                     mtime_sec INTEGER NOT NULL,
+                     mtime_nsec INTEGER NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     PRIMARY KEY (host, logical_path)
+                 );
+                 INSERT INTO verified_receipt_digests VALUES
+                     ('h', 'home/a', 1, 2, 3, 4, 5, 'aa');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let storage = Storage::new(temp_file.path()).unwrap();
+        assert_eq!(
+            count(&storage.conn, "SELECT MAX(version) FROM schema_migrations"),
+            7
+        );
+        for column in ["ctime_sec", "ctime_nsec"] {
+            assert!(table_has_column(&storage.conn, "verified_receipt_digests", column).unwrap());
+        }
+        assert_eq!(
+            count(
+                &storage.conn,
+                "SELECT COUNT(*) FROM verified_receipt_digests"
+            ),
+            0
+        );
+        assert!(table_has_column(&storage.conn, "opencode_store_sessions", "store_path").unwrap());
     }
 
     #[test]
