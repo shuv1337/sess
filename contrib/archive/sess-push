@@ -186,9 +186,20 @@ def root_id(root):
 def normalized_path(value):
     return os.path.normpath(value) if value else ""
 
+def receiver_config_hash(env):
+    if (env.get("SESS_PUSH_MODE") or "") != "local":
+        return ""
+    path = env.get("SESS_ARCHIVE_CONFIG") or "/etc/sess-archive/receiver.toml"
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
 def archive_target(env):
     # The local receiver's storage destination is part of the target too:
-    # changing its replica/NAS location must invalidate every transfer stamp.
+    # changing its replica/NAS location or effective receiver config file
+    # invalidates every transfer stamp.
     return {
         "host": env.get("SESS_PUSH_HOST") or "",
         "mode": env.get("SESS_PUSH_MODE") or "",
@@ -198,6 +209,7 @@ def archive_target(env):
         "archive_nas_root": normalized_path(env.get("SESS_ARCHIVE_NAS_ROOT")),
         "archive_nas_mount": normalized_path(env.get("SESS_ARCHIVE_NAS_MOUNT")),
         "archive_config": normalized_path(env.get("SESS_ARCHIVE_CONFIG")),
+        "archive_config_sha256": receiver_config_hash(env),
     }
 
 def sqlite_stamp(path, src, rel, env):
@@ -417,7 +429,10 @@ def commit_files(env):
     meta = load(meta_path, {})
     if pending["full"]:
         meta["last_full_at"] = now
-    meta["archive_target"] = archive_target(env)
+        # A target switch is only complete after a full inventory scan; an
+        # incomplete scan leaves the old target pending for the next complete
+        # run, which then re-sends the agents this run had to omit.
+        meta["archive_target"] = archive_target(env)
     save(meta_path, meta)
 
 def commit_sqlite(env, path, effective, stamp_json):

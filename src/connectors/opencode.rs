@@ -321,9 +321,10 @@ struct OpenCodeFamily {
     databases: Vec<PathBuf>,
 }
 
-/// Whether `path` names an OpenCode SQLite database by extension.
+/// Whether `path` names an OpenCode SQLite database by extension. A directory
+/// ending in `.db` is a legacy store, not a database file.
 pub(crate) fn is_database_file(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "db")
+    !path.is_dir() && path.extension().is_some_and(|extension| extension == "db")
 }
 
 /// The family directory a configured root widens to: a file-valued root
@@ -386,29 +387,22 @@ pub(crate) fn targeted_store_needs_full_scan(
     has_baseline_rows: &dyn Fn(&Path) -> bool,
 ) -> bool {
     for (_, family) in discover_opencode_families(roots, false) {
-        let mut stores = family.legacy_roots.clone();
-        stores.extend(family.databases.iter().cloned());
-        let targeted: Vec<usize> = stores
+        let targeted_new_database = family
+            .databases
             .iter()
-            .enumerate()
-            .filter(|(_, store)| {
-                targets
-                    .iter()
-                    .any(|target| is_store_targeted(store, target))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if targeted.is_empty()
-            || !targeted
-                .iter()
-                .any(|&index| !has_baseline_rows(&stores[index]))
-        {
+            .any(|database| targets.contains(database) && !has_baseline_rows(database));
+        if !targeted_new_database {
             continue;
         }
         let sibling_has_sessions = family
             .legacy_roots
             .iter()
-            .filter(|store| !has_baseline_rows(store))
+            .filter(|store| {
+                !targets
+                    .iter()
+                    .any(|target| is_legacy_store_targeted(store, target))
+                    && !has_baseline_rows(store)
+            })
             .any(|store| {
                 inventory_legacy_session_ids(store)
                     .ok()
@@ -837,18 +831,23 @@ fn scan_opencode_roots_streaming_inner(
             continue;
         }
         let scanned = match source {
-            OpenCodeSource::Legacy(storage) => {
-                scan_legacy_storage(storage, virtual_root, None, false, Some(single_copy_ids))
-                    .and_then(|(conversations, complete)| {
-                        if !complete {
-                            parse_errors += 1;
-                        }
-                        for conversation in conversations {
-                            forward(conversation)?;
-                        }
-                        Ok(())
-                    })
-            }
+            OpenCodeSource::Legacy(storage) => (|| -> Result<()> {
+                let mut sorted_ids: Vec<&str> =
+                    single_copy_ids.iter().map(String::as_str).collect();
+                sorted_ids.sort_unstable();
+                for chunk in sorted_ids.chunks(SHARED_SESSION_BATCH) {
+                    let batch: HashSet<String> = chunk.iter().map(|id| (*id).to_string()).collect();
+                    let (conversations, complete) =
+                        scan_legacy_storage(storage, virtual_root, None, false, Some(&batch))?;
+                    if !complete {
+                        parse_errors += 1;
+                    }
+                    for conversation in conversations {
+                        forward(conversation)?;
+                    }
+                }
+                Ok(())
+            })(),
             OpenCodeSource::Database(database) => visit_opencode_database(
                 database,
                 virtual_root,
@@ -1602,6 +1601,8 @@ fn scan_legacy_storage(
     recover_orphans: bool,
     session_filter: Option<&HashSet<String>>,
 ) -> Result<(Vec<Conversation>, bool)> {
+    #[cfg(test)]
+    LEGACY_STORE_SCANS.with(|count| count.set(count.get() + 1));
     let session_dir = storage_root.join("session");
     if !session_dir.is_dir() && !recover_orphans {
         return Ok((Vec::new(), true));
@@ -2027,6 +2028,8 @@ thread_local! {
     /// Counts batched database scans so targeted-scan tests can assert that
     /// single-copy survivors never enter the shared-session merge pass.
     static BATCHED_DATABASE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts legacy-store scan calls so tests can assert survivor chunking.
+    static LEGACY_STORE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn scan_opencode_database_matching(
@@ -5283,6 +5286,107 @@ mod tests {
                 .contributed
                 .get(&second)
                 .is_some_and(|ids| ids.contains("survivor"))
+        );
+    }
+
+    #[test]
+    fn directory_named_like_database_is_not_a_database_file() {
+        let root = TempDir::new().unwrap();
+        let legacy_dir = root.path().join("storage.db");
+        create_opencode_tree(&legacy_dir);
+        assert!(!is_database_file(&legacy_dir));
+        assert!(is_store_targeted(
+            &legacy_dir,
+            &legacy_dir.join("session/proj1/sess1.json")
+        ));
+        // Targeting the legacy store itself must not treat it as an
+        // unbaselined sibling that forces a full scan.
+        assert!(!targeted_store_needs_full_scan(
+            std::slice::from_ref(&legacy_dir),
+            &HashSet::from([legacy_dir.join("session/proj1/sess1.json")]),
+            &|_| false,
+        ));
+    }
+
+    #[test]
+    fn targeted_scan_chunks_legacy_single_copy_survivors() {
+        let root = TempDir::new().unwrap();
+        let storage = root.path().join("storage");
+        let ids: Vec<String> = (0..SHARED_SESSION_BATCH + 6)
+            .map(|index| format!("legacy-survivor-{index:03}"))
+            .collect();
+        for id in &ids {
+            let session_dir = storage.join("session/proj1");
+            let message_dir = storage.join("message").join(id);
+            let message_id = format!("{id}-m");
+            let part_id = format!("{id}-p");
+            let part_dir = storage.join("part").join(&message_id);
+            fs::create_dir_all(&session_dir).unwrap();
+            fs::create_dir_all(&message_dir).unwrap();
+            fs::create_dir_all(&part_dir).unwrap();
+            fs::write(
+                session_dir.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","projectID":"proj1","directory":"/tmp/legacy","title":"{id}","time":{{"created":1000,"updated":2000}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                message_dir.join(format!("{message_id}.json")),
+                format!(
+                    r#"{{"id":"{message_id}","sessionID":"{id}","role":"assistant","time":{{"created":2000}},"model":{{"modelID":"gpt-legacy"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                part_dir.join(format!("{part_id}.json")),
+                format!(
+                    r#"{{"id":"{part_id}","messageID":"{message_id}","type":"text","text":"legacy survivor {id}"}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let database = root.path().join("trigger.db");
+        create_streaming_database(
+            &database,
+            &[("target-only".to_string(), "target".to_string())],
+        );
+        let connector = OpenCodeConnector {
+            storage_root: Some(SourceRoot::new(storage.clone(), RootOrigin::Default)),
+            data_root: Some(root.path().to_path_buf()),
+            fork_data_roots: Vec::new(),
+            db_override: None,
+            recover_orphans: false,
+        };
+        let roots = connector.default_roots();
+        let mut previous = HashMap::new();
+        previous.insert(database.clone(), ids.iter().cloned().collect());
+        BATCHED_DATABASE_SCANS.with(|count| count.set(0));
+        LEGACY_STORE_SCANS.with(|count| count.set(0));
+        let mut emitted = Vec::new();
+        let (summary, inventory) = connector
+            .scan_paths_streaming_tracked(
+                &roots,
+                &HashSet::from([database]),
+                &previous,
+                &mut |conversation| {
+                    emitted.push(conversation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.conversations, ids.len() + 1);
+        assert_eq!(
+            LEGACY_STORE_SCANS.with(|count| count.get()),
+            ids.len().div_ceil(SHARED_SESSION_BATCH),
+            "legacy survivors are scanned in bounded batches"
+        );
+        assert_eq!(BATCHED_DATABASE_SCANS.with(|count| count.get()), 0);
+        let inventory = inventory.unwrap();
+        assert_eq!(
+            inventory.contributed.get(&storage).map(HashSet::len),
+            Some(ids.len())
         );
     }
 }

@@ -859,24 +859,6 @@ impl Indexer {
                         if pass > 1 {
                             opencode_force_full = true;
                         }
-                        if !opencode_force_full && !route.targets.is_empty() {
-                            if opencode_membership.is_none() {
-                                opencode_membership =
-                                    Some(self.storage.opencode_store_sessions(host)?);
-                            }
-                            let memberships = opencode_membership.as_ref().expect("loaded above");
-                            if opencode::targeted_store_needs_full_scan(
-                                &roots,
-                                &route.targets,
-                                &|store| {
-                                    context.logical_path(store).is_some_and(|logical| {
-                                        memberships.get(&logical).is_some_and(|ids| !ids.is_empty())
-                                    })
-                                },
-                            ) {
-                                opencode_force_full = true;
-                            }
-                        }
                         if opencode_force_full {
                             route.rescan = true;
                         }
@@ -896,6 +878,27 @@ impl Indexer {
                         }
                         complete = false;
                         continue;
+                    }
+                    // Only inspect sibling OpenCode stores for recovered
+                    // receipts after containment has cleared every root.
+                    if agent == Agent::OpenCode && !opencode_force_full && !route.targets.is_empty()
+                    {
+                        if opencode_membership.is_none() {
+                            opencode_membership = Some(self.storage.opencode_store_sessions(host)?);
+                        }
+                        let memberships = opencode_membership.as_ref().expect("loaded above");
+                        if opencode::targeted_store_needs_full_scan(
+                            &roots,
+                            &route.targets,
+                            &|store| {
+                                context.logical_path(store).is_some_and(|logical| {
+                                    memberships.get(&logical).is_some_and(|ids| !ids.is_empty())
+                                })
+                            },
+                        ) {
+                            opencode_force_full = true;
+                            route.rescan = true;
+                        }
                     }
                     let previous: HashMap<PathBuf, HashSet<String>> = if route.rescan
                         || agent != Agent::OpenCode

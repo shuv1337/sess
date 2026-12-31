@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 fn contrib(name: &str) -> PathBuf {
@@ -1139,6 +1140,157 @@ fn target_change_resends_roots_manifest_and_transcripts() {
     let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(env.rsync_runs(), 2);
+}
+
+#[test]
+fn incomplete_target_switch_keeps_target_pending() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let claude = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    let codex = env.file(".codex/sessions/r.jsonl", "{}\n");
+    let complete = json!([
+        agent(
+            "claude_code",
+            true,
+            json!([home.join(".claude/projects")]),
+            vec![source(&claude, &home, "file", 1000, None)]
+        ),
+        agent(
+            "codex",
+            true,
+            json!([home.join(".codex")]),
+            vec![source(&codex, &home, "file", 1000, None)]
+        ),
+    ]);
+    env.set_inventory(complete.clone());
+    let output = env.run(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(meta(&env)["archive_target"]["host"], "testhost");
+
+    // The target changes while codex is incomplete: only claude is sent, and
+    // the old target stays recorded so the next complete run still resends
+    // codex to the new destination.
+    let mut broken = agent(
+        "codex",
+        false,
+        json!([home.join(".codex")]),
+        vec![source(&codex, &home, "file", 1000, None)],
+    );
+    broken["error"] = json!("permission denied");
+    env.set_inventory(json!([
+        agent(
+            "claude_code",
+            true,
+            json!([home.join(".claude/projects")]),
+            vec![source(&claude, &home, "file", 1000, None)]
+        ),
+        broken,
+    ]));
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    assert_eq!(
+        meta(&env)["archive_target"]["host"],
+        "testhost",
+        "an incomplete target switch must stay pending"
+    );
+    let files = env.rsync_list(1);
+    assert!(
+        files.contains(&".sess-meta/roots.json".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"home/.claude/projects/-w/a.jsonl".to_string()),
+        "{files:?}"
+    );
+
+    env.set_inventory(complete);
+    let output = env.run(&[("SESS_PUSH_HOST", "otherhost")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 3);
+    let files = env.rsync_list(2);
+    assert!(
+        files.contains(&"home/.codex/sessions/r.jsonl".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"home/.claude/projects/-w/a.jsonl".to_string()),
+        "{files:?}"
+    );
+    assert_eq!(meta(&env)["archive_target"]["host"], "otherhost");
+}
+
+#[test]
+fn local_receiver_config_content_change_repushes_stores_roots_and_transcripts() {
+    let env = PushEnv::new();
+    let home = env.home();
+    let store = env.file(".gemini/antigravity/conversations/a.db", "archive-only-db");
+    let transcript = env.file(".claude/projects/-w/a.jsonl", "{}\n");
+    let mut archive_only = source(&store, &home, "sqlite", 1000, None);
+    archive_only["role"] = json!("archive_only");
+    env.set_inventory(json!([
+        agent(
+            "antigravity",
+            true,
+            json!([home.join(".gemini/antigravity")]),
+            vec![archive_only]
+        ),
+        agent(
+            "claude_code",
+            true,
+            json!([home.join(".claude/projects")]),
+            vec![source(&transcript, &home, "file", 1000, None)]
+        ),
+    ]));
+    let config = env.root().join("receiver.toml");
+    let config_arg = config.to_str().unwrap();
+    let first_config = "nas_root = \"/nas/one\"\nstate_dir = \"/state/one\"\n";
+    write(&config, first_config);
+    let first_hash = format!("{:x}", Sha256::digest(first_config.as_bytes()));
+
+    let output = env.run(&[("SESS_ARCHIVE_CONFIG", config_arg)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert_eq!(env.sqlite_calls().len(), 1);
+    assert_eq!(
+        meta(&env)["archive_target"]["archive_config_sha256"],
+        first_hash
+    );
+    assert_eq!(
+        env.sqlite_state()[store.to_str().unwrap()]["archive_config_sha256"],
+        first_hash
+    );
+
+    let output = env.run(&[("SESS_ARCHIVE_CONFIG", config_arg)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 1);
+    assert_eq!(env.sqlite_calls().len(), 1);
+
+    // Editing the receiver config bytes alone invalidates the target stamp.
+    let second_config = "nas_root = \"/nas/two\"\nstate_dir = \"/state/two\"\n";
+    write(&config, second_config);
+    let second_hash = format!("{:x}", Sha256::digest(second_config.as_bytes()));
+    let output = env.run(&[("SESS_ARCHIVE_CONFIG", config_arg)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.rsync_runs(), 2);
+    let files = env.rsync_list(1);
+    assert!(
+        files.contains(&".sess-meta/roots.json".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"home/.claude/projects/-w/a.jsonl".to_string()),
+        "{files:?}"
+    );
+    assert_eq!(env.sqlite_calls().len(), 2);
+    assert_eq!(
+        meta(&env)["archive_target"]["archive_config_sha256"],
+        second_hash
+    );
+    assert_eq!(
+        env.sqlite_state()[store.to_str().unwrap()]["archive_config_sha256"],
+        second_hash
+    );
 }
 
 #[test]
