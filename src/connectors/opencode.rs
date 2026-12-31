@@ -326,22 +326,11 @@ pub(crate) fn is_database_file(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
 }
 
-/// The family directory a hub source-home root widens to: a file-valued root
-/// (`OPENCODE_DB`), a missing `.db` root, or a `storage` root shares its
-/// parent directory with sibling databases and legacy stores. Only hub
-/// routing/containment uses this lexical widening.
+/// The family directory a configured root widens to: a file-valued root
+/// (`OPENCODE_DB`) or a `storage` root shares its parent directory with
+/// sibling databases and legacy stores. Discovery, routing, and containment
+/// all use this exact rule.
 pub(crate) fn family_virtual_root(root: &Path) -> PathBuf {
-    if root.is_file() || (!root.is_dir() && is_database_file(root)) {
-        root.parent().unwrap_or(Path::new(".")).to_path_buf()
-    } else if root.file_name().is_some_and(|name| name == "storage") {
-        root.parent().unwrap_or(root).to_path_buf()
-    } else {
-        root.to_path_buf()
-    }
-}
-
-/// Sender-side discovery only widens roots that actually exist as files.
-fn discovered_family_virtual_root(root: &Path) -> PathBuf {
     if root.is_file() {
         root.parent().unwrap_or(Path::new(".")).to_path_buf()
     } else if root.file_name().is_some_and(|name| name == "storage") {
@@ -353,11 +342,15 @@ fn discovered_family_virtual_root(root: &Path) -> PathBuf {
 
 /// Whether `path` is an OpenCode store that belongs to `virtual_root`'s
 /// widened family: a database directly in the family directory, or any file
-/// under its legacy `storage/` tree.
+/// under its legacy `storage/`, `session/`, `message/`, or `part/` trees.
 pub(crate) fn is_family_store_path(virtual_root: &Path, path: &Path) -> bool {
     let storage = virtual_root.join("storage");
     (path.parent() == Some(virtual_root) && is_database_file(path))
         || (path.starts_with(&storage) && path != storage)
+        || ["session", "message", "part"].iter().any(|kind| {
+            let legacy = virtual_root.join(kind);
+            path.starts_with(&legacy) && path != legacy
+        })
 }
 
 fn discover_opencode_families(
@@ -367,7 +360,7 @@ fn discover_opencode_families(
     let mut families: HashMap<PathBuf, OpenCodeFamily> = HashMap::new();
 
     for root in roots {
-        let virtual_root = discovered_family_virtual_root(root);
+        let virtual_root = family_virtual_root(root);
         let family = families.entry(virtual_root.clone()).or_default();
         if let Some(storage) = legacy_storage_root(root, recover_orphans) {
             family.legacy_roots.push(storage);
@@ -866,6 +859,7 @@ fn scan_opencode_roots_streaming_inner(
         },
         Some(StoreSessionInventory {
             complete: true,
+            full_scan: targeted.is_none(),
             stores,
             contributed,
         }),
@@ -4853,9 +4847,9 @@ mod tests {
     }
 
     #[test]
-    fn family_virtual_root_widens_only_db_stores_lexically_for_hub_routing() {
+    fn family_virtual_root_only_widens_existing_files_and_filters_stores() {
         let missing_db = Path::new("/view/home/opencode.db");
-        assert_eq!(family_virtual_root(missing_db), Path::new("/view/home"));
+        assert_eq!(family_virtual_root(missing_db), missing_db);
         let missing_sqlite = Path::new("/view/home/opencode.sqlite");
         assert_eq!(family_virtual_root(missing_sqlite), missing_sqlite);
         assert!(is_database_file(missing_db));
@@ -4872,6 +4866,12 @@ mod tests {
             Path::new("/view/home"),
             Path::new("/view/home/storage/session/proj/s.json")
         ));
+        for kind in ["session", "message", "part"] {
+            assert!(is_family_store_path(
+                Path::new("/view/home"),
+                &Path::new("/view/home").join(kind).join("proj/s.json")
+            ));
+        }
         assert!(!is_family_store_path(
             Path::new("/view/home"),
             Path::new("/view/home/.claude/projects/-w/s.jsonl")
@@ -4879,7 +4879,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_open_code_db_root_does_not_widen_sender_discovery() {
+    fn missing_open_code_db_root_does_not_widen_discovery_or_containment() {
         let home = TempDir::new().unwrap();
         let directory = home.path().join(".local/share/opencode");
         std::fs::create_dir_all(&directory).unwrap();
@@ -4888,12 +4888,19 @@ mod tests {
             &[("only-sibling".to_string(), "answer".to_string())],
         );
         let missing = directory.join("custom.db");
-        assert_eq!(family_virtual_root(&missing), directory);
+        assert_eq!(family_virtual_root(&missing), missing);
+        let connector = OpenCodeConnector::with_homes(Some(home.path().to_path_buf()));
+        assert_eq!(
+            connector
+                .auxiliary_read_roots(std::slice::from_ref(&missing))
+                .as_slice(),
+            std::slice::from_ref(&missing)
+        );
         let families = discover_opencode_families(std::slice::from_ref(&missing), false);
         assert_eq!(families.len(), 1);
         assert!(
             families[0].1.databases.is_empty(),
-            "sender discovery must not widen a missing OPENCODE_DB path"
+            "discovery must not widen a missing OPENCODE_DB path"
         );
     }
 
@@ -4993,6 +5000,16 @@ mod tests {
             .collect();
         fallback_ids.sort();
         assert_eq!(fallback_ids, ["only-first", "only-second", "shared"]);
+
+        let (_, inventory) = connector
+            .scan_paths_streaming_tracked(
+                &roots,
+                &HashSet::from([root.path().join("unexpected.json")]),
+                &HashMap::new(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert!(inventory.unwrap().full_scan);
     }
 
     #[test]

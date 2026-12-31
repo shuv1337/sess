@@ -51,6 +51,8 @@ pub struct ScanSummary {
 #[derive(Debug, Default, Clone)]
 pub struct StoreSessionInventory {
     pub complete: bool,
+    /// True when this inventory came from a full scan of every store.
+    pub full_scan: bool,
     pub stores: HashMap<PathBuf, HashSet<String>>,
     /// Untargeted stores that contributed copies to targeted shared-session
     /// merges; their membership is added positively without deleting history.

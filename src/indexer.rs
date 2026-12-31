@@ -928,9 +928,10 @@ impl Indexer {
                             .context("Receipt batch failed; receipt cursor not advanced")?;
                         if let Some(inventory) = inventory {
                             // Targeted scans update only their targeted stores;
-                            // full rescans above replace the host baseline.
+                            // a fallback full scan replaces the host baseline.
+                            let full_scan = inventory.full_scan;
                             observed_store_sessions =
-                                Some((inventory, false, route.targets.clone()));
+                                Some((inventory, full_scan, route.targets.clone()));
                         }
                         summary
                     };
@@ -3697,6 +3698,20 @@ mod tests {
 
         let stats = indexer.rebuild().unwrap();
         assert_eq!(stats.conversations_indexed, 0);
+    }
+
+    #[test]
+    fn opencode_route_does_not_widen_missing_db_root() {
+        let root = PathBuf::from("/view/home/opencode.db");
+        let sibling = PathBuf::from("/view/home/sibling.db");
+        let route = route_receipts(
+            Agent::OpenCode,
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&sibling),
+        );
+        assert!(route.routed.is_empty());
+        assert!(route.targets.is_empty());
+        assert!(!route.rescan);
     }
 
     fn index_conversation(
