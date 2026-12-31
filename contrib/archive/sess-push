@@ -63,6 +63,10 @@ esac
 case "$RSH" in
   *"'"* | *'"'* | *'\'*) die "SESS_PUSH_RSH path must not contain quotes or backslashes" 2 ;;
 esac
+if [ -n "${SESS_ARCHIVE_CONFIG:-}" ]; then
+  SESS_ARCHIVE_CONFIG=$("$PYTHON3_BIN" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$SESS_ARCHIVE_CONFIG")
+  export SESS_ARCHIVE_CONFIG
+fi
 export SESS_PUSH_HOST SESS_PUSH_MODE="$MODE" SESS_PUSH_RSH_MODE=$MODE
 
 mkdir -p "$STATE_DIR"
@@ -183,20 +187,56 @@ def under(path, root):
 def root_id(root):
     return hashlib.blake2s(root.encode("utf-8", "surrogateescape"), digest_size=4).hexdigest()
 
+def normalized_path(value):
+    return os.path.normpath(value) if value else ""
+
+def receiver_config_hash(env):
+    if (env.get("SESS_PUSH_MODE") or "") != "local":
+        return ""
+    path = env.get("SESS_ARCHIVE_CONFIG") or "/etc/sess-archive/receiver.toml"
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+CORE_TARGET_KEYS = ("host", "mode", "remote", "receive_bin")
+
 def archive_target(env):
-    return {
+    target = {
         "host": env.get("SESS_PUSH_HOST") or "",
         "mode": env.get("SESS_PUSH_MODE") or "",
         "remote": env.get("SESS_PUSH_REMOTE") or "",
         "receive_bin": env.get("SESS_PUSH_RECEIVE_BIN") or "",
     }
+    if target["mode"] == "local":
+        # The local receiver's storage destination and effective config file
+        # are part of the target; changing them invalidates transfer stamps.
+        target.update({
+            "archive_state_dir": normalized_path(env.get("SESS_ARCHIVE_STATE_DIR")),
+            "archive_nas_root": normalized_path(env.get("SESS_ARCHIVE_NAS_ROOT")),
+            "archive_nas_mount": normalized_path(env.get("SESS_ARCHIVE_NAS_MOUNT")),
+            "archive_config": normalized_path(env.get("SESS_ARCHIVE_CONFIG")),
+            "archive_config_sha256": receiver_config_hash(env),
+        })
+    return target
 
-def sqlite_stamp(path, src, rel, env):
+def target_schema_backfill(prev_target, target):
+    # PR #42 stamped only the four remote-identity keys. Upgrading that stamp
+    # must not look like a destination change and resend the whole corpus.
+    return (
+        target.get("mode") == "local"
+        and isinstance(prev_target, dict)
+        and set(prev_target.keys()) == set(CORE_TARGET_KEYS)
+        and all(prev_target.get(key) == target.get(key) for key in CORE_TARGET_KEYS)
+    )
+
+def sqlite_stamp(path, src, rel, target):
     try:
         wal_size = int(os.stat(path + "-wal").st_size)
     except OSError:
         wal_size = 0
-    stamp = archive_target(env)
+    stamp = dict(target)
     stamp.update({
         "rel": rel,
         "size": int(src.get("size") or 0),
@@ -218,7 +258,21 @@ def plan(env):
     full_interval = int(env.get("SESS_PUSH_FULL_INTERVAL") or 86400)
     sqlite_interval = int(env.get("SESS_PUSH_SQLITE_INTERVAL") or 3600)
     archive_only_interval = int(env.get("SESS_PUSH_ARCHIVE_ONLY_SQLITE_INTERVAL") or 2592000)
-    full = not files_state or now - int(meta.get("last_full_at", 0)) >= full_interval
+    # Snapshot the destination identity once: the config file hash must not
+    # change between planning and committing the push.
+    target = archive_target(env)
+    prev_target = meta.get("archive_target")
+    target_changed = prev_target != target
+    upgrade_backfill = target_changed and target_schema_backfill(prev_target, target)
+    if upgrade_backfill:
+        target_changed = False
+    # A new archive target has none of our files yet: re-send every transcript
+    # instead of waiting for the next periodic full pass.
+    full = (
+        not files_state
+        or target_changed
+        or now - int(meta.get("last_full_at", 0)) >= full_interval
+    )
     prior_roots = load(os.path.join(state_dir, "roots.json"), {}).get("extra_roots", [])
 
     degraded = []
@@ -295,7 +349,7 @@ def plan(env):
                     continue
                 effective = max(int(src.get("mtime_ms") or 0), int(src.get("wal_mtime_ms") or 0))
                 prev = sqlite_state.get(path)
-                stamp = sqlite_stamp(path, src, rel, env)
+                stamp = sqlite_stamp(path, src, rel, target)
                 changed = (
                     prev is None
                     or int(prev.get("effective_mtime_ms", -1)) != effective
@@ -315,9 +369,10 @@ def plan(env):
             changed = files_state.get(path) != stamp
             if full or changed:
                 files.append((path, rel, stamp))
-            if changed:
+            if changed or target_changed:
                 # A full sweep re-checks unchanged files too; only new bytes
-                # count against SESS_PUSH_MAX_BATCH_BYTES.
+                # (and every transcript sent to a new target) count against
+                # SESS_PUSH_MAX_BATCH_BYTES.
                 batch_bytes += stamp[0]
 
     roots = {
@@ -332,14 +387,14 @@ def plan(env):
     os.makedirs(os.path.join(stage, "ext"))
     with open(os.path.join(stage, ".sess-meta", "roots.json"), "w") as f:
         f.write(roots_text)
-    for link, target in links.items():
-        os.symlink(target, os.path.join(stage, link))
+    for link, link_target in links.items():
+        os.symlink(link_target, os.path.join(stage, link))
     try:
         with open(os.path.join(state_dir, "roots.json")) as f:
             roots_changed = f.read() != roots_text
     except FileNotFoundError:
         roots_changed = True
-    if meta.get("archive_target") != archive_target(env):
+    if target_changed or upgrade_backfill:
         roots_changed = True
 
     entries = ([".sess-meta/roots.json"] if roots_changed or full or files else []) + [rel for _, rel, _ in files]
@@ -350,6 +405,10 @@ def plan(env):
         for path, rel, effective, stamp in sqlites:
             for field in (os.path.dirname(path), os.path.basename(path), rel, path, str(effective), stamp):
                 f.write(field.encode("utf-8", "surrogateescape") + b"\0")
+    save(os.path.join(work, "target.json"), {
+        "target": target,
+        "pending": target_changed and incomplete,
+    })
     # An incomplete inventory is not evidence that files are gone or that a
     # full sweep covered everything.
     save(os.path.join(work, "pending-files.json"), {
@@ -383,6 +442,11 @@ def set_backup_ts(env, ts):
 
 def commit_files(env):
     state_dir, work, now = env["STATE_DIR"], env["WORK"], int(env["NOW"])
+    target_state = load(os.path.join(work, "target.json"), {})
+    if target_state.get("pending"):
+        # Leave the previous target's stamps intact until a complete inventory
+        # can finish the switch.
+        return
     pending = load(os.path.join(work, "pending-files.json"), None)
     path = os.path.join(state_dir, "files-state.json")
     state = load(path, {})
@@ -401,10 +465,13 @@ def commit_files(env):
     meta = load(meta_path, {})
     if pending["full"]:
         meta["last_full_at"] = now
-    meta["archive_target"] = archive_target(env)
+    meta["archive_target"] = target_state["target"]
     save(meta_path, meta)
 
 def commit_sqlite(env, path, effective, stamp_json):
+    target_state = load(os.path.join(env["WORK"], "target.json"), {})
+    if target_state.get("pending"):
+        return
     state_path = os.path.join(env["STATE_DIR"], "sqlite-state.json")
     state = load(state_path, {})
     entry = {"effective_mtime_ms": int(effective), "last_pushed_at": int(env["NOW"])}

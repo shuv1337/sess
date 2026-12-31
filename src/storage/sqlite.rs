@@ -158,6 +158,15 @@ const OPENCODE_STORE_SESSIONS_SCHEMA: &str = "
         PRIMARY KEY (host, store_path, session_id)
     )";
 
+/// Additive table recording which OpenCode stores have a complete membership
+/// baseline for a host. Partial sibling contributions never seed it.
+const OPENCODE_STORE_BASELINES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS opencode_store_baselines (
+        host       TEXT NOT NULL,
+        store_path TEXT NOT NULL,
+        PRIMARY KEY (host, store_path)
+    )";
+
 /// Settings `sess config` changes together.
 #[derive(Debug, Default, Clone)]
 pub struct ConfigUpdate<'a> {
@@ -750,6 +759,7 @@ impl Storage {
     fn ensure_additive_tables(&self) -> Result<()> {
         self.ensure_verified_receipt_digests_table()?;
         self.ensure_opencode_store_sessions_table()?;
+        self.ensure_opencode_store_baselines_table()?;
         Ok(())
     }
 
@@ -815,6 +825,22 @@ impl Storage {
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(OPENCODE_STORE_SESSIONS_SCHEMA)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ensure_opencode_store_baselines_table(&self) -> Result<()> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'opencode_store_baselines')",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(OPENCODE_STORE_BASELINES_SCHEMA)?;
         tx.commit()?;
         Ok(())
     }
@@ -983,6 +1009,16 @@ impl Storage {
         Ok(stores)
     }
 
+    /// Logical OpenCode stores with a complete membership baseline for
+    /// `host`. Partial sibling contributions do not appear here.
+    pub fn opencode_store_baselines(&self, host: &str) -> Result<HashSet<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT store_path FROM opencode_store_baselines WHERE host = ?")?;
+        let rows = statement.query_map([host], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
+    }
+
     fn insert_opencode_store_sessions(
         &self,
         tx: &Transaction<'_>,
@@ -1001,6 +1037,35 @@ impl Storage {
         Ok(())
     }
 
+    fn insert_opencode_store_baselines(
+        &self,
+        tx: &Transaction<'_>,
+        host: &str,
+        stores: &HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO opencode_store_baselines (host, store_path)
+             VALUES (?1, ?2)",
+        )?;
+        for store_path in stores.keys() {
+            insert.execute(rusqlite::params![host, store_path])?;
+        }
+        Ok(())
+    }
+
+    /// Drop all OpenCode store membership and baselines for `host` so the next
+    /// receipt scan rebuilds them with a full scan.
+    pub fn clear_opencode_store_sessions(&self, host: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM opencode_store_sessions WHERE host = ?", [host])?;
+        tx.execute(
+            "DELETE FROM opencode_store_baselines WHERE host = ?",
+            [host],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Replace all OpenCode store-to-session membership for `host` with a
     /// successful full scan's freshly inventoried logical stores.
     pub fn replace_opencode_store_sessions(
@@ -1010,7 +1075,12 @@ impl Storage {
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM opencode_store_sessions WHERE host = ?", [host])?;
+        tx.execute(
+            "DELETE FROM opencode_store_baselines WHERE host = ?",
+            [host],
+        )?;
         self.insert_opencode_store_sessions(&tx, host, stores)?;
+        self.insert_opencode_store_baselines(&tx, host, stores)?;
         tx.commit()?;
         Ok(())
     }
@@ -1028,14 +1098,20 @@ impl Storage {
                 "DELETE FROM opencode_store_sessions WHERE host = ? AND store_path = ?",
                 rusqlite::params![host, store_path],
             )?;
+            tx.execute(
+                "DELETE FROM opencode_store_baselines WHERE host = ? AND store_path = ?",
+                rusqlite::params![host, store_path],
+            )?;
         }
         self.insert_opencode_store_sessions(&tx, host, stores)?;
+        self.insert_opencode_store_baselines(&tx, host, stores)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Add positive membership rows for untargeted sibling stores without
-    /// deleting any of their existing recorded membership.
+    /// deleting any of their existing recorded membership. Partial
+    /// contributions never establish a store baseline.
     pub fn add_opencode_store_sessions(
         &self,
         host: &str,
@@ -5256,6 +5332,7 @@ mod tests {
             0
         );
         assert!(table_has_column(&storage.conn, "opencode_store_sessions", "store_path").unwrap());
+        assert!(table_has_column(&storage.conn, "opencode_store_baselines", "store_path").unwrap());
     }
 
     #[test]

@@ -242,7 +242,7 @@ impl Indexer {
                 // These callbacks share a connection; each borrows it only
                 // for the duration of a lookup or a conversation write.
                 let storage = RefCell::new(&mut self.storage);
-                let (summary, _) = Self::scan_connector(
+                let (summary, _, recovered_opencode) = Self::scan_connector(
                     connector.as_ref(),
                     &roots,
                     plan.since_ts,
@@ -269,6 +269,9 @@ impl Indexer {
                         Self::index_conversation(&mut self.tantivy, &conv, outcome, &mut stats)
                     },
                 )?;
+                if recovered_opencode {
+                    storage.borrow().clear_opencode_store_sessions(&host)?;
+                }
                 stats.files_scanned += summary.conversations;
                 if summary.complete {
                     completed_agents.insert(agent);
@@ -532,7 +535,7 @@ impl Indexer {
             };
             let mut dropped = false;
             let storage = RefCell::new(&mut self.storage);
-            let (summary, store_sessions) = Self::scan_connector(
+            let (summary, store_sessions, recovered_opencode) = Self::scan_connector(
                 connector.as_ref(),
                 &roots,
                 since_ts,
@@ -563,6 +566,12 @@ impl Indexer {
                     Ok(())
                 },
             )?;
+            if recovered_opencode {
+                // Inventory-free incremental recovery did not observe every
+                // store copy; force a baseline rebuild before relying on
+                // targeted receipt bookkeeping again.
+                storage.borrow().clear_opencode_store_sessions(&host)?;
+            }
             stats.files_scanned += summary.conversations;
             if summary.complete && !dropped {
                 if let Some(inventory) = store_sessions
@@ -801,9 +810,11 @@ impl Indexer {
         let mut observed_store_sessions: Option<(StoreSessionInventory, bool, HashSet<PathBuf>)> =
             None;
         let mut opencode_membership: Option<HashMap<String, HashSet<String>>> = None;
+        let mut opencode_store_baselines: Option<HashSet<String>> = None;
         let mut opencode_baseline_checked = false;
         let mut opencode_has_baseline = false;
         let mut opencode_force_full = false;
+        let mut opencode_scanned = false;
 
         let ingest = (|| -> Result<()> {
             let mut pass = 0;
@@ -844,6 +855,13 @@ impl Indexer {
                                 interrupted_replay || (!opencode_has_baseline && has_conversations);
                             opencode_baseline_checked = true;
                         }
+                        // A retry pass replaces every earlier pass's observed
+                        // inventory only when OpenCode actually scanned in an
+                        // earlier pass; an unrelated connector's retry must
+                        // not widen this scan.
+                        if pass > 1 && opencode_scanned {
+                            opencode_force_full = true;
+                        }
                         if opencode_force_full {
                             route.rescan = true;
                         }
@@ -864,6 +882,28 @@ impl Indexer {
                         complete = false;
                         continue;
                     }
+                    // Only inspect sibling OpenCode stores for recovered
+                    // receipts after containment has cleared every root.
+                    if agent == Agent::OpenCode && !opencode_force_full && !route.targets.is_empty()
+                    {
+                        if opencode_store_baselines.is_none() {
+                            opencode_store_baselines =
+                                Some(self.storage.opencode_store_baselines(host)?);
+                        }
+                        let baselines = opencode_store_baselines.as_ref().expect("loaded above");
+                        if opencode::targeted_store_needs_full_scan(
+                            &roots,
+                            &route.targets,
+                            &|store| {
+                                context
+                                    .logical_path(store)
+                                    .is_some_and(|logical| baselines.contains(&logical))
+                            },
+                        ) {
+                            opencode_force_full = true;
+                            route.rescan = true;
+                        }
+                    }
                     let previous: HashMap<PathBuf, HashSet<String>> = if route.rescan
                         || agent != Agent::OpenCode
                     {
@@ -880,10 +920,7 @@ impl Indexer {
                                 route
                                     .targets
                                     .iter()
-                                    .any(|target| {
-                                        target.as_path() == store.as_path()
-                                            || target.starts_with(&store)
-                                    })
+                                    .any(|target| opencode::is_store_targeted(&store, target))
                                     .then(|| (store, ids.clone()))
                             })
                             .collect()
@@ -936,6 +973,9 @@ impl Indexer {
                         summary
                     };
                     stats.files_scanned += summary.conversations;
+                    if agent == Agent::OpenCode {
+                        opencode_scanned = true;
+                    }
                     if !summary.complete || dropped {
                         complete = false;
                     }
@@ -1018,9 +1058,9 @@ impl Indexer {
                 .into_iter()
                 .filter(|(store, _)| {
                     replace_all
-                        || targets.iter().any(|target| {
-                            target.as_path() == store.as_path() || target.starts_with(store)
-                        })
+                        || targets
+                            .iter()
+                            .any(|target| opencode::is_store_targeted(store, target))
                 })
                 .collect();
             let stores = logical_store_sessions(&context, stores);
@@ -1080,17 +1120,21 @@ impl Indexer {
         since_ts: Option<i64>,
         is_indexed: &dyn Fn(&Path) -> Result<bool>,
         visitor: &mut dyn FnMut(Conversation) -> Result<()>,
-    ) -> Result<(ScanSummary, Option<StoreSessionInventory>)> {
+    ) -> Result<(ScanSummary, Option<StoreSessionInventory>, bool)> {
         let (mut summary, inventory) =
             connector.scan_streaming_tracked(roots, since_ts, visitor)?;
+        let mut recovered_opencode_without_inventory = false;
         // A moved or newly discovered file can have an older mtime than the cursor.
         if since_ts.is_some() {
             let recovered =
                 connector.scan_unindexed_sources_streaming(roots, since_ts, is_indexed, visitor)?;
             summary.complete &= recovered.complete;
             summary.conversations += recovered.conversations;
+            recovered_opencode_without_inventory = connector.agent() == Agent::OpenCode
+                && inventory.is_none()
+                && recovered.conversations > 0;
         }
-        Ok((summary, inventory))
+        Ok((summary, inventory, recovered_opencode_without_inventory))
     }
 
     /// Rebuild Tantivy index from SQLite (no rescan)
@@ -1503,7 +1547,7 @@ impl Indexer {
                 )?
                 .since_ts
             };
-            let (summary, _) = Self::scan_connector(
+            let (summary, _, _) = Self::scan_connector(
                 connector.as_ref(),
                 &roots,
                 scan_since_ts,
