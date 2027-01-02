@@ -439,7 +439,9 @@ fn parse_export_with_limits(
     decoder
         .window_log_max(ZSTD_WINDOW_LOG_MAX)
         .map_err(|_| ParseFailure::new(0, "zstd", "window_limit"))?;
-    let decoder = decoder.single_frame();
+    // Concatenated frames are valid RFC 8878 streams (for example, a trailing
+    // empty checksummed frame). The decoder verifies every frame's checksum and
+    // fails on truncated frames or non-zstd trailing bytes while reading to EOF.
     let limited = LimitedReader::new(decoder, max_decompressed_bytes);
     let mut reader = BufReader::new(limited);
     let mut header: Option<Value> = None;
@@ -571,6 +573,8 @@ fn parse_export_with_limits(
     let limited = reader.into_inner();
     let decoder = limited.inner;
     let mut compressed = decoder.finish();
+    // The multi-frame decoder reads through every frame to EOF (hashing all
+    // compressed bytes). Keep a final guard against any unread trailing bytes.
     if !compressed
         .fill_buf()
         .map_err(|_| ParseFailure::new(line_number, "zstd", "decode"))?
@@ -1078,33 +1082,84 @@ mod tests {
         assert!(scan.conversations.is_empty());
     }
 
+    const EMPTY_ZSTD_FRAME: [u8; 13] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x00, 0x01, 0x00, 0x00, 0x99, 0xe9, 0xd8, 0x51,
+    ];
+
     #[test]
-    fn rejects_multiple_frames_trailing_bytes_and_bad_checksums() {
+    fn accepts_empty_trailing_zstd_frame_and_hashes_full_file() {
         let temp = TempDir::new().unwrap();
-        let header = minimal_header("framing");
-        let first = encode_lines(&[&header], true);
+        let header = minimal_header("empty-trailer");
+        let message = r#"{"recordType":"message","role":"assistant","text":"kept"}"#;
+        let mut bytes = encode_lines(&[&header, message], true);
+        bytes.extend(EMPTY_ZSTD_FRAME);
+        let path = temp.path().join("empty-trailer.jsonl.zst");
+        std::fs::write(&path, &bytes).unwrap();
 
-        let mut multiple = first.clone();
-        multiple.extend(encode_lines(&[r#"{"recordType":"unknown"}"#], true));
-        let multiple_path = temp.path().join("multiple.jsonl.zst");
-        std::fs::write(&multiple_path, multiple).unwrap();
+        let conversation = parse_export(&path).unwrap();
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.messages[0].content, "kept");
         assert_eq!(
-            parse_export(&multiple_path).unwrap_err().category,
-            "trailing_data"
+            conversation.source_fingerprint,
+            format!("s2code:{PARSER_REVISION}:{:x}", Sha256::digest(&bytes))
         );
+    }
 
-        let mut trailing = first.clone();
-        trailing.extend(b"trailing");
-        let trailing_path = temp.path().join("trailing.jsonl.zst");
-        std::fs::write(&trailing_path, trailing).unwrap();
+    #[test]
+    fn accepts_nonempty_multiframe_and_enforces_limit_across_frames() {
+        let temp = TempDir::new().unwrap();
+        let header = minimal_header("multi-frame");
+        let message = r#"{"recordType":"message","role":"assistant","text":"from frame two"}"#;
+        let mut bytes = encode_lines(&[&header], true);
+        bytes.extend(encode_lines(&[message], true));
+        let path = temp.path().join("multi-frame.jsonl.zst");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let conversation = parse_export(&path).unwrap();
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.messages[0].content, "from frame two");
+
+        let frame_one_decompressed = format!("{header}\n").len();
+        let failure =
+            parse_export_with_limits(&path, frame_one_decompressed, MAX_MESSAGE_TEXT_BYTES)
+                .unwrap_err();
+        assert_eq!(failure.category, "decompressed_limit");
+    }
+
+    #[test]
+    fn rejects_trailing_garbage_after_valid_frame() {
+        let temp = TempDir::new().unwrap();
+        let header = minimal_header("trailing-garbage");
+        let mut bytes = encode_lines(&[&header], true);
+        bytes.extend(b"junk");
+        let path = temp.path().join("trailing.jsonl.zst");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(parse_export(&path).unwrap_err().category, "decode");
+    }
+
+    #[test]
+    fn rejects_truncated_second_frame_and_bad_second_frame_checksum() {
+        let temp = TempDir::new().unwrap();
+        let header = minimal_header("second-frame");
+        let first = encode_lines(&[&header], true);
+        let second = encode_lines(&[r#"{"recordType":"unknown"}"#], true);
+
+        let mut truncated = first.clone();
+        let mut cut = second.clone();
+        cut.truncate(cut.len() - 1);
+        truncated.extend(cut);
+        let truncated_path = temp.path().join("truncated-second.jsonl.zst");
+        std::fs::write(&truncated_path, truncated).unwrap();
         assert_eq!(
-            parse_export(&trailing_path).unwrap_err().category,
-            "trailing_data"
+            parse_export(&truncated_path).unwrap_err().category,
+            "decode"
         );
 
         let mut corrupt = first;
-        *corrupt.last_mut().unwrap() ^= 0x01;
-        let corrupt_path = temp.path().join("checksum.jsonl.zst");
+        let mut bad_second = second;
+        *bad_second.last_mut().unwrap() ^= 0x01;
+        corrupt.extend(bad_second);
+        let corrupt_path = temp.path().join("checksum-second.jsonl.zst");
         std::fs::write(&corrupt_path, corrupt).unwrap();
         assert_eq!(parse_export(&corrupt_path).unwrap_err().category, "decode");
     }
